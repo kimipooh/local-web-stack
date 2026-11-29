@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Local Web Stack のヘルプ</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --paper: #fff;
+      --ink: #20282c;
+      --secondary: #505e66;
+      --panel: #f0f5f6;
+      --line: #b9c8cf;
+      --accent: #005b64;
+      --warning: #fff3d7;
+      --warning-line: #94600f;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #192024;
+        --ink: #edf3f5;
+        --secondary: #b7c6cc;
+        --panel: #263337;
+        --line: #51686e;
+        --accent: #8cdfe6;
+        --warning: #3a2f1f;
+        --warning-line: #dfb36b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font: 1rem/1.7 system-ui, sans-serif;
+      overflow-wrap: anywhere;
+    }
+    main { max-width: 52rem; margin: auto; padding: 1.5rem clamp(1rem, 4vw, 2rem) 2.5rem; }
+    h1, h2, h3 { line-height: 1.35; }
+    h1 { font-size: 1.75rem; margin: 0 0 1rem; }
+    h2 { font-size: 1.35rem; padding-bottom: .35rem; border-bottom: 1px solid var(--line); }
+    h3 { font-size: 1.08rem; margin-bottom: .4rem; }
+    h3 + p { margin-top: .4rem; }
+    section { margin-top: 2rem; scroll-margin-top: 1rem; }
+    a { color: var(--accent); text-underline-offset: .15em; }
+    a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    nav, .note { padding: .85rem 1rem; border-radius: .4rem; }
+    nav { background: var(--panel); border: 1px solid var(--line); }
+    nav h2 { font-size: 1.05rem; border: 0; padding: 0; margin: 0 0 .35rem; }
+    nav ul { margin: 0; padding-left: 1.3rem; columns: 2 15rem; }
+    nav li { break-inside: avoid; margin-bottom: .2rem; }
+    .note { background: var(--warning); border-inline-start: 3px solid var(--warning-line); }
+    details pre { white-space: pre-wrap; }
+    code { background: var(--panel); padding: .06em .28em; border-radius: .2em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid var(--line); padding: .5rem .65rem; text-align: left; vertical-align: top; }
+    thead { background: var(--panel); }
+    tbody th { font-weight: 500; }
+    figure { margin: 1rem 0; }
+    figcaption { margin-top: .4rem; color: var(--secondary); }
+    .diagram { display: block; width: 100%; height: auto; color: var(--ink); }
+    .diagram text { fill: currentColor; font-size: 15px; }
+    .diagram .label { font-size: 14px; }
+    .diagram .heading { font-size: 18px; font-weight: 700; }
+    .diagram .group { fill: var(--panel); stroke: var(--line); }
+    .diagram .node { fill: var(--paper); stroke: var(--line); }
+    .diagram .connector, .diagram .flow { fill: none; stroke: var(--accent); stroke-width: 2; }
+    .diagram .flow { marker-end: url(#arrow); }
+    .diagram marker path { fill: var(--accent); }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Local Web Stack のヘルプ</h1>
+  <nav aria-labelledby="contents">
+    <h2 id="contents">目次</h2>
+    <ul>
+      <li><a href="#overview">概要</a></li>
+      <li><a href="#setup">初回設定</a></li>
+      <li><a href="#architecture">データ保存フォルダとローカル環境</a></li>
+      <li><a href="#software">必要なソフト</a></li>
+      <li><a href="#sites">サイトを作成・削除する</a></li>
+      <li><a href="#start">サイトを起動・表示・停止する</a></li>
+      <li><a href="#mamp-import">MAMP から WordPress を取り込む</a></li>
+      <li><a href="#database">DB を保存・復元する</a></li>
+      <li><a href="#local-environment">ローカル環境フォルダを切り替える</a></li>
+      <li><a href="#configuration">共有設定</a></li>
+      <li><a href="#troubleshooting">トラブルシューティング</a></li>
+      <li><a href="#version">バージョン情報</a></li>
+    </ul>
+  </nav>
+
+  <section id="overview">
+    <h2>概要</h2>
+    <p>Local Web Stack では、静的サイト、PHP サイト、WordPress を Mac で動かせます。操作に迷ったときはダッシュボードの「ヘルプ」を開きます。</p>
+  </section>
+
+  <section id="setup">
+    <h2>初回設定</h2>
+    <ol>
+      <li>Homebrew と<a href="#software">必要なソフト</a>を入れてから、<code>Local Web Stack.app</code> を開きます。</li>
+      <li>「データ保存フォルダを選択…」を押します。1 台で使う場合は <code>~/LocalWebData</code> などを選びます。空のフォルダには初期構成が作られます。共有済みのサイトを使う場合は、この Mac に同期したデータ保存フォルダを選びます。</li>
+      <li>「サイト」が表示されたら、サイトを追加・起動できます。データ保存フォルダを移動した場合は、「Local Web Stack」メニューの「設定…」（⌘,）→「フォルダーを選択…」で選び直します。</li>
+    </ol>
+  </section>
+
+  <section id="architecture">
+    <h2>データ保存フォルダとローカル環境</h2>
+    <p id="files">データ保存フォルダにはサイトファイル、サイト登録情報、Apache と PHP の共有設定、保存済みの DB 世代が入ります。ローカル環境フォルダ（既定は <code>~/Documents/LocalWeb</code>）にはこの Mac の稼働用 DB、ログ、実行用設定、バックアップが入ります。同期対象外に置いてください。</p>
+    <figure>
+      <svg class="diagram" viewBox="0 0 660 440" role="img" aria-labelledby="diagram-title diagram-description">
+        <title id="diagram-title">データ保存フォルダと各 Mac の構成</title>
+        <desc id="diagram-description">各 Mac はデータ保存フォルダからサイトと共通設定を読み取り、Apache、PHP-FPM、MariaDB を使って配信します。
+          停止して保存すると DB 世代をデータ保存フォルダへ書き込み、別の Mac の起動時には条件に応じて復元します。</desc>
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M0 0 10 5 0 10Z"/>
+          </marker>
+        </defs>
+
+        <rect class="group" x="10" y="8" width="640" height="82" rx="9"/>
+        <text class="heading" x="30" y="38">データ保存フォルダ</text>
+        <text x="30" y="67">htdocs/</text>
+        <text x="107" y="67">config/</text>
+        <text x="181" y="67">sites.json</text>
+        <text x="332" y="67">db-dumps/</text>
+
+        <rect class="group" x="10" y="173" width="640" height="259" rx="9"/>
+        <path class="connector" d="M80 90V106 M287 90V106 M433 173V153"/>
+        <path class="flow" d="M80 153V173"/>
+        <path class="flow" d="M287 153V173"/>
+        <path class="flow" d="M433 106V90"/>
+        <g text-anchor="middle" class="label">
+          <text x="80" y="123">サイトと設定</text>
+          <text x="80" y="146">を読み込む</text>
+          <text x="287" y="123">別の Mac で</text>
+          <text x="287" y="146">必要に応じて復元</text>
+          <text x="433" y="123">停止して保存</text>
+          <text x="433" y="146">DB 世代を発行</text>
+        </g>
+
+        <text class="heading" x="30" y="202">各 Mac · Local Web Stack</text>
+        <text x="30" y="227">ローカル環境フォルダ</text>
+        <path class="flow" d="M109 236V285"/>
+        <text class="label" x="121" y="261">起動</text>
+        <text class="label" x="293" y="274">Homebrew のサービス</text>
+
+        <rect class="node" x="30" y="286" width="158" height="42" rx="6"/>
+        <rect class="node" x="251" y="286" width="158" height="42" rx="6"/>
+        <rect class="node" x="472" y="286" width="158" height="42" rx="6"/>
+        <path class="flow" d="M188 307H251"/>
+        <path class="flow" d="M409 307H472"/>
+        <path class="flow" d="M109 328V374"/>
+        <text class="label" x="121" y="354">配信（localhost）</text>
+        <rect class="node" x="30" y="375" width="158" height="36" rx="6"/>
+        <g text-anchor="middle">
+          <text x="109" y="312">Apache</text>
+          <text x="330" y="312">PHP-FPM</text>
+          <text x="551" y="312">MariaDB</text>
+          <text x="551" y="350" class="label">稼働 DB は各 Mac 内</text>
+          <text x="109" y="399">ブラウザ</text>
+        </g>
+      </svg>
+    </figure>
+  </section>
+
+  <section id="software">
+    <h2>必要なソフト</h2>
+    <p id="requirements">macOS 13 以降の Apple Silicon Mac と <a href="https://brew.sh/">Homebrew</a> を使います。初めてセットアップする場合は、Apache、MariaDB、標準の PHP を入れます。</p>
+    <pre><code>brew install httpd mariadb@11.8
+brew install php</code></pre>
+    <p>「必要なソフトを確認…」では、導入済みの版と Homebrew の更新候補が分かります。情報が古い場合は <code>brew update</code> を実行してから確認画面を開き直し、更新したいソフトに表示されたコマンドを実行します。</p>
+    <h3 id="switch-php">PHP 系列を選ぶ</h3>
+    <p>実サーバーに合わせる場合やサイトの互換性を確認する場合は、Homebrew で必要な PHP 系列を併用できます。「PHP を再検出」を押し、サイトの詳細または「Apache + PHP」の「PHP 系列」で選びます。稼働中の登録サイトには選んだ系列が反映されます。「Apache + PHP」では系列を選んでから「起動」を押します。</p>
+    <p id="php85-test">検証済みの PHP の版や WordPress との互換性は、公開のセットアップガイドを参照してください。</p>
+    <h3 id="wordpress-memory">WordPress 展開時のメモリ不足</h3>
+    <p>WP-CLI が WordPress の展開でメモリ不足になる場合は、選んだ系列の主 <code>php.ini</code> を確認します。以下は Homebrew 標準 PHP の例です。別の系列ではその formula 名に置き換えます。</p>
+    <pre><code>PHP_INI_SCAN_DIR= "$(brew --prefix php)/bin/php" --ini</code></pre>
+    <p><strong>Loaded Configuration File</strong> に表示されたファイルで <code>memory_limit = 256M</code> 以上に設定して再試行します。アプリの WP-CLI は主ファイルを読み込み、<code>conf.d</code> と共有の <code>config/php.ini</code> は読み飛ばします。主ファイルの変更は同じ系列を使うほかの PHP にも反映されます。</p>
+  </section>
+
+  <section id="sites">
+    <h2>サイトを作成・削除する</h2>
+    <p>「サイトを追加…」で「静的サイト」または「空の PHP サイト」を選び、サイト ID を入力して「作成」を押します。空の PHP サイトでは「PHP 系列」を選び、必要に応じて「DB を作成する」を有効にします。<code>htdocs/</code> 内のフォルダを使うには「既存フォルダ」を選びます。</p>
+    <h3 id="create-wordpress">WordPress を作成する</h3>
+    <p><code>brew install wp-cli</code> を実行します。htdocs を配信中なら「停止」します。「サイトを追加…」で「WordPress」を選び、サイト ID と管理者情報を入力します。互換性のある PHP 系列を選び、<a href="#wordpress-memory">展開時のメモリ上限を確認</a>して「作成」を押します。サイトを起動し、サイト URL の <code>/wp-admin/</code> でログインします。</p>
+    <h3 id="manual-cms">別の CMS を導入する</h3>
+    <p>空の PHP サイトのフォルダに CMS を置き、サイトを起動してインストーラーを開きます。DB が必要なら「接続情報」を開き、UNIX ソケットに対応する CMS を使います。接続例は公開の CMS ガイドを参照してください。</p>
+    <h3 id="delete-site">サイトを削除する</h3>
+    <p>サイトを停止し、「サイトを削除…」で削除する項目を確認します。登録と専用のローカル DB が削除されます。サイトフォルダは既定で残り、アプリが作成したフォルダは「フォルダもゴミ箱へ移す」でゴミ箱に移せます。削除前のダンプは <code>backups/</code>、保存世代は <code>deleted-site-generations/</code> に残ります。他サイトが参照する DB は引き続き使えます。</p>
+    <p>削除の中断が表示されたら「削除を完了」で記録を開くと、競合で再開できない場合も「中断記録を破棄」で残っているファイルとデータをそのままにできます。CLI では <code>site resume-delete --id &lt;id&gt; --dry-run</code> で確認後、<code>--dry-run</code> の代わりに <code>--yes --plan-token &lt;UUID&gt; --discard-record</code> を指定して実行します。</p>
+  </section>
+
+  <section id="start">
+    <h2>サイトを起動・表示・停止する</h2>
+    <ol>
+      <li>「起動方法」で「サイト」を選び、一覧で対象を選んで「起動」を押します。</li>
+      <li>「サイトを開く」を押してブラウザで表示します。</li>
+      <li>作業が終わったら「停止して保存」を押します。「Apache のみ」または「Apache + PHP」で <code>htdocs/</code> をそのまま配信した場合は、「停止」を押します。</li>
+    </ol>
+  </section>
+
+  <section id="mamp-import">
+    <h2>MAMP から WordPress を取り込む</h2>
+    <p>MAMP の MySQL 8.0.46 を使ったシングルサイトが対象です。WP-CLI と互換性のある Homebrew PHP を入れます。マルチサイトや対象外の構成については、公開の MAMP 移行ガイドを参照してください。</p>
+    <ol>
+      <li>MAMP で MySQL を停止し、取り込みが終わるまで停止したままにします。「MAMP から取り込む…」を押し、案内が出たら「再確認」を押します。</li>
+      <li>フォルダと DB 名で取り込み元を選びます。一覧にない場合は「別のフォルダを選択…」で、<code>wp-config.php</code> があるフォルダを選びます。</li>
+      <li>サイト ID を入力して PHP 系列を選び、「取り込む」を押します。「サイトを開く」で結果を確認し、「停止して保存」を押します。</li>
+    </ol>
+    <p>移行元の <code>DB_NAME</code> や <code>DB_HOST</code> が MAMP と一致しない場合、<code>wp-config.php</code> 以外で DB 定数を定義している場合、<code>WP_CONTENT_DIR</code> の実効位置を解決できないかサイト外を指す場合、または実効コンテンツディレクトリに <code>db.php</code> がある場合は中止します。URL 置換前には WordPress の実接続が使う DB、Unix ソケット、データ領域、テーブル接頭辞を照合するので、停止した場合は表示された値と該当する設定、<code>db.php</code>、<code>mu-plugins</code> を確認してください。</p>
+    <h3 id="update-wordpress">取り込んだ WordPress を確認する</h3>
+    <p><code>/wp-admin/</code> にログインし、「ダッシュボード」→「更新」で本体・プラグイン・テーマを確認します。UNIX ソケットのパス長エラーが出たときは、短い<a href="#local-environment">ローカル環境フォルダ</a>を使います。</p>
+  </section>
+
+  <section id="database">
+    <h2>DB を保存・復元する</h2>
+    <p>DB のあるサイトでは「DB を保存」で、配信したまま保存世代を作れます。以降の変更は次に保存するまでローカルに残ります。作業終了時は「停止して保存」を使います。</p>
+    <p>過去の状態に戻すには、サイトの履歴で保存世代を選び「復元…」を使います。サイトが停止し、未保存の変更を含むローカル DB が選んだ世代の内容に置き換わります。</p>
+    <h3 id="switch-mac">別の Mac に切り替える</h3>
+    <p>最初の Mac で「停止して保存」を押し、両方の Mac で同期完了を待ってから、別の Mac でサイトを起動します。ローカル DB がない場合や、未保存の変更がなく共有の世代がローカル世代の続きである場合は、保存世代が復元されます。履歴が分岐した場合は、使う世代を確認して復元します。</p>
+  </section>
+
+  <section id="local-environment">
+    <h2>ローカル環境フォルダを切り替える</h2>
+    <ol>
+      <li>「Local Web Stack」メニューの「設定…」（⌘,）かダッシュボードの「設定」ボタンを使い、「ローカル環境フォルダを選択…」で、空のフォルダか既存のローカル環境を選びます。同期対象外で、データ保存フォルダと重ならない、短く書き込み可能なパスを使います。</li>
+      <li>「現在のフォルダ」と「次回起動時に切り替わるフォルダ」を確認します。現在の選択に戻すには「切り替えを取り消す」を押します。</li>
+      <li>アプリを通常どおり終了すると、稼働中のサイトを停止して保存します。アプリを開き直した際、CLI や別のインスタンスで起動したサービスなどが残っている場合や、停止を確認できない場合は、理由が表示され、切り替えは保留されます。</li>
+    </ol>
+    <p>空のフォルダを選んだ場合はデータ保存フォルダを設定し直し、共有サイトは保存済みの DB 世代から使います。既存のローカル環境では、その環境のデータ保存フォルダの設定を使います。元の DB、ログ、設定、バックアップは元のフォルダに残ります。戻すには以前のフォルダを選び直し、アプリを開き直します。</p>
+    <p><code>LOCALWEB_HOME</code> が指定されている場合は保存値より優先し、設定画面での切り替えは無効になります。CLI は <code>--home</code>、<code>LOCALWEB_HOME</code>、GUI 起動時に確定した設定、<code>~/Documents/LocalWeb</code> の順に使います。保留中の設定は GUI の起動まで適用されません。</p>
+  </section>
+
+  <section id="configuration">
+    <h2>共有設定</h2>
+    <p>各 Mac で使う Apache と PHP の共有設定は、データ保存フォルダの <code>config/apache.conf</code> と <code>config/php.ini</code> に置きます。変更後は対象のサービスを再起動します。設定例は公開のデータ保存・共有ガイドを参照してください。</p>
+  </section>
+
+  <section id="troubleshooting">
+    <h2>トラブルシューティング</h2>
+    <p>サービスの起動に失敗したら、状態と「ログを開く」で確認します。ポートが使われている場合は、Apache を停止してから設定画面（⌘,）で変更します。DB を復元できない場合は、「診断」、サイトの履歴、同期状態を確認します。</p>
+    <p id="replace-app">アプリの入れ替えと詳しい設定手順は、公開のセットアップガイドを参照してください。入れ替え後も、それまでのローカル環境フォルダとデータ保存フォルダを使えます。</p>
+  </section>
+
+  <section id="version">
+    <h2>バージョン情報</h2>
+    <p>現在のバージョンとビルド番号は、アプリメニューの「Local Web Stack について」で確認できます。</p>
+    <p>Copyright © 2026 Kimiya Kitani</p>
+    <details>
+      <summary>MIT ライセンス（原文）</summary>
+      <pre lang="en">MIT License
+
+Copyright (c) 2026 Kimiya Kitani
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the &quot;Software&quot;), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.</pre>
+    </details>
+  </section>
+</main>
+</body>
+</html>

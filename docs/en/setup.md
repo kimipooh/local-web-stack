@@ -1,0 +1,131 @@
+# Install and set up
+
+[日本語](../ja/setup.md) · [README](../../README.md)
+
+<a name="get-and-open-the-app"></a>
+
+## Get and move the app
+
+Download the prebuilt app for Apple silicon Macs (arm64) as a ZIP from GitHub Releases. Extract the ZIP and move `Local Web Stack.app` to the Applications folder (`/Applications/`) or the Applications folder in your home directory (`~/Applications/`).
+
+To build and package the app from source, see the [development guide](development.md).
+
+## Install dependencies and choose PHP
+
+Install [Homebrew](https://brew.sh/), then install Apache, MariaDB, and Homebrew’s standard stable PHP. Install WP-CLI when creating or importing WordPress. Homebrew also installs the standard `php` as a dependency of `wp-cli`.
+
+```sh
+brew install httpd mariadb@11.8
+brew install php
+brew install wp-cli
+brew info php
+brew info php@8.5
+```
+
+On 2026-11-28, Homebrew’s standard `php` installed the 8.6 series (8.6.0 on the test Mac), and the previous series was available as `php@8.5` (8.5.13). Install more than one series to compare behavior after a PHP upgrade or to check compatibility with the PHP series on your actual server. For example, use `brew install php@8.5` alongside standard PHP 8.6. To match a server, use the corresponding `brew install php@<series>` form for a series listed in Homebrew Formulae. For example, use `brew install php@8.3` for a server on PHP 8.3. [Homebrew PHP formulae](https://formulae.brew.sh/formula/php)
+
+## Open the app
+
+Open `Local Web Stack.app` after installing the dependencies.
+
+If macOS blocks launch, review the app and follow Apple’s instructions for **System Settings → Privacy & Security → Open Anyway** when that option is available. [Apple’s instructions](https://support.apple.com/en-us/102445)
+
+Local Web Stack looks for `php` and `php@<major>.<minor>` in Homebrew’s `opt/` directory. It identifies each series by the major and minor version reported by the executable CLI. To serve sites, the FPM binary must report the same full version as the CLI. Open the app and click **Redetect PHP** in the dashboard. Choose a series for the site’s needs and CMS compatibility in **Add Site… → PHP Series**, or pass the series with the bundled CLI’s `--php` option. If you omit the series when creating a site, the app picks 8.6 if it can serve sites, or the newest series that can. The app starts its own services. [Site creation example](sites.md#create-and-start-a-site)
+
+## Official PHP and WordPress compatibility
+
+PHP 8.6 receives active support through 2028-12-31 and critical security support through 2030-12-31. PHP 8.5 receives active support through 2027-12-31 and critical security support through 2029-12-31. PHP 8.2 security support ends on 2026-12-31. [PHP support dates](https://www.php.net/supported-versions.php)
+
+The WordPress Core compatibility table marks PHP 8.5 as **Y** for WordPress 6.9, 7.0, and 7.1. PHP 8.5 was introduced with “beta support” in WordPress 6.9. The Core team retired that label in May 2026. As of 2026-11-28, the table does not list PHP 8.6. Check themes and plugins separately. [WordPress compatibility table](https://make.wordpress.org/core/handbook/references/php-compatibility-and-wordpress-versions/)
+
+## App requirements
+
+Use a Mac with Apple silicon and macOS 13 or later. The app manages `mariadb@11.8`. PHP serving requires an executable PHP-FPM for the selected series. MAMP imports require MySQL 8.0.46. WordPress creation needs WP-CLI and the selected PHP CLI.
+
+## PHP 8.5 verification
+
+On 2026-11-28, Local Web Stack 0.9.2 served an empty PHP site over PHP-FPM 8.5.13 (`fpm-fcgi`). Standard WordPress creation failed on the test Mac at 128M. In an isolated run with only WP-CLI raised to 256M, Local Web Stack 0.9.2 created WordPress 7.1.5 (ja) and administrator login passed. A separate WP-CLI download test with `-d memory_limit=256M` confirmed the effect on extraction. The app test used an unchanged main `php.ini`.
+
+## WordPress extraction memory
+
+WP-CLI can exhaust PHP CLI’s 128M `memory_limit` while extracting WordPress. On 2026-11-28, a standalone `core download` test for the Japanese locale with WP-CLI 2.12.0 reproduced the error on PHP 8.3.37 and 8.5.13. On PHP 8.6.0 at the same limit, the download and extraction passed. PHP 8.6 serving, site creation, and login were outside the scope of that test.
+
+Check the selected series’ main file and limit with additional ini scanning disabled, as the app does. The commands below use standard `php`. For another series, replace `php` after `--prefix` in both commands with its formula, such as `php@8.5`.
+
+```sh
+PHP_INI_SCAN_DIR= "$(brew --prefix php)/bin/php" --ini
+PHP_INI_SCAN_DIR= "$(brew --prefix php)/bin/php" -r 'echo ini_get("memory_limit"), PHP_EOL;'
+```
+
+Before creating WordPress, set `memory_limit` to `256M` or higher in the main file shown under **Loaded Configuration File**, then run the limit check again. The app’s WP-CLI skips both `conf.d` and shared `config/php.ini`. Changing the main file also affects other PHP CLI and PHP-FPM processes using that series on this Mac. Local Web Stack’s PHP-FPM loads shared `config/php.ini` later.
+
+If creation has already failed, follow [Retry after a failed creation](wordpress.md#retry-after-a-failed-creation).
+
+<a name="data-folder-and-local-root"></a>
+
+## Data folder and local environment folder (local root)
+
+Click **Choose Data Folder…** in the dashboard, or choose **Local Web Stack → Settings…** (⌘,) and click **Choose Folder…**. The app initializes an empty folder. The CLI takes this same folder as `--shared-root` in `init`. It holds site files in `htdocs/`, shared Apache and PHP configuration in `config/`, site registrations in `sites.json`, and saved database generations in `db-dumps/`.
+
+For one Mac, choose a local folder outside synced storage. The dashboard lists the sites registered in the selected folder. For shared folders and switching Macs, see [Data sharing and sync](data-and-sync.md).
+
+Each Mac’s **Local Environment Folder** (local root) contains the live database, logs, sockets, runtime settings, and backups. Its default location is `~/Documents/LocalWeb`. Keep it outside synced storage.
+
+### Switch local environment folders
+
+1. Choose **Local Web Stack → Settings…** (⌘,) or click **Settings** in the dashboard. Click **Choose Local Environment Folder…** and select an empty folder or an existing local environment. Use a short, writable path separate from the data folder.
+2. Check **Current folder** and **Folder to use on next launch**. Click **Cancel Pending Switch** if you want to keep the current folder.
+3. Quitting normally stops and saves running sites. When you reopen the app, the switch stays pending and the app explains why if services are still running (for example, because the CLI or another instance started them) or the app cannot verify that they have stopped.
+
+If you select an empty folder, choose a data folder again after restarting. For shared sites, start from saved database generations. An existing environment uses its own data folder setting from `config/local.json` (`sharedRoot`). Databases, settings, logs, and backups stay in their original folders. To return, select the previous environment and reopen the app.
+
+### Folder selection order
+
+- GUI: `LOCALWEB_HOME`, the last setting applied at GUI startup, then `~/Documents/LocalWeb`.
+- CLI: `--home <dir>` before the command, `LOCALWEB_HOME`, the last setting applied at GUI startup, then `~/Documents/LocalWeb`. A pending switch applies only when the GUI completes it on launch.
+
+To open the GUI with a temporary override, use the following command. `LOCALWEB_HOME` disables switching in Settings for that launch.
+
+```sh
+open -n --env LOCALWEB_HOME="/path/to/local-runtime" "/path/to/Local Web Stack.app"
+```
+
+Use `-n` to open a new instance because `--env` does not apply to an app that is already running.
+
+## Language, help, and diagnostics
+
+Use **Check Required Software…** and **Diagnostics** to check your setup. The Services panel displays the Apache and MariaDB versions the app uses on this Mac. The default site port is `18080` and the health check port is `18079`. Add an [empty PHP site](sites.md#create-and-start-a-site) and open its URL to check the first run.
+
+Set the site and health ports in Settings (⌘,), then click **Apply Ports** while Apache is stopped.
+
+Open the offline HTML guide from **Help** in the dashboard or **Local Web Stack Help** (⌘?) in the Help menu. The guide includes step-by-step instructions and a diagram of the shared and per-Mac folders. **About Local Web Stack** shows the version, build number, and author.
+
+The app uses the first supported macOS preferred language, English or Japanese, and falls back to English. To set the language for the app and its help, add Local Web Stack under **System Settings → General → Language & Region → Applications**, choose a language, then reopen the app.
+
+**Check Required Software…** lists Homebrew, Apache, MariaDB, and PHP series used by sites or Apache + PHP mode. It reads local Homebrew tags and formula metadata and shows comparable updates. Check WP-CLI, WordPress, MAMP, and security advisories separately. If the metadata is stale, run `brew update` and reopen the check. Use the upgrade command shown for each formula you want to update.
+
+## Bundled CLI and first checks
+
+The CLI follows macOS preferred languages. Diagnostic messages in `status --json` always use Japanese. See [folder selection order](#folder-selection-order) for CLI overrides. Set `localweb` to the installed binary in each Terminal session. Change the HTTP and health ports only while Apache is stopped. Do not start a separate Homebrew service for the app.
+
+```sh
+localweb="/path/to/Local Web Stack.app/Contents/MacOS/localweb"
+"$localweb" --help
+"$localweb" --version
+"$localweb" init --shared-root /path/to/shared
+"$localweb" ports --site 18080 --health 18079
+"$localweb" doctor
+"$localweb" php list --reload
+```
+
+## Replace the app
+
+Use **Stop and Save** for serving sites, or **Stop** in htdocs mode, then quit. Extract the new ZIP and replace `Local Web Stack.app` in `/Applications/` or `~/Applications/`, then open the new copy. Keep the data folder and per-Mac local root in place. If you use `LOCALWEB_HOME`, launch with the same path.
+
+## Troubleshooting
+
+- To move the data folder, stop services on this Mac. Move the entire folder, including `htdocs` and `sites.json`. If the folder is shared, wait for the move to sync. Verify the original path is gone, then open **Local Web Stack → Settings…** (⌘,) and click **Choose Folder…** or `localweb init --shared-root "<new folder>"`. Check the site list before starting services.
+- If a service shows **Startup Failed**, check the error and logs. If the port is in use, identify the process and choose a free port after stopping Apache.
+- If the service is running and a site shows **Needs review**, check its HTTP status, the PHP version it actually uses, and PHP requirements of its plugins.
+- If `.htaccess` uses `php_value` or `php_flag`, review the values and move the settings to a PHP-FPM-compatible location such as `.user.ini` before starting.
+- If a generation cannot be restored, check free space and the database series in **Diagnostics**, then review history errors and synchronization status.

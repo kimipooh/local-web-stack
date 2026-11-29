@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Local Web Stack Help</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --paper: #fff;
+      --ink: #20282c;
+      --secondary: #505e66;
+      --panel: #f0f5f6;
+      --line: #b9c8cf;
+      --accent: #005b64;
+      --warning: #fff3d7;
+      --warning-line: #94600f;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #192024;
+        --ink: #edf3f5;
+        --secondary: #b7c6cc;
+        --panel: #263337;
+        --line: #51686e;
+        --accent: #8cdfe6;
+        --warning: #3a2f1f;
+        --warning-line: #dfb36b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font: 1rem/1.7 system-ui, sans-serif;
+      overflow-wrap: anywhere;
+    }
+    main { max-width: 52rem; margin: auto; padding: 1.5rem clamp(1rem, 4vw, 2rem) 2.5rem; }
+    h1, h2, h3 { line-height: 1.35; }
+    h1 { font-size: 1.75rem; margin: 0 0 1rem; }
+    h2 { font-size: 1.35rem; padding-bottom: .35rem; border-bottom: 1px solid var(--line); }
+    h3 { font-size: 1.08rem; margin-bottom: .4rem; }
+    h3 + p { margin-top: .4rem; }
+    section { margin-top: 2rem; scroll-margin-top: 1rem; }
+    a { color: var(--accent); text-underline-offset: .15em; }
+    a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    nav, .note { padding: .85rem 1rem; border-radius: .4rem; }
+    nav { background: var(--panel); border: 1px solid var(--line); }
+    nav h2 { font-size: 1.05rem; border: 0; padding: 0; margin: 0 0 .35rem; }
+    nav ul { margin: 0; padding-left: 1.3rem; columns: 2 15rem; }
+    nav li { break-inside: avoid; margin-bottom: .2rem; }
+    .note { background: var(--warning); border-inline-start: 3px solid var(--warning-line); }
+    details pre { white-space: pre-wrap; }
+    code { background: var(--panel); padding: .06em .28em; border-radius: .2em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid var(--line); padding: .5rem .65rem; text-align: left; vertical-align: top; }
+    thead { background: var(--panel); }
+    tbody th { font-weight: 500; }
+    figure { margin: 1rem 0; }
+    figcaption { margin-top: .4rem; color: var(--secondary); }
+    .diagram { display: block; width: 100%; height: auto; color: var(--ink); }
+    .diagram text { fill: currentColor; font-size: 15px; }
+    .diagram .label { font-size: 14px; }
+    .diagram .heading { font-size: 18px; font-weight: 700; }
+    .diagram .group { fill: var(--panel); stroke: var(--line); }
+    .diagram .node { fill: var(--paper); stroke: var(--line); }
+    .diagram .connector, .diagram .flow { fill: none; stroke: var(--accent); stroke-width: 2; }
+    .diagram .flow { marker-end: url(#arrow); }
+    .diagram marker path { fill: var(--accent); }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Local Web Stack Help</h1>
+  <nav aria-labelledby="contents">
+    <h2 id="contents">Contents</h2>
+    <ul>
+      <li><a href="#overview">Overview</a></li>
+      <li><a href="#setup">Initial setup</a></li>
+      <li><a href="#architecture">Data folder and local environment</a></li>
+      <li><a href="#software">Required software</a></li>
+      <li><a href="#sites">Create or delete a site</a></li>
+      <li><a href="#start">Start, open, and stop sites</a></li>
+      <li><a href="#mamp-import">Import WordPress from MAMP</a></li>
+      <li><a href="#database">Save and restore a database</a></li>
+      <li><a href="#local-environment">Switch local environment folders</a></li>
+      <li><a href="#configuration">Shared settings</a></li>
+      <li><a href="#troubleshooting">Troubleshooting</a></li>
+      <li><a href="#version">Version information</a></li>
+    </ul>
+  </nav>
+
+  <section id="overview">
+    <h2>Overview</h2>
+    <p>Use Local Web Stack to run static, PHP, and WordPress sites on your Mac. Open <strong>Help</strong> in the dashboard whenever you need these steps.</p>
+  </section>
+
+  <section id="setup">
+    <h2>Initial setup</h2>
+    <ol>
+      <li>Install Homebrew and the <a href="#software">required software</a>, then open <code>Local Web Stack.app</code>.</li>
+      <li>Click <strong>Choose Data Folder…</strong>. For one Mac, choose a folder such as <code>~/LocalWebData</code>. An empty folder is initialized for you. If you already share sites, choose the synced data folder on this Mac.</li>
+      <li>When <strong>Sites</strong> appears, you can add or start a site. To choose the folder again after moving it, choose <strong>Local Web Stack → Settings…</strong> (⌘,), then click <strong>Choose Folder…</strong>.</li>
+    </ol>
+  </section>
+
+  <section id="architecture">
+    <h2>Data folder and local environment</h2>
+    <p id="files">The data folder holds site files, site registrations, shared Apache and PHP settings, and saved database generations. The Local Environment Folder (default <code>~/Documents/LocalWeb</code>) holds the live database, logs, runtime settings, and backups for this Mac. Keep it outside synced storage.</p>
+    <figure>
+      <svg class="diagram" viewBox="0 0 660 440" role="img" aria-labelledby="diagram-title diagram-description">
+        <title id="diagram-title">The data folder and each Mac</title>
+        <desc id="diagram-description">Each Mac reads sites and shared settings from the data folder. Stop and Save publishes a database generation. Other Macs restore it as needed.</desc>
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M0 0 10 5 0 10Z"/>
+          </marker>
+        </defs>
+
+        <rect class="group" x="10" y="8" width="640" height="82" rx="9"/>
+        <text class="heading" x="30" y="38">Data Folder</text>
+        <text x="30" y="67">htdocs/</text>
+        <text x="107" y="67">config/</text>
+        <text x="181" y="67">sites.json</text>
+        <text x="332" y="67">db-dumps/</text>
+
+        <rect class="group" x="10" y="173" width="640" height="259" rx="9"/>
+        <path class="connector" d="M80 90V106 M287 90V106 M433 173V153"/>
+        <path class="flow" d="M80 153V173"/>
+        <path class="flow" d="M287 153V173"/>
+        <path class="flow" d="M433 106V90"/>
+        <g text-anchor="middle" class="label">
+          <text x="80" y="123">Load sites</text>
+          <text x="80" y="146">and settings</text>
+          <text x="287" y="123">Restore as needed</text>
+          <text x="287" y="146">on another Mac</text>
+          <text x="433" y="123">Stop and Save</text>
+          <text x="433" y="146">Publish generation</text>
+        </g>
+
+        <text class="heading" x="30" y="202">Each Mac · Local Web Stack</text>
+        <text x="30" y="227">Local environment folder</text>
+        <path class="flow" d="M109 236V285"/>
+        <text class="label" x="121" y="261">Start</text>
+        <text class="label" x="293" y="274">Homebrew binaries</text>
+
+        <rect class="node" x="30" y="286" width="158" height="42" rx="6"/>
+        <rect class="node" x="251" y="286" width="158" height="42" rx="6"/>
+        <rect class="node" x="472" y="286" width="158" height="42" rx="6"/>
+        <path class="flow" d="M188 307H251"/>
+        <path class="flow" d="M409 307H472"/>
+        <path class="flow" d="M109 328V374"/>
+        <text class="label" x="121" y="354">Serve on localhost</text>
+        <rect class="node" x="30" y="375" width="158" height="36" rx="6"/>
+        <g text-anchor="middle">
+          <text x="109" y="312">Apache</text>
+          <text x="330" y="312">PHP-FPM</text>
+          <text x="551" y="312">MariaDB</text>
+          <text x="551" y="350" class="label">Live DB on this Mac</text>
+          <text x="109" y="399">Browser</text>
+        </g>
+      </svg>
+    </figure>
+  </section>
+
+  <section id="software">
+    <h2>Required software</h2>
+    <p id="requirements">Use an Apple silicon Mac with macOS 13 or later and <a href="https://brew.sh/">Homebrew</a>. On a fresh setup, install Apache, MariaDB, and standard PHP.</p>
+    <pre><code>brew install httpd mariadb@11.8
+brew install php</code></pre>
+    <p>Open <strong>Check Required Software…</strong> to see installed versions and available Homebrew updates. If the information looks stale, run <code>brew update</code>, reopen the check, and run the upgrade commands it displays for the software you want to update.</p>
+    <h3 id="switch-php">Choose a PHP series</h3>
+    <p>Install additional Homebrew PHP series when you need to match a server or check site compatibility. Click <strong>Redetect PHP</strong>, then use <strong>PHP Series</strong> in the site details or in <strong>Apache + PHP</strong> mode. The app applies the new series to a running registered site. In <strong>Apache + PHP</strong> mode, click <strong>Start</strong> after selecting the series.</p>
+    <p id="php85-test">See the published setup guide for tested PHP versions and WordPress compatibility.</p>
+    <h3 id="wordpress-memory">WordPress extraction memory</h3>
+    <p>If WP-CLI runs out of memory while extracting WordPress, check the main <code>php.ini</code> for the selected PHP series. This example uses Homebrew’s standard PHP. Substitute its formula name if you selected a different series.</p>
+    <pre><code>PHP_INI_SCAN_DIR= "$(brew --prefix php)/bin/php" --ini</code></pre>
+    <p>Set <code>memory_limit = 256M</code> or higher in the <strong>Loaded Configuration File</strong>, then retry. The app’s WP-CLI reads the main file and skips <code>conf.d</code> and shared <code>config/php.ini</code>. Changing the main file also affects other PHP processes using that series.</p>
+  </section>
+
+  <section id="sites">
+    <h2>Create or delete a site</h2>
+    <p>Click <strong>Add Site…</strong>, choose <strong>Static Site</strong> or <strong>Empty PHP Site</strong>, enter a site ID, then click <strong>Create</strong>. For an empty PHP site, choose a <strong>PHP Series</strong> and enable <strong>Create a database</strong> if needed. Use <strong>Existing Folder</strong> to select a folder under <code>htdocs/</code>.</p>
+    <h3 id="create-wordpress">Create a WordPress site</h3>
+    <p>Run <code>brew install wp-cli</code>. If htdocs mode is running, click <strong>Stop</strong>. Click <strong>Add Site…</strong>, choose <strong>WordPress</strong>, and enter a site ID and administrator details. Select a compatible PHP series, <a href="#wordpress-memory">check the extraction memory limit</a>, then click <strong>Create</strong>. Start the site and sign in at <code>/wp-admin/</code> under its URL.</p>
+    <h3 id="manual-cms">Install another CMS</h3>
+    <p>Put the CMS files in the empty PHP site’s folder. Start the site and open its installer. If it needs a database, open <strong>Connection Details</strong> and use a CMS that supports a Unix socket. See the published CMS guide for connection examples.</p>
+    <h3 id="delete-site">Delete a site</h3>
+    <p>Stop the site, click <strong>Delete Site…</strong>, and review what will be removed. The app removes the registration and dedicated local database. The site folder stays by default. Select <strong>Move the folder to Trash as well</strong> to trash an app-created folder. A pre-deletion dump stays in <code>backups/</code>, and any saved generations move to <code>deleted-site-generations/</code>. A database referenced by other sites stays available.</p>
+    <p>If an interrupted deletion appears, click <strong>Finish Deletion</strong> and choose <strong>Discard Interruption Record</strong> to leave the remaining files and data in place, including when a conflict blocks resuming. In the CLI, run <code>site resume-delete --id &lt;id&gt; --dry-run</code>, then repeat with <code>--yes --plan-token &lt;UUID&gt; --discard-record</code> in place of <code>--dry-run</code>.</p>
+  </section>
+
+  <section id="start">
+    <h2>Start, open, and stop sites</h2>
+    <ol>
+      <li>Choose <strong>Site</strong> under <strong>Startup Mode</strong>, select a registered site, and click <strong>Start</strong>.</li>
+      <li>Click <strong>Open Site</strong> to view it in the browser.</li>
+      <li>Use <strong>Stop and Save</strong> when you finish. In <strong>Apache Only</strong> or <strong>Apache + PHP</strong> mode, the app serves <code>htdocs/</code> directly. Click <strong>Stop</strong> to end that session.</li>
+    </ol>
+  </section>
+
+  <section id="mamp-import">
+    <h2>Import WordPress from MAMP</h2>
+    <p>Use a single-site WordPress installation with MAMP MySQL 8.0.46. Install WP-CLI and a compatible Homebrew PHP series. For multisite and unsupported layouts, see the published MAMP migration guide.</p>
+    <ol>
+      <li>Stop MySQL in MAMP and keep it stopped during import. Click <strong>Import from MAMP…</strong> and <strong>Check Again</strong> if prompted.</li>
+      <li>Select the source by folder and database name. If it is missing, use <strong>Choose Another Folder…</strong> and pick the folder containing <code>wp-config.php</code>.</li>
+      <li>Enter the site ID, choose the PHP series, and click <strong>Import</strong>. Check the result with <strong>Open Site</strong>, then use <strong>Stop and Save</strong>.</li>
+    </ol>
+    <p>Import stops if the source <code>DB_NAME</code> or <code>DB_HOST</code> does not match MAMP, DB constants are defined outside <code>wp-config.php</code>, or <code>WP_CONTENT_DIR</code> cannot be resolved, points outside the site, or contains a <code>db.php</code> drop-in. The importer checks WordPress’s actual database, Unix socket, data directory, and table prefix before URL replacement, so if it stops, review the reported values and the relevant configuration, <code>db.php</code> and <code>mu-plugins</code>.</p>
+    <h3 id="update-wordpress">Check the imported WordPress site</h3>
+    <p>Sign in at <code>/wp-admin/</code> and check core, plugins, and themes under <strong>Dashboard → Updates</strong>. If import reports a Unix socket path error, use a shorter <a href="#local-environment">local environment folder</a>.</p>
+  </section>
+
+  <section id="database">
+    <h2>Save and restore a database</h2>
+    <p>Use <strong>Save Database</strong> to create a saved generation while serving a site with a database. Later changes remain local until saved. Use <strong>Stop and Save</strong> when you finish.</p>
+    <p>To use an earlier saved generation, select it in the site history and use <strong>Restore…</strong>. The app stops the site and replaces the local database, including any unsaved changes.</p>
+    <h3 id="switch-mac">Switch to another Mac</h3>
+    <p>Use <strong>Stop and Save</strong> before leaving the first Mac and wait for sync on both Macs. Then start the site on the other Mac. The app restores a saved generation if you have no local database, or advances a clean local copy when the saved history continues from it. If the histories have branched, review them and restore the generation you want.</p>
+  </section>
+
+  <section id="local-environment">
+    <h2>Switch local environment folders</h2>
+    <ol>
+      <li>Choose <strong>Local Web Stack → Settings…</strong> (⌘,) or click <strong>Settings</strong> in the dashboard. Click <strong>Choose Local Environment Folder…</strong> and select an empty folder or an existing local environment. Use a short, writable path outside synced storage and separate from the data folder.</li>
+      <li>Check <strong>Current folder</strong> and <strong>Folder to use on next launch</strong>. Use <strong>Cancel Pending Switch</strong> to keep the current choice.</li>
+      <li>Quitting normally stops and saves running sites. When you reopen the app, the switch stays pending and the app explains why if services are still running (for example, because the CLI or another instance started them) or the app cannot verify that they have stopped.</li>
+    </ol>
+    <p>For an empty folder, choose the data folder again. For shared sites, start from saved database generations. An existing local environment uses its own data folder setting. The old database, logs, settings, and backups stay in their original folder. To go back, select the previous folder and reopen the app.</p>
+    <p><code>LOCALWEB_HOME</code> overrides the saved choice and disables switching in Settings. The CLI takes <code>--home</code> first, then <code>LOCALWEB_HOME</code>, then the setting already applied at GUI startup, then <code>~/Documents/LocalWeb</code>. The CLI leaves pending choices for the GUI to apply.</p>
+  </section>
+
+  <section id="configuration">
+    <h2>Shared settings</h2>
+    <p>Keep Apache and PHP settings shared by your Macs in the data folder’s <code>config/apache.conf</code> and <code>config/php.ini</code>. Restart the relevant services after changes. For examples, see the published data sharing guide.</p>
+  </section>
+
+  <section id="troubleshooting">
+    <h2>Troubleshooting</h2>
+    <p>If a service fails to start, check its status and <strong>Open Logs</strong>. If a port is occupied, stop Apache before changing the port in Settings (⌘,). If a database cannot be restored, check <strong>Diagnostics</strong>, the site’s history, and sync status.</p>
+    <p id="replace-app">For app replacement and detailed setup steps, see the published setup guide. Keep using the same local environment and data folders after replacing the app.</p>
+  </section>
+
+  <section id="version">
+    <h2>Version information</h2>
+    <p>Choose About Local Web Stack in the app menu to see the version and build number.</p>
+    <p>Copyright © 2026 Kimiya Kitani</p>
+    <details>
+      <summary>MIT License</summary>
+      <pre lang="en">MIT License
+
+Copyright (c) 2026 Kimiya Kitani
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the &quot;Software&quot;), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.</pre>
+    </details>
+  </section>
+</main>
+</body>
+</html>

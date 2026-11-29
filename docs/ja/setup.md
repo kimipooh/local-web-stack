@@ -1,0 +1,133 @@
+# 導入と初回設定
+
+[English](../en/setup.md) · [README](../../README.ja.md)
+
+<a name="入手と起動"></a>
+
+## アプリの入手と移動
+
+Apple Silicon（arm64）向けのビルド済みアプリは、GitHub Releases から ZIP をダウンロードしてください。ZIP を展開し、`Local Web Stack.app` をアプリケーションフォルダ（`/Applications/`）またはホームフォルダ内の `Applications` フォルダ（`~/Applications/`）に移動します。
+
+ソースからビルド・梱包する場合は、[開発ガイド](development.md)を参照してください。
+
+## 依存ソフトと PHP 系列
+
+[Homebrew](https://brew.sh/ja/) を導入し、Apache、MariaDB、Homebrew の標準の安定版 PHP をインストールします。WordPress の新規作成や取り込みには WP-CLI も導入します。Homebrew は `wp-cli` の依存として標準の `php` も導入します。
+
+```sh
+brew install httpd mariadb@11.8
+brew install php
+brew install wp-cli
+brew info php
+brew info php@8.5
+```
+
+2026-11-28 の確認時点では標準の `php` は 8.6 系（検証機では 8.6.0）で、一つ前の系列は `php@8.5`（8.5.13）として提供されています。複数の系列を入れると、PHP を更新したときの動作を比較したり、実際のサーバーと同じ系列で互換性を確認したりできます。例えば、標準の PHP が 8.6 系のときは `brew install php@8.5` で一つ前の系列を併用できます。実際のサーバーに合わせる場合は、Homebrew Formulae に提供されている系列を `brew install php@<系列>` の形で指定します。例えば、サーバーが PHP 8.3 系なら `brew install php@8.3` を使います。[Homebrew の PHP formula](https://formulae.brew.sh/formula/php)
+
+## アプリを開く
+
+依存ソフトを導入したら、`Local Web Stack.app` を開きます。
+
+macOS が起動を止めた場合は、アプリを確認してから「システム設定」の「プライバシーとセキュリティ」を開きます。「このまま開く」が表示されていれば選択します。[Apple の手順](https://support.apple.com/ja-jp/102445)
+
+アプリは Homebrew の `opt/` の `php` と `php@<メジャー>.<マイナー>` を検索し、実行可能な CLI が返すメジャー・マイナーバージョンで系列を判定します。配信用の FPM は CLI と同じ完全なバージョンを返す必要があります。アプリを開き、ダッシュボードで「PHP を再検出」を押します。「サイトを追加…」の「PHP 系列」か同梱 CLI の `--php` で、用途と CMS の互換性に合った系列を選びます。サイト作成時に系列を省略すると、アプリは配信に使える 8.6 を優先し、使えない場合は配信に使える最新系列を選びます。サービスはアプリが起動します。[サイト作成例](sites.md#サイトの作成と起動)
+
+## PHP と WordPress の公式互換性
+
+PHP 8.6 は 2028-12-31 まで通常サポート、2030-12-31 まで重大なセキュリティ修正を受けられます。PHP 8.5 は 2027-12-31 まで通常サポート、2029-12-31 まで重大なセキュリティ修正を受けられます。PHP 8.2 のセキュリティサポートは 2026-12-31 までです。[PHP のサポート期間](https://www.php.net/supported-versions.php)
+
+WordPress Core の公式互換表では、WordPress 6.9、7.0、7.1 の PHP 8.5 欄はいずれも **Y** です。PHP 8.5 は WordPress 6.9 で「beta support」として導入され、Core チームは 2026 年 5 月にこの区分名を廃止しました。2026-11-28 の確認時点では PHP 8.6 の欄はありません。テーマとプラグインは個別に確認してください。[WordPress の互換表](https://make.wordpress.org/core/handbook/references/php-compatibility-and-wordpress-versions/)
+
+## アプリの要件
+
+Apple Silicon と macOS 13 以降を使います。アプリが管理する MariaDB は `mariadb@11.8` です。PHP の配信には選択系列の実行可能な PHP-FPM が必要です。MAMP の取り込みには MySQL 8.0.46、WordPress の新規作成には WP-CLI と選択系列の PHP CLI が必要です。
+
+## PHP 8.5 の実測
+
+2026-11-28 に Local Web Stack 0.9.2 で、空の PHP サイトを PHP-FPM 8.5.13（`fpm-fcgi`）で配信できました。検証機では 128M で通常の WordPress 作成に失敗しました。分離環境で WP-CLI だけを 256M にすると、Local Web Stack 0.9.2 による WordPress 7.1.5（ja）の作成と管理画面へのログインが通りました。展開に対する効果は、別途 `-d memory_limit=256M` を指定した WP-CLI のダウンロード単独試験で確認しました。アプリの試験時は主 `php.ini` を変更していません。
+
+## WordPress 展開時のメモリ不足
+
+WP-CLI が WordPress を展開する際、PHP CLI の `memory_limit` が 128M だと不足することがあります。2026-11-28 に WP-CLI 2.12.0 の日本語版 `core download` 単独試験を行い、PHP 8.3.37 と 8.5.13 で不足を再現しました。PHP 8.6.0 は同じ上限でダウンロードと展開に成功しました。この試験には PHP 8.6 での配信、サイト作成、ログインは含まれません。
+
+アプリと同じく追加 ini の読み込みを止めて、選択した系列の主ファイルと上限を確認します。以下は標準の `php` の例です。別系列では、両方のコマンドで `--prefix` の後の `php` を `php@8.5` などの対象 formula に置き換えます。
+
+```sh
+PHP_INI_SCAN_DIR= "$(brew --prefix php)/bin/php" --ini
+PHP_INI_SCAN_DIR= "$(brew --prefix php)/bin/php" -r 'echo ini_get("memory_limit"), PHP_EOL;'
+```
+
+WordPress を作る前に、**Loaded Configuration File** に表示された主ファイルで `memory_limit` を `256M` 以上に設定し、上限をもう一度確認します。アプリの WP-CLI は `conf.d` と共有の `config/php.ini` を読み込みません。主ファイルの変更は、この Mac で同じ系列を使うほかの PHP CLI や PHP-FPM にも及びます。アプリの PHP-FPM はその後に共有の `config/php.ini` を読み込みます。
+
+作成に失敗した後は、[作成失敗後に再試行する](wordpress.md#作成失敗後に再試行する)の手順に従ってください。
+
+<a name="データ保存フォルダとローカル-root"></a>
+
+## データ保存フォルダとローカル環境フォルダ（ローカル root）
+
+ダッシュボードで「データ保存フォルダを選択…」を押します。設定画面（「Local Web Stack」→「設定…」または ⌘,）から指定する場合は「フォルダーを選択…」を押します。空のフォルダを選ぶとアプリが初期化します。
+
+**データ保存フォルダ**は、CLI の `init --shared-root <dir>` で `--shared-root` に指定するフォルダです。直下の `htdocs/` にサイトファイル、`config/` に Apache と PHP の共通設定、`sites.json` にサイト登録、`db-dumps/` に DB の保存世代を置きます。
+
+1 台で使う場合は、同期しないローカルフォルダを選びます。選択したフォルダのサイト登録がダッシュボードに表示されます。データ保存フォルダの共有と端末の切り替えは、[データの保存・復元・共有](data-and-sync.md)を参照してください。
+
+各 Mac の**ローカル環境フォルダ**（ローカル root）には、稼働中の DB、ログ、ソケット、実行用設定、バックアップが入ります。既定の場所は `~/Documents/LocalWeb` です。同期対象外に置きます。
+
+### ローカル環境フォルダを切り替える
+
+1. 「Local Web Stack」メニューの「設定…」（⌘,）かダッシュボードの「設定」ボタンを使い、「ローカル環境フォルダを選択…」で空のフォルダか既存のローカル環境を選びます。データ保存フォルダと重ならない、短く書き込み可能なパスを使います。
+2. 「現在のフォルダ」と「次回起動時に切り替わるフォルダ」を確認します。現在のフォルダを使い続けるには「切り替えを取り消す」を押します。
+3. アプリを通常どおり終了すると、稼働中のサイトを停止して保存します。アプリを開き直した際、CLI や別のインスタンスで起動したサービスなどが残っている場合や、停止を確認できない場合は、理由が表示され、切り替えは保留されます。
+
+空のフォルダを選んだ場合は、再起動後にデータ保存フォルダを選び直します。共有サイトは保存済みの DB 世代から使います。既存のローカル環境では、その環境の `config/local.json` に記録されたデータ保存フォルダ（`sharedRoot`）を使います。DB、設定、ログ、バックアップは元のフォルダに残ります。元に戻すには、以前のフォルダを選び直してアプリを開き直します。
+
+### フォルダの選択順
+
+- GUI は `LOCALWEB_HOME`、GUI 起動時に確定した設定、`~/Documents/LocalWeb` の順に使います。
+- CLI はコマンドの前に置く `--home <dir>`、`LOCALWEB_HOME`、GUI 起動時に確定した設定、`~/Documents/LocalWeb` の順に使います。保留中の設定は GUI の起動時に切り替えが完了してから適用されます。
+
+一時的にフォルダを指定して GUI を起動するには、次のコマンドを使います。`LOCALWEB_HOME` を指定した起動では設定画面からの切り替えは無効になります。
+
+```sh
+open -n --env LOCALWEB_HOME="/path/to/local-runtime" "/path/to/Local Web Stack.app"
+```
+
+起動中のアプリには `--env` が反映されないため、`-n` で新しいインスタンスを開きます。
+
+## 表示言語・ヘルプ・診断
+
+「必要なソフトを確認…」と「診断」で設定を確認します。サービス欄の Apache と MariaDB には、この Mac でアプリが使うバイナリの版が表示されます。既定のポートはサイト用が `18080`、ヘルスチェック用が `18079` です。[空の PHP サイト](sites.md#サイトの作成と起動)を作り、URL を開いて初回の動作を確認します。
+
+ポートを変更する場合は Apache を停止し、設定画面（⌘,）でサイト用とヘルスチェック用のポートを入力して「ポートを適用」を押します。
+
+ダッシュボードの「ヘルプ」またはヘルプメニューの「Local Web Stack のヘルプ」（⌘?）から、オフラインの HTML ヘルプを開けます。目次から各手順へ移動でき、データ保存フォルダと各 Mac の関係を図で確認できます。アプリメニューの「Local Web Stack について」には、アプリのバージョン、ビルド番号、著作者が表示されます。
+
+表示には、macOS の優先する言語のうち最初に見つかった日本語または英語を使います。どちらもない場合は英語になります。「システム設定」→「一般」→「言語と地域」→「アプリケーション」で Local Web Stack を追加し、言語を選ぶとアプリとヘルプの表示言語を個別に指定できます。変更後はアプリを開き直してください。
+
+「必要なソフトを確認…」では Homebrew、Apache、MariaDB、登録サイトまたは Apache＋PHP モードの PHP 系列を確認します。ローカルタグと formula の情報を使い、版を比較できる場合は更新を表示します。WP-CLI、WordPress、MAMP、セキュリティ修正は別に確認してください。情報が古ければ `brew update` を実行して画面を開き直します。更新したい formula には、画面に表示された更新コマンドを使います。
+
+## 同梱 CLI と初回確認
+
+CLI の出力は macOS の優先言語に従います。`status --json` に含まれる診断メッセージは常に日本語です。CLI でフォルダを指定する場合は[フォルダの選択順](#フォルダの選択順)を参照してください。各 Terminal セッションで `localweb` に同梱の実行ファイルを設定します。HTTP とヘルスチェックのポートは Apache 停止中に変更します。アプリ用に Homebrew のサービスを別途起動する必要はありません。
+
+```sh
+localweb="/path/to/Local Web Stack.app/Contents/MacOS/localweb"
+"$localweb" --help
+"$localweb" --version
+"$localweb" init --shared-root /path/to/shared
+"$localweb" ports --site 18080 --health 18079
+"$localweb" doctor
+"$localweb" php list --reload
+```
+
+## アプリの入れ替え
+
+稼働中のサイトは「停止して保存」、htdocs モードでは「停止」を選び、アプリを終了します。新しい ZIP を展開し、`/Applications/` または `~/Applications/` の `Local Web Stack.app` を入れ替えてから開きます。データ保存フォルダと各 Mac のローカル root はそのまま使えます。`LOCALWEB_HOME` を使う場合は同じパスを指定します。
+
+## トラブルシューティング
+
+- データ保存フォルダを移動する場合は、この Mac のサービスを停止してから、`htdocs` と `sites.json` を含むデータ保存フォルダ全体を移動します。共有している場合は、移動後の同期が完了するまで待ちます。移動前のパスがなくなったことを確認し、「Local Web Stack」メニューの「設定…」（⌘,）→「フォルダーを選択…」で移動先を選びます。CLI では `localweb init --shared-root "<移動先のパス>"` を実行します。サイト一覧を確認してからサービスを起動してください。
+- サービスが「起動失敗」の場合は詳細のエラーとログを確認します。ポート競合なら占有相手を確認し、Apache 停止後に別のポートを指定します。
+- サービスが稼働中でサイトだけ「要確認」の場合は、サイトの HTTP 状態、実際に使用された PHP バージョン、プラグインの PHP 要件を確認します。
+- `.htaccess` の `php_value` や `php_flag` が検出されたサイトは、値を確認して、FPM が利用できる設定を `.user.ini` 等に移してから起動します。
+- 世代が復元できない場合は「診断」で空き容量と DB の系列を確認し、履歴のエラーと同期状態を確認します。

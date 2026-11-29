@@ -1,0 +1,438 @@
+import Darwin
+import Foundation
+import LocalWebCore
+
+private func cliText(_ key: String, _ arguments: String...) -> String {
+    Localization.text("cli." + key, arguments: arguments)
+}
+
+private struct UsageError: LocalizedError {
+    let errorDescription: String?
+    init(_ text: String) { errorDescription = text }
+}
+
+private struct RestartGuidance: LocalizedError {
+    let errorDescription: String?
+}
+
+private struct Options {
+    var values: [String: String] = [:]
+    var flags: Set<String> = []
+
+    init(_ words: ArraySlice<String>, values keys: Set<String> = [], flags allowed: Set<String> = [],
+         reportOption: Bool = true) throws {
+        var args = Array(words)
+        while !args.isEmpty {
+            let option = args.removeFirst()
+            if allowed.contains(option), flags.insert(option).inserted { continue }
+            guard keys.contains(option), values[option] == nil,
+                  let value = args.first, !value.hasPrefix("--"), !value.isEmpty else {
+                throw UsageError(cliText("invalid-option") + (reportOption ? ": \(option)" : ""))
+            }
+            values[option] = args.removeFirst()
+        }
+    }
+
+    func require(_ key: String) throws -> String {
+        guard let value = values[key] else { throw UsageError(cliText("required-option", key)) }
+        return value
+    }
+}
+
+@main
+struct CLI {
+    static func main() async {
+        umask(0o077)
+        signal(SIGPIPE, SIG_IGN)
+        do { try await run(Array(CommandLine.arguments.dropFirst())) }
+        catch {
+            FileHandle.standardError.write(Data(("localweb: \(error.localizedDescription)\n").utf8))
+            exit(error is UsageError ? 2 : 1)
+        }
+    }
+
+    static func run(_ arguments: [String]) async throws {
+        var args = arguments
+        var home: String?
+        if args.first == "--home" {
+            guard args.count > 1, !args[1].isEmpty, !args[1].hasPrefix("--") else {
+                throw UsageError(cliText("home-required"))
+            }
+            home = args[1]
+            args.removeFirst(2)
+        }
+        guard let name = args.first else { print(help); return }
+        let rest = args.dropFirst()
+        switch name {
+        case "--version":
+            _ = try Options(rest)
+            print("localweb \(LocalStack.version)")
+            return
+        case "--help", "help":
+            _ = try Options(rest)
+            print(help)
+            return
+        case "php":
+            guard rest.first == "list" else { throw UsageError(cliText("php-usage")) }
+            _ = try Options(rest.dropFirst(), flags: ["--reload"])
+            print(cliText("php-columns"))
+            for php in Discovery.php() {
+                print([php.series, php.version, php.cli.path, php.fpm?.path ?? "—", php.fpm == nil ? cliText("unavailable") : cliText("available")]
+                    .joined(separator: "\t"))
+            }
+            return
+        default:
+            break
+        }
+
+        let environment = LocalEnvironmentPreferences().resolve(explicitHome: home.map(fileURL))
+        if let warning = environment.warning {
+            FileHandle.standardError.write(Data(("localweb: \(warning)\n").utf8))
+        }
+        let stack = LocalStack(home: environment.current)
+        if name == "doctor" {
+            _ = try Options(rest)
+            print(stack.diagnosticReport().joined(separator: "\n"))
+            return
+        }
+
+        var siteID: String?
+        do {
+            try await execute(name, rest, stack: stack, siteID: &siteID)
+        } catch let restart as MariaDBRestartRequired {
+            let command = "localweb --home \(shellArgument(stack.home.path))"
+            let start = siteID.map { cliText("restart-site", "\(command) start \(shellArgument($0))") } ??
+                cliText("restart-site-id")
+            let guidance = cliText("restart-guidance", "\(command) stop", start)
+            throw RestartGuidance(errorDescription: restart.localizedDescription + "\n" + guidance)
+        }
+    }
+
+    private static func shellArgument(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func execute(_ name: String, _ rest: ArraySlice<String>, stack: LocalStack,
+                                siteID: inout String?) async throws {
+        switch name {
+        case "init":
+            let options = try Options(rest, values: ["--shared-root"])
+            try stack.initialize(sharedRoot: fileURL(options.require("--shared-root")))
+        case "ports":
+            let options = try Options(rest, values: ["--site", "--health"])
+            guard let site = try UInt16(options.require("--site")),
+                  let health = try UInt16(options.require("--health")) else {
+                throw UsageError(cliText("integer-ports"))
+            }
+            try stack.setPorts(site: site, health: health)
+        case "site":
+            try site(rest, stack: stack, siteID: &siteID)
+        case "start":
+            siteID = try optionalSite(rest)
+            try stack.start(site: siteID)
+        case "htdocs":
+            guard rest.first == "start" else { throw UsageError(cliText("htdocs-usage")) }
+            let options = try Options(rest.dropFirst(), values: ["--php"])
+            try stack.startHtdocs(php: options.values["--php"])
+        case "save":
+            if rest.first == "--keep-running" {
+                guard let id = try optionalSite(rest.dropFirst()) else { throw UsageError(cliText("site-required")) }
+                siteID = id
+                if let generation = try stack.saveKeepingServices(site: id) {
+                    print(cliText("saved-generation", id, generation.id, generation.createdAt.formatted(.dateTime.locale(Locale(identifier: Localization.language)))))
+                } else {
+                    print(cliText("no-changes", id))
+                }
+            } else {
+                siteID = try optionalSite(rest)
+                for message in try stack.save(site: siteID) { print(message) }
+            }
+        case "sync":
+            guard rest.first == "status" else { throw UsageError(cliText("sync-usage")) }
+            siteID = try optionalSite(rest.dropFirst())
+            for message in try stack.syncStatus(site: siteID) { print(message) }
+        case "restore":
+            guard let site = rest.first, !site.hasPrefix("--") else { throw UsageError(cliText("site-required")) }
+            let options = try Options(rest.dropFirst(), values: ["--generation"])
+            siteID = site
+            try stack.restore(site: site, generation: options.require("--generation"))
+        case "migrate":
+            switch rest.first {
+            case "mamp-site":
+                let options = try Options(rest.dropFirst(), values: ["--folder", "--id", "--path", "--php", "--name"])
+                let result = try stack.importMAMPSite(
+                    folder: fileURL(options.require("--folder")), id: options.require("--id"),
+                    path: options.values["--path"], name: options.values["--name"], php: options.values["--php"]
+                ) { stage in
+                    FileHandle.standardError.write(Data((stage.progressLabel + "\n").utf8))
+                }
+                print(cliText("site-url", result.url.absoluteString))
+                print(cliText("migration-job", result.job.path))
+                for warning in result.warnings {
+                    FileHandle.standardError.write(Data((cliText("warning", warning) + "\n").utf8))
+                }
+            case "check-datadir":
+                _ = try Options(rest.dropFirst())
+                try stack.verifyMigrationDatabase()
+            case "mamp-inspect":
+                _ = try Options(rest.dropFirst())
+                print(try Discovery.inspectMAMP().joined(separator: "\n"))
+            case "mamp-dump":
+                let options = try Options(rest.dropFirst(), values: ["--databases"])
+                let names = try options.require("--databases").components(separatedBy: ",")
+                print(try stack.dumpMAMP(databases: names).path)
+            case "mamp-compare":
+                let options = try Options(rest.dropFirst(), values: ["--migration"])
+                for result in try stack.compareMAMP(job: fileURL(options.require("--migration"))) { print(result) }
+            case "mamp-import":
+                let options = try Options(rest.dropFirst(), values: ["--migration", "--site"], flags: ["--keep-database-running"])
+                let id = try options.require("--site")
+                siteID = id
+                try stack.importMAMP(site: id, job: fileURL(options.require("--migration")),
+                                     keepDatabaseRunning: options.flags.contains("--keep-database-running"))
+            default:
+                throw UsageError(cliText("migrate-usage"))
+            }
+        case "stop":
+            _ = try Options(rest)
+            try stack.stop()
+        case "status":
+            let options = try Options(rest, flags: ["--json", "--check-pages"])
+            let checkPages = options.flags.contains("--check-pages")
+            if options.flags.contains("--json") {
+                print(try await statusJSON(stack: stack, checkPages: checkPages))
+            } else {
+                let status = try await stack.status(checkPages: checkPages)
+                let format = ISO8601DateFormatter()
+                for service in status.services {
+                    var text = "\(service.service)  \(service.state.label)  \(format.string(from: service.checkedAt))"
+                    if let message = service.error { text += "  \(message)" }
+                    print(text)
+                }
+                for site in status.sites {
+                    var text = "site \(site.id)  \(site.php.map { "PHP \($0)" } ?? "static")"
+                    if let version = site.version { text += "  " + cliText("actual-php", version) }
+                    if let message = site.error {
+                        text += "  " + (site.requiresReview == true ? cliText("requires-review", message) : message)
+                    }
+                    print(text)
+                }
+                print("mode \(status.mode.rawValue)" + (status.php.map { "  PHP \($0)" } ?? ""))
+            }
+        case "logs":
+            guard rest.count == 1, let service = rest.first else { throw UsageError(cliText("logs-usage")) }
+            print(try stack.logs(service), terminator: "")
+        default:
+            throw UsageError(cliText("unknown-command", name))
+        }
+    }
+
+    // Status JSON retains the original service values and Japanese app diagnostics.
+    static func statusJSON(stack: LocalStack, checkPages: Bool) async throws -> String {
+        let status = try await Localization.$languageOverride.withValue("ja") {
+            try await stack.status(checkPages: checkPages)
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return String(decoding: try encoder.encode(status), as: UTF8.self)
+    }
+
+    private static func site(_ args: ArraySlice<String>, stack: LocalStack, siteID: inout String?) throws {
+        switch args.first {
+        case "create":
+            let options = try Options(args.dropFirst(),
+                                      values: ["--id", "--path", "--kind", "--php", "--name", "--locale",
+                                               "--admin-user", "--admin-email"],
+                                      flags: ["--db", "--existing-folder", "--admin-password-stdin"],
+                                      reportOption: false)
+            let id = try options.require("--id")
+            guard let kind = try SiteKind(rawValue: options.require("--kind")) else {
+                throw UsageError(cliText("kind-values"))
+            }
+            let setup: WordPressSetup?
+            if kind == .wordpress {
+                let user = try options.require("--admin-user")
+                let email = try options.require("--admin-email")
+                guard options.flags.contains("--admin-password-stdin"), isatty(STDIN_FILENO) == 0,
+                      let password = readLine(), !password.isEmpty else {
+                    throw UsageError(cliText("password-stdin"))
+                }
+                setup = WordPressSetup(locale: options.values["--locale"] ?? "ja", username: user,
+                                       email: email, password: password)
+            } else {
+                guard !options.flags.contains("--admin-password-stdin"),
+                      ["--locale", "--admin-user", "--admin-email"].allSatisfy({ options.values[$0] == nil }) else {
+                    throw UsageError(cliText("wordpress-options"))
+                }
+                setup = nil
+            }
+            if options.flags.contains("--existing-folder") { _ = try options.require("--path") }
+            try stack.createSite(id: id, path: options.values["--path"], kind: kind, php: options.values["--php"],
+                                 database: options.flags.contains("--db"), name: options.values["--name"],
+                                 existingFolder: options.flags.contains("--existing-folder"), wordpress: setup)
+            print(cliText("site-created", id))
+        case "resume-restore":
+            let options = try Options(args.dropFirst(), values: ["--id"])
+            let id = try options.require("--id")
+            siteID = id
+            try stack.resumeRestore(id: id)
+            print(cliText("restore-resumed"))
+        case "interrupted-deletions", "interrupted-restores":
+            _ = try Options(args.dropFirst())
+            if args.first == "interrupted-deletions" {
+                for id in try stack.interruptedDeletions() { print(cliText("interrupted-deletion", id)) }
+            } else {
+                for id in try stack.interruptedRestores() { print(cliText("interrupted-restore", id)) }
+            }
+            for problem in try stack.recoveryProblems() { print(problem) }
+        case "delete", "archive-local", "adopt-local", "resume-delete":
+            let operation = args.first!
+            var flags: Set<String> = ["--dry-run", "--yes"]
+            if operation == "delete" { flags.insert("--delete-folder") }
+            if operation == "resume-delete" { flags.insert("--discard-record") }
+            let options = try Options(args.dropFirst(), values: ["--id", "--plan-token"], flags: flags)
+            let id = try options.require("--id")
+            siteID = id
+            let dryRun = options.flags.contains("--dry-run")
+            guard dryRun != options.flags.contains("--yes") else {
+                throw UsageError(cliText("plan-mode"))
+            }
+            let deleteFolder = options.flags.contains("--delete-folder")
+            let discardRecord = options.flags.contains("--discard-record")
+            if dryRun {
+                guard options.values["--plan-token"] == nil else { throw UsageError(cliText("token-with-yes")) }
+                let token: UUID?
+                switch operation {
+                case "delete":
+                    let plan = try stack.siteDeletionPlan(id: id, deleteFolder: deleteFolder, remember: true)
+                    print(cliText("delete-items"))
+                    for item in plan.removes { print("  - \(item)") }
+                    print(cliText("keep-items"))
+                    for item in plan.keeps { print("  - \(item)") }
+                    if let blocked = plan.blocked { print(blocked) }
+                    token = plan.token
+                case "archive-local":
+                    let plan = try stack.localArchivePlan(id: id, remember: true)
+                    if let database = plan.database {
+                        print(cliText("archive-database", database))
+                    } else if !plan.preservesLocalData { print(cliText("archive-state")) }
+                    if let reason = plan.retainedReason { print(reason) }
+                    token = plan.token
+                case "adopt-local":
+                    let plan = try stack.localAdoptionPlan(id: id)
+                    print(cliText("adopt-plan", plan.database, plan.creationId.uuidString, LocalAdoptionPlan.warning))
+                    token = plan.token
+                default:
+                    let plan = try stack.resumeDeletionPlan(id: id)
+                    if let blocked = plan.blocked {
+                        print(blocked)
+                    } else {
+                        print(cliText("resume-deletion-plan", id, plan.creationId.uuidString))
+                    }
+                    print(cliText("discard-deletion-instructions"))
+                    token = plan.token
+                }
+                if let token { print(cliText("confirm-token", token.uuidString)) }
+            } else {
+                guard let token = UUID(uuidString: try options.require("--plan-token")) else {
+                    throw UsageError(cliText("token-from-plan"))
+                }
+                switch operation {
+                case "delete":
+                    let notice = try stack.deleteSite(id: id, deleteFolder: deleteFolder, planToken: token)
+                    print(cliText("site-deleted", id))
+                    if let notice { print(notice) }
+                case "archive-local": print(cliText("archive-path", try stack.archiveLocalData(id: id, planToken: token).path))
+                case "adopt-local":
+                    try stack.adoptLocalData(id: id, planToken: token)
+                    print(cliText("adopted", id))
+                default:
+                    if discardRecord {
+                        try stack.discardDeletionRecord(id: id, planToken: token)
+                        print(cliText("discarded-deletion-record", id))
+                    } else {
+                        try stack.resumeDeletion(id: id, planToken: token)
+                        print(cliText("deletion-resumed", id))
+                    }
+                }
+            }
+        case "add":
+            let options = try Options(args.dropFirst(),
+                                      values: ["--id", "--path", "--kind", "--php", "--db-name", "--name", "--multisite-domain"],
+                                      flags: ["--db"])
+            guard let kind = try SiteKind(rawValue: options.require("--kind")) else {
+                throw UsageError(cliText("kind-values"))
+            }
+            try stack.addSite(id: options.require("--id"), path: options.require("--path"), kind: kind,
+                              php: options.values["--php"], database: options.flags.contains("--db"),
+                              databaseName: options.values["--db-name"], name: options.values["--name"],
+                              multisiteDomain: options.values["--multisite-domain"])
+        case "set-php":
+            let options = try Options(args.dropFirst(), values: ["--id", "--php"])
+            try stack.setPHP(site: options.require("--id"), series: options.require("--php"))
+        case "check-htaccess":
+            let options = try Options(args.dropFirst(), values: ["--id"])
+            let findings = try stack.checkHTAccess(site: options.require("--id"))
+            if findings.isEmpty { print(cliText("fpm-compatible")) }
+            else {
+                print(findings.joined(separator: "\n"))
+                print(cliText("fpm-move-settings"))
+            }
+        default:
+            throw UsageError(cliText("site-subcommand"))
+        }
+    }
+
+    static func optionalSite(_ args: ArraySlice<String>) throws -> String? {
+        guard args.count <= 1, args.first?.hasPrefix("--") != true else {
+            throw UsageError(cliText("one-site-id"))
+        }
+        return args.first
+    }
+
+    static func fileURL(_ path: String) -> URL {
+        URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+    }
+
+    static var help: String {
+        """
+        localweb [--home <dir>] <command>
+            \(cliText("help.home-precedence"))
+          --help | help
+          --version
+          doctor
+          php list [--reload]
+          init --shared-root <dir>
+            \(cliText("help.shared-root"))
+          ports --site <port> --health <port>
+          site create --id <id> --kind <static|php|wordpress> [--name <\(cliText("help.display-name"))>] [--path <\(cliText("help.relative-path"))>] [--existing-folder] [--php <\(cliText("help.series"))>] [--db]
+            WordPress: [--locale <\(cliText("help.language-code"))>] --admin-user <\(cliText("help.username"))> --admin-email <\(cliText("help.email"))> --admin-password-stdin
+          \(cliText("help.dry-run"))
+          site delete --id <id> (--dry-run | --yes --plan-token <UUID>) [--delete-folder]
+          site archive-local --id <id> (--dry-run | --yes --plan-token <UUID>)
+            \(cliText("help.archive"))
+          site interrupted-deletions
+          site resume-restore --id <id>
+          site interrupted-restores
+          site adopt-local --id <id> (--dry-run | --yes --plan-token <UUID>)
+          site resume-delete --id <id> (--dry-run | --yes --plan-token <UUID> [--discard-record])
+            \(cliText("help.resume-deletion"))
+          site add --id <id> --path <\(cliText("help.relative-path"))> --kind <static|php|wordpress> [--php <\(cliText("help.series"))>] [--db] [--db-name <\(cliText("help.database-name"))>] [--name <\(cliText("help.display-name"))>] [--multisite-domain <localhost:port>]
+          site set-php --id <id> --php <\(cliText("help.series"))>
+          site check-htaccess --id <id>
+          start [<site>] | save [<site>] | save --keep-running <site> | stop | status [--json] [--check-pages] | logs <service>
+          htdocs start [--php <\(cliText("help.series"))>]
+          sync status [<site>]
+          restore <site> --generation <id>
+          migrate mamp-site --folder <\(cliText("help.mamp-folder"))> --id <id> [--path <path>] [--php <X.Y>] [--name <\(cliText("help.display-name"))>]
+          migrate mamp-inspect | mamp-dump --databases <db[,db]>
+          migrate mamp-compare --migration <dir>
+          migrate check-datadir
+          migrate mamp-import --migration <dir> --site <site> [--keep-database-running]
+
+        \(cliText("help.minimum-version"))
+        \(cliText("help.output-language"))
+        """
+    }
+}
