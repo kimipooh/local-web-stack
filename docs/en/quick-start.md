@@ -20,7 +20,7 @@ brew install php
 ```
 
 - Creating or importing WordPress requires WP-CLI. Run `brew install wp-cli`.
-- MAMP import uses the MySQL bundled with MAMP. Import was tested with MAMP 7.6 for macOS. If a MAMP update changes the bundled MySQL, the import might fail.  See [migration requirements](mamp-migration.md#requirements-and-preparation).
+- MAMP import uses the MySQL bundled with MAMP. The import process was tested using MAMP 7.6 for macOS. Results may vary depending on the MySQL configuration and the site.  See [migration requirements](mamp-migration.md#requirements-and-preparation).
 
 See the [requirements for Local Web Stack 1.0.0](setup.md#requirements-for-local-web-stack-100) and the [WordPress extraction memory instructions](setup.md#wordpress-extraction-memory) for details.
 

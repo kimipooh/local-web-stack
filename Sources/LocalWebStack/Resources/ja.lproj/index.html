@@ -205,7 +205,7 @@ brew install php</code></pre>
 
   <section id="mamp-import">
     <h2>MAMP から WordPress を取り込む</h2>
-    <p>シングルサイトの WordPress が対象です。MAMP からの取り込みには、MAMP に同梱されている MySQL を使用します。macOS 版 MAMP 7.6 で動作確認済みです。MAMP の更新で同梱の MySQL が変わった場合は、取り込めないことがあります。同梱 MySQL で DB のコピーを一時起動し、SQL ダンプを作ります。WP-CLI と互換性のある Homebrew PHP を入れます。マルチサイトや対象外の構成については、公開の MAMP 移行ガイドを参照してください。</p>
+    <p>シングルサイトの WordPress が対象です。MAMP からの取り込みには、MAMP に同梱されている MySQL を使用します。macOS 版 MAMP 7.6 で取り込みを試しました。取り込みの可否は MySQL の構成やサイトによって異なります。同梱 MySQL で DB のコピーを一時起動し、SQL ダンプを作ります。WP-CLI と互換性のある Homebrew PHP を入れます。マルチサイトや対象外の構成については、公開の MAMP 移行ガイドを参照してください。</p>
     <ol>
       <li>MAMP で MySQL を停止し、取り込みが終わるまで停止したままにします。「MAMP から取り込む…」を押し、案内が出たら「再確認」を押します。</li>
       <li>フォルダと DB 名で取り込み元を選びます。一覧にない場合は「別のフォルダを選択…」で、<code>wp-config.php</code> があるフォルダを選びます。</li>

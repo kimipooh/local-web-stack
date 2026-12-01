@@ -31,7 +31,7 @@ flowchart LR
 
 ## Requirements
 
-Use an Apple silicon Mac with macOS 13 or later and Homebrew. A new setup uses Apache, MariaDB 11.8, and PHP-FPM. WordPress creation and MAMP imports use WP-CLI. MAMP import uses the MySQL bundled with MAMP. Import was tested with MAMP 7.6 for macOS. If a MAMP update changes the bundled MySQL, the import might fail. See the [requirements for Local Web Stack 1.0.0](docs/en/setup.md#requirements-for-local-web-stack-100) for software series and update instructions.
+Use an Apple silicon Mac with macOS 13 or later and Homebrew. A new setup uses Apache, MariaDB 11.8, and PHP-FPM. WordPress creation and MAMP imports use WP-CLI. MAMP import uses the MySQL bundled with MAMP. The import process was tested using MAMP 7.6 for macOS. Results may vary depending on the MySQL configuration and the site. See the [requirements for Local Web Stack 1.0.0](docs/en/setup.md#requirements-for-local-web-stack-100) for software series and update instructions.
 
 ## Get the app
 

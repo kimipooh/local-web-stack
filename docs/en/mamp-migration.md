@@ -4,7 +4,7 @@
 
 ## Requirements and preparation
 
-Automatic import covers single-site WordPress. MAMP import uses the MySQL bundled with MAMP. Import was tested with MAMP 7.6 for macOS. If a MAMP update changes the bundled MySQL, the import might fail. The site must be below the MAMP document root or in another folder. It cannot be the document root itself or contain a nested WordPress installation. For an existing network, see “Migrate an existing multisite network” below.
+Automatic import covers single-site WordPress. MAMP import uses the MySQL bundled with MAMP. The import process was tested using MAMP 7.6 for macOS. Results may vary depending on the MySQL configuration and the site. The site must be below the MAMP document root or in another folder. It cannot be the document root itself or contain a nested WordPress installation. For an existing network, see “Migrate an existing multisite network” below.
 
 - Complete [setup](setup.md) for Local Web Stack. Install the PHP series your site supports and WP-CLI (`brew install wp-cli`).
 - Stop MySQL in MAMP and leave it stopped throughout the import.

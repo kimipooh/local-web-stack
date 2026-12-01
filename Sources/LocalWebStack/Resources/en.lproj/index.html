@@ -204,7 +204,7 @@ brew install php</code></pre>
 
   <section id="mamp-import">
     <h2>Import WordPress from MAMP</h2>
-    <p>The importer supports single-site WordPress. MAMP import uses the MySQL bundled with MAMP. Import was tested with MAMP 7.6 for macOS. If a MAMP update changes the bundled MySQL, the import might fail. The app starts a copy of the database temporarily with the bundled MySQL and creates an SQL dump. Install WP-CLI and a compatible Homebrew PHP series. For multisite and unsupported layouts, see the published MAMP migration guide.</p>
+    <p>The importer supports single-site WordPress. MAMP import uses the MySQL bundled with MAMP. The import process was tested using MAMP 7.6 for macOS. Results may vary depending on the MySQL configuration and the site. The app starts a copy of the database temporarily with the bundled MySQL and creates an SQL dump. Install WP-CLI and a compatible Homebrew PHP series. For multisite and unsupported layouts, see the published MAMP migration guide.</p>
     <ol>
       <li>Stop MySQL in MAMP and keep it stopped during import. Click <strong>Import from MAMP…</strong> and <strong>Check Again</strong> if prompted.</li>
       <li>Select the source by folder and database name. If it is missing, use <strong>Choose Another Folder…</strong> and pick the folder containing <code>wp-config.php</code>.</li>

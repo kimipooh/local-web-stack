@@ -32,7 +32,7 @@ brew install php
 
 ### MAMP 取り込み用の MySQL
 
-MAMP からの取り込みには、MAMP に同梱されている MySQL を使用します。macOS 版 MAMP 7.6 で動作確認済みです。MAMP の更新で同梱の MySQL が変わった場合は、取り込めないことがあります。取り込み元に対応する同梱 MySQL で DB のコピーを一時起動し、MariaDB に移すための SQL ダンプを作ります。「環境診断」や `localweb doctor` に表示される `mysql@8.4` は Homebrew の導入状況を示す診断項目です。[MAMP 取り込みの対象と準備](mamp-migration.md#対象と準備)
+MAMP からの取り込みには、MAMP に同梱されている MySQL を使用します。macOS 版 MAMP 7.6 で取り込みを試しました。取り込みの可否は MySQL の構成やサイトによって異なります。取り込み元に対応する同梱 MySQL で DB のコピーを一時起動し、MariaDB に移すための SQL ダンプを作ります。「環境診断」や `localweb doctor` に表示される `mysql@8.4` は Homebrew の導入状況を示す診断項目です。[MAMP 取り込みの対象と準備](mamp-migration.md#対象と準備)
 
 ## アプリを開く
 

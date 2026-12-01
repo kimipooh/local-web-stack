@@ -31,7 +31,7 @@ flowchart LR
 
 ## 動作環境
 
-Apple Silicon Mac、macOS 13 以降、Homebrew が必要です。新規セットアップでは Apache、MariaDB 11.8、PHP-FPM を用意します。WordPress の新規作成と MAMP からの取り込みには WP-CLI を使います。MAMP からの取り込みには、MAMP に同梱されている MySQL を使用します。macOS 版 MAMP 7.6 で動作確認済みです。MAMP の更新で同梱の MySQL が変わった場合は、取り込めないことがあります。系列と更新手順は[Local Web Stack 1.0.0 の要件](docs/ja/setup.md#local-web-stack-100-の要件)を参照してください。
+Apple Silicon Mac、macOS 13 以降、Homebrew が必要です。新規セットアップでは Apache、MariaDB 11.8、PHP-FPM を用意します。WordPress の新規作成と MAMP からの取り込みには WP-CLI を使います。MAMP からの取り込みには、MAMP に同梱されている MySQL を使用します。macOS 版 MAMP 7.6 で取り込みを試しました。取り込みの可否は MySQL の構成やサイトによって異なります。系列と更新手順は[Local Web Stack 1.0.0 の要件](docs/ja/setup.md#local-web-stack-100-の要件)を参照してください。
 
 ## 入手方法
 

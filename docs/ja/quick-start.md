@@ -20,7 +20,7 @@ brew install php
 ```
 
 - WordPress の作成・取り込みには WP-CLI が必要です。`brew install wp-cli` を実行します。
-- MAMP からの取り込みには、MAMP に同梱されている MySQL を使用します。macOS 版 MAMP 7.6 で動作確認済みです。MAMP の更新で同梱の MySQL が変わった場合は、取り込めないことがあります。[移行の要件](mamp-migration.md#対象と準備)を参照してください。
+- MAMP からの取り込みには、MAMP に同梱されている MySQL を使用します。macOS 版 MAMP 7.6 で取り込みを試しました。取り込みの可否は MySQL の構成やサイトによって異なります。[移行の要件](mamp-migration.md#対象と準備)を参照してください。
 
 詳しくは[Local Web Stack 1.0.0 の要件](setup.md#local-web-stack-100-の要件)、[WordPress 展開時のメモリ不足](setup.md#wordpress-展開時のメモリ不足)を参照してください。
 

@@ -32,7 +32,7 @@ Use Homebrew to install or update the series that suits your site and CMS. For s
 
 ### MySQL for MAMP imports
 
-MAMP import uses the MySQL bundled with MAMP. Import was tested with MAMP 7.6 for macOS. If a MAMP update changes the bundled MySQL, the import might fail. The importer starts a copy of the source database temporarily with the matching bundled MySQL and creates an SQL dump for MariaDB. The `mysql@8.4` entry in **Diagnostics** and `localweb doctor` reports Homebrew installation status for diagnostics. [MAMP migration requirements and preparation](mamp-migration.md#requirements-and-preparation)
+MAMP import uses the MySQL bundled with MAMP. The import process was tested using MAMP 7.6 for macOS. Results may vary depending on the MySQL configuration and the site. The importer starts a copy of the source database temporarily with the matching bundled MySQL and creates an SQL dump for MariaDB. The `mysql@8.4` entry in **Diagnostics** and `localweb doctor` reports Homebrew installation status for diagnostics. [MAMP migration requirements and preparation](mamp-migration.md#requirements-and-preparation)
 
 ## Open the app
 
