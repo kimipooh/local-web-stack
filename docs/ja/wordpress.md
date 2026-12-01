@@ -10,11 +10,11 @@
 
 アプリは作成時に WordPress をダウンロードします。「作成」を押す前に[選択した PHP CLI の主 php.ini を確認し、展開に必要なメモリ上限を設定](setup.md#wordpress-展開時のメモリ不足)します。「作成」を押した後、サイト詳細で「起動」を押し、サイト URL の `/wp-admin/` にログインします。
 
-先に[同梱 CLI](setup.md#同梱-cli-と初回確認)を設定します。`php_series` には選択した導入済みの系列を指定します。
+先に[同梱 CLI](setup.md#同梱-cli-と初回確認)を設定します。`php_series` には選択した導入済みの系列を、`admin_email` には管理者メールアドレスを指定します。
 
 ```sh
 "$localweb" site create --id blog --kind wordpress --php "$php_series" --admin-user admin \
-  --admin-email admin@example.com --admin-password-stdin < /path/to/password-file
+  --admin-email "$admin_email" --admin-password-stdin < /path/to/password-file
 ```
 
 パスワードは自分だけが読めるファイルから標準入力で渡します。CLI での作成は日本語が既定です。別の言語には `--locale` を指定します。
@@ -36,6 +36,8 @@ WP-CLI が WordPress を展開する際、PHP CLI の `memory_limit` が 128M �
 ```
 
 ## WordPress の確認と更新
+
+元の Mac でダッシュボード上部の「停止」を押すかアプリを通常終了し、保存結果を確認します。保存済み世代と同じ DB は新しい世代を作りません。保存結果に共有に保存していないことが表示された場合は、ローカルの退避先を確認します。同期アプリで両方の Mac の同期完了を確認し、次の Mac で通常の「起動」を使います。条件を満たすと、ローカル DB を退避して共有の最新版で起動します。分岐した履歴を確認できる状態では、対象サイトの選択時または「起動」時に開く画面で採用する世代を確認します。[バックアップと複数 Mac での共有](data-and-sync.md#バックアップと複数-mac-での共有)を参照してください。
 
 MAMP から取り込んだサイトや既存フォルダを登録したサイトは、起動後に WordPress 本体・プラグイン・テーマの版を確認して更新します。管理者として `/wp-admin/` にログインし、「ダッシュボード」→「更新」で現在の版と更新候補を確認します。「プラグイン」と「外観」→「テーマ」でも各項目の版を確認できます。マルチサイトではネットワーク管理画面の「更新」を開きます。
 

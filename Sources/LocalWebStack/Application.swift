@@ -60,9 +60,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         window?.makeKeyAndOrderFront(nil)
         model.requestQuit(completion: { allowed in
             sender.reply(toApplicationShouldTerminate: allowed)
-        }, warn: { warnings in
-            // The per-site warning remains in the dashboard after the next launch.
-            for warning in warnings { NSLog("%@", appText("application.skipped-saving-at-quit", warning)) }
+        }, showSaveReport: { text in
+            let alert = NSAlert()
+            alert.messageText = appText("application.database-save-completed")
+            alert.informativeText = text
+            alert.addButton(withTitle: appText("dashboardPanels.close"))
+            alert.runModal()
         }, choose: quitChoice)
         return .terminateLater
     }

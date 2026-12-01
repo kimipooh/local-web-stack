@@ -11,6 +11,24 @@ final class GenerationTests: XCTestCase {
                    version: "11.8", appVersion: "0.2.0", complete: true, supersedes: supersedes)
     }
 
+    func testOnlyDiagnosticPreambleAndFinalTimestampAreIgnored() throws {
+        let file = fs.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? removeIfPresent(file) }
+        func dump(_ tool: String, _ host: String, _ date: String, body: String) throws -> ComparableDump {
+            let header = "-- MariaDB dump 10.19 \(tool)\n--\n-- Host: \(host)    Database: demo\n-- -----\n-- Server version\t11.8"
+            try save(header + "\n" + body + "\n-- Dump completed on " + date + "\n", to: file)
+            return try comparableDump(file)
+        }
+        let body = "CREATE TABLE t (id INT) AUTO_INCREMENT=3;\nINSERT INTO t VALUES (2);"
+        let first = try dump("arm64", "host1", "2026-01-01 01:02:03", body: body)
+        XCTAssertEqual(first, try dump("x86_64", "host2", "2026-12-01  4:05:06", body: body))
+        for changed in [body.replacingOccurrences(of: "=3", with: "=4"),
+                        body.replacingOccurrences(of: "(2)", with: "(1)"),
+                        body + "\n-- Host: inside a stored routine"] {
+            XCTAssertNotEqual(first, try dump("arm64", "host1", "2026-01-01 01:02:03", body: changed))
+        }
+    }
+
     func testLinearAndFastForward() {
         let history = GenerationHistory(records: ["a": manifest("a"), "b": manifest("b", parent: "a")])
         XCTAssertEqual(history.decision(GenerationState(generation: "b", unsaved: true), databaseExists: true), .local)
@@ -42,10 +60,31 @@ final class GenerationTests: XCTestCase {
         XCTAssertEqual(history.decision(GenerationState(), databaseExists: false), .restore("d"))
         XCTAssertEqual(history.decision(GenerationState(generation: "c", unsaved: true), databaseExists: true),
                        .blocked(StoredMessage("generations.there-are-unsaved-local-changes")))
+        XCTAssertNil(history.latestForUnsavedRecovery(GenerationState(generation: "c", unsaved: true)))
+        XCTAssertEqual(history.latestForUnsavedRecovery(GenerationState(generation: "a", unsaved: true))?.id, "d")
 
         let resolvedFingerprint = history.fingerprint
         history.records["d"] = manifest("d", parent: "b")
         XCTAssertNotEqual(history.fingerprint, resolvedFingerprint)
+    }
+
+    func testPublicationRequiresCurrentHeadOrExactReviewedBranch() throws {
+        let root = manifest("root")
+        let a = manifest("a", parent: "root")
+        let b = manifest("b", parent: "root")
+        let fork = GenerationHistory(records: ["root": root, "a": a, "b": b])
+        XCTAssertThrowsError(try fork.checkSnapshot(state: GenerationState(generation: "a"), supersedes: ["b"]))
+        let reviewed = GenerationState(generation: "a", selectedHistory: fork.fingerprint)
+        XCTAssertNoThrow(try fork.checkSnapshot(state: reviewed, supersedes: ["b"]))
+        for supersedes in [[], ["b", "b"], ["root"], ["a", "b"]] {
+            XCTAssertThrowsError(try fork.checkSnapshot(state: reviewed, supersedes: supersedes))
+        }
+        var changed = fork
+        changed.records["c"] = manifest("c", parent: "b")
+        XCTAssertThrowsError(try changed.checkSnapshot(state: reviewed, supersedes: ["c"]))
+        let linear = GenerationHistory(records: ["root": root, "a": a])
+        XCTAssertThrowsError(try linear.checkSnapshot(state: GenerationState(generation: "root"), supersedes: ["a"]))
+        XCTAssertNoThrow(try linear.checkSnapshot(state: GenerationState(generation: "a"), supersedes: []))
     }
 
     func testInvalidSupersedesBlocksRestore() {
@@ -102,6 +141,36 @@ final class GenerationTests: XCTestCase {
         try encode(manifest("a", data: (digest.size, digest.sha256)), to: path)
         XCTAssertEqual(try store.scan().decision(GenerationState(), databaseExists: false), .restore("a"))
     }
+    func testOnlyRecentUploadsBlockGenerationOperations() throws {
+        let root = fs.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? removeIfPresent(root) }
+        let site = Site(id: "demo", name: "Demo", path: "demo", kind: .php, database: "lw_demo", php: "8.3")
+        let settings = Settings(sharedRoot: root, brewPrefix: root, sitePort: 38507, healthPort: 38508)
+        let store = GenerationStore(site: site, settings: settings, layout: Layout(root: root))
+        try directory(store.folder)
+        let uploads = [".test.upload", ".test.upload.manifest"]
+        for name in uploads { try save("", to: store.folder.appending(path: name)) }
+
+        let active = try store.scan()
+        XCTAssertEqual(active.issueMessages.count, uploads.count)
+        XCTAssertTrue(active.unexpectedFiles.isEmpty)
+        XCTAssertTrue(active.uploadWarnings.isEmpty)
+
+        let oldDate = Date().addingTimeInterval(-3_600)
+        for name in uploads {
+            try fs.setAttributes([.modificationDate: oldDate], ofItemAtPath: store.folder.appending(path: name).path)
+        }
+        let stale = try store.scan()
+        XCTAssertTrue(stale.issueMessages.isEmpty)
+        XCTAssertEqual(stale.unexpectedFiles.sorted(), uploads.sorted())
+        XCTAssertEqual(stale.uploadWarnings.count, uploads.count)
+
+        let placeholder = store.folder.appending(path: ".test.sql.gz.icloud")
+        try save("", to: placeholder)
+        try fs.setAttributes([.modificationDate: oldDate], ofItemAtPath: placeholder.path)
+        XCTAssertEqual(try store.scan().issueMessages, [StoredMessage("generations.sync-incomplete", placeholder.lastPathComponent)])
+    }
+
     func testLegacyProofForStateDatabaseManifestAndPending() throws {
         let root = canonical(fs.temporaryDirectory).appending(path: UUID().uuidString)
         defer { try? removeIfPresent(root) }

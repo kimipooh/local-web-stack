@@ -36,13 +36,14 @@ enum SitePresentation {
 
     static func generationLabels(usesDatabase: Bool, saving: Bool, failed: Bool,
                                  unsaved: Bool, saved: Bool, pending: Bool,
-                                 newer: Bool, branched: Bool, hasIssues: Bool) -> [String] {
+                                 newer: Bool, branched: Bool, hasIssues: Bool, adoptedBranch: Bool = false) -> [String] {
         guard usesDatabase else { return ["—"] }
         if saving { return [appText("presentation.saving")] }
         var labels: [String] = []
         if failed { labels.append(appText("presentation.save-failed")) }
         if unsaved || failed { labels.append(appText("presentation.unsaved")) }
         if pending || hasIssues { labels.append(appText("presentation.review-incomplete-generations-or-history")) }
+        if adoptedBranch { labels.append(appText("presentation.adopted-branch")) }
         if branched { labels.append(appText("presentation.branched-history")) }
         if newer { labels.append(appText("presentation.newer-generation-available")) }
         if labels.isEmpty { labels.append(saved ? appText("presentation.saved") : appText("presentation.no-generations")) }

@@ -15,6 +15,518 @@ final class CreationHandoffTests: XCTestCase {
         try body(stack, stack.settings(), php)
     }
 
+    func testStopAndSaveThenQuitReusesUnchangedGeneration() throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.start(site: store.site.id)
+            try writeMarker("saved by Stop", stack: stack, settings: settings)
+            let stopReport = try stack.stopAndSave()
+            let first = try XCTUnwrap(store.state().generation)
+            XCTAssertTrue(stopReport.text?.contains(first) == true)
+            XCTAssertTrue(stopReport.text?.contains("同期の完了は未確認") == true)
+            XCTAssertNil(try stack.shutDown(saveChanges: true).text)
+            XCTAssertTrue(try stack.publicationState().sites.isEmpty)
+
+            // A snapshot on a running site may be followed by further writes, so retain its unsaved marker.
+            try stack.start(site: store.site.id)
+            XCTAssertNil(try stack.saveForDashboard(site: store.site.id, keepingServices: true).text)
+            XCTAssertTrue(try store.state().unsaved)
+            try stack.stopAndSave()
+            XCTAssertEqual(try store.scan().heads, [first])
+            XCTAssertEqual(try store.scan().records.count, 1)
+            XCTAssertEqual(try store.state().generation, first)
+            XCTAssertFalse(try store.state().unsaved)
+            XCTAssertNil(try store.state().pending)
+        }
+    }
+
+    func testQuitSavesStoppedUnsavedDatabaseAndStopRetriesFailedSave() throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.start(site: store.site.id)
+            try writeMarker("stopped before quit", stack: stack, settings: settings)
+            try stack.stop()
+            XCTAssertTrue(try stack.publicationState().sites.isEmpty)
+            XCTAssertTrue(try store.state().unsaved)
+            let report = try stack.shutDown(saveChanges: true)
+            let first = try XCTUnwrap(store.state().generation)
+            XCTAssertTrue(report.text?.contains(first) == true)
+
+            try stack.start(site: store.site.id)
+            try writeMarker("retry this", stack: stack, settings: settings)
+            let incomplete = store.archive("interrupted")
+            try save("archive has arrived", to: incomplete)
+            let blockedBackup = stack.layout.backups.appending(path: "unpublished")
+            try save("backup unavailable", to: blockedBackup)
+            XCTAssertThrowsError(try stack.stopAndSave()) { error in
+                XCTAssertTrue(error.localizedDescription.contains("\(store.site.name) (\(store.site.id))"))
+            }
+            XCTAssertTrue(try store.state().unsaved)
+            XCTAssertEqual(try store.state().generation, first)
+            XCTAssertNotNil(try stack.dashboard()?.sites.first?.saveFailure)
+            try removeIfPresent(incomplete)
+            try removeIfPresent(blockedBackup)
+            try stack.stopAndSave()
+            XCTAssertNil(try stack.dashboard()?.sites.first?.saveFailure)
+            XCTAssertFalse(try store.state().unsaved)
+            try stack.start(site: store.site.id)
+            XCTAssertEqual(try marker(stack, settings: settings), "retry this")
+        }
+    }
+
+    func testStopAndQuitSkipCreationMismatchAndPreserveRecordedError() throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            var active = try stack.publicationState()
+            active.setError(.text("previous ownership error"), for: store.site.id)
+            try encode(active, to: stack.publicationFile)
+            try encode(GenerationState(unsaved: true, creationId: UUID()), to: store.stateFile)
+            let original = try Data(contentsOf: store.stateFile)
+            for report in [try stack.stopAndSave(), try stack.shutDown(saveChanges: true)] {
+                let text = try XCTUnwrap(report.text)
+                XCTAssertTrue(text.contains(store.site.name))
+                XCTAssertTrue(text.contains(store.site.id))
+                XCTAssertTrue(text.contains(CreationMismatch().localizedDescription))
+            }
+            XCTAssertEqual(try stack.publicationState().recordedError(for: store.site.id)?.display, "previous ownership error")
+            XCTAssertEqual(try Data(contentsOf: store.stateFile), original)
+            XCTAssertTrue(try store.scan().records.isEmpty)
+        }
+    }
+
+    func testExplicitRestoreOfVerifiedGenerationWithIncompleteSibling() throws {
+        try withRecoveryFixture { stack, _, store, _, latest in
+            try save("syncing", to: store.archive("incomplete"))
+            let info = try XCTUnwrap(stack.dashboard()?.sites.first?.generations)
+            XCTAssertFalse(info.issues.isEmpty)
+            XCTAssertTrue(info.entries.contains { $0.id == latest && !$0.pruned })
+            try stack.restore(site: store.site.id, generation: latest)
+            XCTAssertEqual(try store.state().generation, latest)
+            XCTAssertNil(try store.state().selectedHistory)
+        }
+    }
+
+    func testExplicitRestoreProtectsUnsavedBackupBeyondRetentionLimit() throws {
+        try withRecoveryFixture { stack, _, store, old, latest in
+            let id = store.site.id
+            try stack.setRetentionLimits(site: id, shared: 7, backups: 1)
+            let original = try stack.inode(stack.layout.data)
+            XCTAssertTrue(try store.state().unsaved)
+            try stack.restore(site: id, generation: latest)
+            XCTAssertFalse(try store.state().unsaved)
+
+            let restored = try XCTUnwrap(stack.retentionOverview().sites.first)
+            let protected = try XCTUnwrap(restored.protectedBackups.first)
+            let backup = stack.layout.backups.appending(path: protected)
+            XCTAssertEqual(try stack.inode(backup), original)
+
+            for generation in [old, latest, old] {
+                try stack.restore(site: id, generation: generation)
+            }
+            let preview = try XCTUnwrap(stack.retentionOverview().sites.first)
+            XCTAssertEqual(preview.backups, 4)
+            XCTAssertEqual(preview.protectedBackups, [protected])
+            XCTAssertEqual(preview.backupCandidates.count, 2)
+            XCTAssertFalse(preview.backupCandidates.contains(protected))
+            try stack.prune(site: id, reviewed: preview)
+            let remaining = try XCTUnwrap(stack.retentionOverview().sites.first)
+            XCTAssertEqual(remaining.backups, 2)
+            XCTAssertEqual(remaining.protectedBackups, [protected])
+            XCTAssertTrue(remaining.backupCandidates.isEmpty)
+            XCTAssertEqual(try stack.inode(backup), original)
+        }
+    }
+
+    func testExplicitRestoreProtectsBackupAfterRecordedSaveFailure() throws {
+        try withRecoveryFixture { stack, _, store, old, latest in
+            try store.write(GenerationState(generation: old))
+            var active = try stack.publicationState()
+            active.setError(StoredMessage(SaveFailure.key, "fixture save failure"), for: store.site.id)
+            try encode(active, to: stack.publicationFile)
+            let original = try stack.inode(stack.layout.data)
+
+            try stack.restore(site: store.site.id, generation: latest)
+
+            let usage = try XCTUnwrap(stack.retentionOverview().sites.first)
+            let protected = try XCTUnwrap(usage.protectedBackups.first)
+            XCTAssertEqual(try stack.inode(stack.layout.backups.appending(path: protected)), original)
+        }
+    }
+
+    func testAutomaticRestoreProtectsBackupAfterFinishingPendingSave() throws {
+        try withRecoveryFixture { stack, _, store, old, latest in
+            try store.write(GenerationState(generation: old, pending: store.verified(old)))
+            XCTAssertThrowsError(try stack.restore(site: store.site.id, generation: latest)) { error in
+                XCTAssertEqual(error.localizedDescription, coreText("stack.save-incomplete-retry-save-first"))
+            }
+            let original = try stack.inode(stack.layout.data)
+
+            try stack.start(site: store.site.id)
+            try stack.stop()
+
+            XCTAssertEqual(try store.state().generation, latest)
+            XCTAssertNil(try store.state().pending)
+            let usage = try XCTUnwrap(stack.retentionOverview().sites.first)
+            let protected = try XCTUnwrap(usage.protectedBackups.first)
+            XCTAssertEqual(try stack.inode(stack.layout.backups.appending(path: protected)), original)
+        }
+    }
+
+    func testOtherMacPrunedLocalGenerationStartsLatestOrProtectsUnsavedBackup() throws {
+        try withRecoveryFixture { stack, settings, store, old, latest in
+            let b = LocalStack(home: stack.home.deletingLastPathComponent().appending(path: "second-local"))
+            try b.initialize(sharedRoot: settings.sharedRoot)
+            try b.setRetentionLimits(site: store.site.id, shared: 1, backups: 1)
+            try b.confirmSharedPruning(true)
+            try b.prune(site: store.site.id)
+            XCTAssertEqual(try store.scan().pruned, [old])
+            XCTAssertTrue(try XCTUnwrap(stack.dashboard()?.sites.first?.generations).canStartFromLatest)
+            let original = try stack.inode(stack.layout.data)
+            let backup = try stack.startFromLatest(site: store.site.id, local: old, latest: latest)
+            XCTAssertEqual(try stack.inode(backup), original)
+            XCTAssertEqual(try marker(stack, settings: settings), "latest shared")
+            try writeMarker("older clean database", stack: stack, settings: settings)
+            try stack.stop()
+            try store.write(GenerationState(generation: old))
+            try stack.start(site: store.site.id)
+            XCTAssertEqual(try store.state().generation, latest)
+            XCTAssertEqual(try marker(stack, settings: settings), "latest shared")
+            try stack.stop()
+            let afterAutomaticRestore = try XCTUnwrap(stack.retentionOverview().sites.first)
+            XCTAssertEqual(afterAutomaticRestore.backups, 2)
+            XCTAssertEqual(afterAutomaticRestore.protectedBackups, [backup.lastPathComponent])
+            try stack.restore(site: store.site.id, generation: latest)
+            try stack.setRetentionLimits(site: store.site.id, shared: 1, backups: 1)
+            let usage = try XCTUnwrap(stack.retentionOverview().sites.first)
+            XCTAssertGreaterThan(usage.backups, 1)
+            XCTAssertFalse(usage.backupCandidates.contains(backup.lastPathComponent))
+            try stack.prune(site: store.site.id)
+            XCTAssertEqual(try stack.inode(backup), original)
+        }
+    }
+
+    func testStopSavesWhenPreviousDumpCannotBeCompared() throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.start(site: store.site.id)
+            try writeMarker("same contents", stack: stack, settings: settings)
+            try stack.stopAndSave()
+            let first = try XCTUnwrap(store.state().generation)
+            let previous = try store.verified(first)
+            let differentVersion = Generation(
+                site: previous.site, database: previous.database, id: previous.id, parent: previous.parent,
+                sha256: previous.sha256, size: previous.size, createdAt: previous.createdAt, host: previous.host,
+                product: previous.product, version: "different version", appVersion: previous.appVersion,
+                complete: previous.complete, collation: previous.collation, creationId: previous.creationId)
+            try encode(differentVersion, to: store.folder.appending(path: "\(first).json"))
+            try stack.start(site: store.site.id)
+            try stack.stopAndSave()
+            let new = try XCTUnwrap(store.state().generation)
+            XCTAssertNotEqual(first, new)
+            XCTAssertEqual(try store.verified(new).parent, first)
+            XCTAssertEqual(try store.scan().records.count, 2)
+        }
+    }
+
+    func testStartFromLatestBacksUpOriginalDatabaseAndStartsSite() throws {
+        try withRecoveryFixture { stack, settings, store, old, latest in
+            XCTAssertThrowsError(try stack.start(site: store.site.id))
+            let info = try XCTUnwrap(stack.dashboard()?.sites.first?.generations)
+            XCTAssertTrue(info.canStartFromLatest)
+            XCTAssertNotNil(info.blocked)
+            XCTAssertEqual(info.latest?.id, latest)
+            XCTAssertEqual(info.entries.first { $0.id == old }?.host, try store.verified(old).host)
+            let original = try stack.inode(stack.layout.data)
+            let backup = try stack.startFromLatest(site: store.site.id, local: old, latest: latest)
+            XCTAssertEqual(backup.deletingLastPathComponent().path, stack.layout.backups.path)
+            XCTAssertTrue(backup.lastPathComponent.hasPrefix("restore-"))
+            XCTAssertEqual(try stack.inode(backup), original)
+            XCTAssertEqual(try marker(stack, settings: settings), "latest shared")
+            XCTAssertEqual(try store.state().generation, latest)
+            XCTAssertTrue(try store.state().unsaved)
+            XCTAssertTrue(try stack.publicationState().sites.contains(store.site.id))
+        }
+    }
+
+    func testStopReusesUnchangedLocalGenerationWithoutSelectingNewerHead() throws {
+        try withRecoveryFixture { stack, settings, store, old, latest in
+            var started: [String] = []
+            try stack.startDatabase(Database(settings: settings, layout: stack.layout), started: &started)
+            try writeMarker("previous shared", stack: stack, settings: settings)
+            let before = try store.scan()
+            let report = try stack.stopAndSave()
+            XCTAssertTrue(report.text?.contains(coreText("stack.stale-unchanged", store.site.name, store.site.id)) == true)
+            let after = try store.scan()
+            XCTAssertEqual(after.fingerprint, before.fingerprint)
+            XCTAssertEqual(after.heads, [latest])
+            XCTAssertEqual(try store.state().generation, old)
+            XCTAssertFalse(try store.state().unsaved)
+            XCTAssertNil(try store.state().pending)
+
+            try store.write(GenerationState(generation: old, unsaved: true, selectedHistory: before.fingerprint))
+            try stack.stopAndSave()
+            XCTAssertNil(try store.state().selectedHistory)
+            XCTAssertEqual(try after.decision(store.state(), databaseExists: true), .restore(latest))
+            XCTAssertEqual(try store.scan().fingerprint, before.fingerprint)
+        }
+    }
+
+    func testStopProtectsChangedDumpAndQuitProtectsUnverifiableDump() throws {
+        try withRecoveryFixture { stack, settings, store, old, latest in
+            let before = try store.scan()
+            let original = try stack.inode(stack.layout.data)
+            let previous = try store.verified(old)
+            for pruned in [false, true] {
+                if pruned {
+                    try save("", to: store.folder.appending(path: previous.pruningMarker))
+                    try removeIfPresent(store.archive(old))
+                }
+                let report = try pruned ? stack.shutDown(saveChanges: true) : stack.stopAndSave()
+                XCTAssertTrue(report.text?.contains("共有には保存していません") == true)
+                let parent = stack.layout.backups.appending(path: "unpublished")
+                let folders = try fs.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+                let backup = try XCTUnwrap(folders.first { report.text?.contains(parent.appending(path: $0.lastPathComponent).path) == true })
+                let metadata = try JSONSerialization.jsonObject(with: Data(contentsOf: backup.appending(path: "backup.json"))) as? [String: Any]
+                XCTAssertEqual(metadata?["savedGeneration"] as? String, old)
+                XCTAssertNotNil(metadata?["reason"])
+                XCTAssertNotNil(metadata?["host"])
+                XCTAssertNotNil(metadata?["createdAt"])
+                XCTAssertEqual((metadata?["generation"] as? [String: Any])?["site"] as? String, store.site.id)
+                let contents = command(URL(fileURLWithPath: "/usr/bin/gzip"), ["-dc", backup.appending(path: "pending.sql.gz").path])
+                XCTAssertTrue(contents.ok)
+                XCTAssertTrue(contents.text.contains("local unsaved"))
+                XCTAssertEqual(try store.scan().heads, [latest])
+                XCTAssertEqual(try store.scan().fingerprint, before.fingerprint)
+                XCTAssertTrue(try store.state().unsaved)
+                XCTAssertNil(try store.state().pending)
+                XCTAssertEqual(try stack.inode(stack.layout.data), original)
+                try stack.setRetentionLimits(site: store.site.id, shared: 1, backups: 1)
+                try stack.prune(site: store.site.id, sharedAllowed: false)
+                XCTAssertFalse(entryIsMissing(backup))
+            }
+            var started: [String] = []
+            try stack.startDatabase(Database(settings: settings, layout: stack.layout), started: &started)
+            XCTAssertEqual(try marker(stack, settings: settings), "local unsaved")
+        }
+    }
+
+    func testQuitBackupFailurePreservesDirtyDatabaseAndRetryProtectsPendingAndCurrentDumps() throws {
+        try withRecoveryFixture { stack, settings, store, old, latest in
+            let original = try stack.inode(stack.layout.data)
+            let root = stack.layout.backups.appending(path: "unpublished")
+            try save("blocked", to: root)
+            XCTAssertThrowsError(try stack.shutDown(saveChanges: true)) { XCTAssertTrue($0 is ShutdownSaveFailure) }
+            let pending = try XCTUnwrap(store.state().pending)
+            XCTAssertEqual(pending.parent, old)
+            XCTAssertTrue(try store.state().unsaved)
+            XCTAssertEqual(try stack.inode(stack.layout.data), original)
+            XCTAssertEqual(try store.scan().heads, [latest])
+            XCTAssertEqual(try store.scan().records.count, 2)
+            try removeIfPresent(root)
+            var started: [String] = []
+            try stack.startDatabase(Database(settings: settings, layout: stack.layout), started: &started)
+            XCTAssertEqual(try marker(stack, settings: settings), "local unsaved")
+            try writeMarker("modified after failure", stack: stack, settings: settings)
+            let report = try stack.stopAndSave()
+            let backup = try XCTUnwrap(fs.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).first)
+            XCTAssertTrue(report.text?.contains(root.appending(path: backup.lastPathComponent).path) == true)
+            XCTAssertEqual(try fileDigest(backup.appending(path: "pending.sql.gz")).sha256, pending.sha256)
+            XCTAssertTrue(try String(contentsOf: backup.appending(path: "current.sql"), encoding: .utf8).contains("modified after failure"))
+            XCTAssertTrue(try store.state().unsaved)
+            XCTAssertNil(try store.state().pending)
+            XCTAssertEqual(try store.scan().records.count, 2)
+        }
+    }
+
+    func testAlreadyPublishedPendingCompletesAfterHeadAdvances() throws {
+        try withRecoveryFixture { stack, _, store, old, latest in
+            let pending = try store.verified(old)
+            for snapshot in [true, false] {
+                try store.write(GenerationState(pending: pending))
+                if snapshot { XCTAssertEqual(try stack.saveKeepingServices(site: store.site.id)?.id, old) }
+                else { _ = try stack.stopAndSave() }
+                XCTAssertNil(try store.state().pending)
+                XCTAssertEqual(try store.state().generation, old)
+                XCTAssertEqual(try store.scan().heads, [latest])
+                XCTAssertEqual(try store.scan().records.count, 2)
+            }
+        }
+    }
+
+    func testLatestRecoveryKeepsOriginalDatabaseOnBackupOrTrialRestoreFailure() throws {
+        try withRecoveryFixture { stack, settings, store, old, latest in
+            let data = stack.layout.data
+            let original = try stack.inode(data)
+            let state = try Data(contentsOf: store.stateFile)
+            let backups = stack.layout.backups
+            try removeIfPresent(backups)
+            try save("blocks backup directory creation", to: backups)
+            XCTAssertThrowsError(try stack.startFromLatest(site: store.site.id, local: old, latest: latest))
+            XCTAssertEqual(try stack.inode(data), original)
+            XCTAssertEqual(try Data(contentsOf: store.stateFile), state)
+            try removeIfPresent(backups)
+            try directory(backups)
+            var started: [String] = []
+            try stack.startDatabase(Database(settings: settings, layout: stack.layout), started: &started)
+            XCTAssertEqual(try marker(stack, settings: settings), "local unsaved")
+
+            let tags = stack.layout.state.appending(path: "restore-backups")
+            try save("cannot record protection", to: tags)
+            XCTAssertThrowsError(try stack.startFromLatest(site: store.site.id, local: old, latest: latest))
+            XCTAssertEqual(try stack.inode(data), original)
+            XCTAssertEqual(try Data(contentsOf: store.stateFile), state)
+            XCTAssertEqual(try marker(stack, settings: settings), "local unsaved")
+            try removeIfPresent(tags)
+
+            let invalid = stack.layout.staging.appending(path: "invalid.sql")
+            try save("THIS IS INVALID SQL;\n-- Dump completed\n", to: invalid)
+            let previous = try store.verified(latest)
+            try removeIfPresent(store.archive(latest))
+            XCTAssertTrue(command(URL(fileURLWithPath: "/usr/bin/gzip"), ["-c", invalid.path], outputFile: store.archive(latest)).ok)
+            let digest = try fileDigest(store.archive(latest))
+            let invalidGeneration = Generation(site: previous.site, database: previous.database, id: latest, parent: old,
+                sha256: digest.sha256, size: digest.size, createdAt: previous.createdAt, host: previous.host,
+                product: previous.product, version: previous.version, appVersion: previous.appVersion, complete: true,
+                collation: previous.collation, creationId: previous.creationId)
+            try encode(invalidGeneration, to: store.folder.appending(path: "\(latest).json"))
+            XCTAssertThrowsError(try stack.startFromLatest(site: store.site.id, local: old, latest: latest)) {
+                XCTAssertTrue($0.localizedDescription.contains("SQL"), $0.localizedDescription)
+            }
+            XCTAssertEqual(try stack.inode(data), original)
+            XCTAssertEqual(try Data(contentsOf: store.stateFile), state)
+            XCTAssertEqual(try marker(stack, settings: settings), "local unsaved")
+        }
+    }
+
+    func testLatestRecoveryIsUnavailableForBranchOrIncompleteSync() throws {
+        try withRecoveryFixture { stack, _, store, old, latest in
+            let originalState = try Data(contentsOf: store.stateFile)
+            let branch = "other-branch"
+            let previous = try store.verified(latest)
+            try fs.copyItem(at: store.archive(latest), to: store.archive(branch))
+            XCTAssertFalse(try XCTUnwrap(stack.dashboard()?.sites.first?.generations).canStartFromLatest)
+            XCTAssertThrowsError(try stack.startFromLatest(site: store.site.id, local: old, latest: latest))
+            let other = Generation(site: previous.site, database: previous.database, id: branch, parent: old,
+                sha256: previous.sha256, size: previous.size, createdAt: previous.createdAt, host: previous.host,
+                product: previous.product, version: previous.version, appVersion: previous.appVersion, complete: true,
+                collation: previous.collation, creationId: previous.creationId)
+            try encode(other, to: store.folder.appending(path: "\(branch).json"))
+            let info = try XCTUnwrap(stack.dashboard()?.sites.first?.generations)
+            XCTAssertTrue(info.branched)
+            XCTAssertFalse(info.canStartFromLatest)
+            XCTAssertThrowsError(try stack.startFromLatest(site: store.site.id, local: old, latest: latest))
+            XCTAssertEqual(try Data(contentsOf: store.stateFile), originalState)
+            XCTAssertTrue(try fs.contentsOfDirectory(atPath: stack.layout.backups.path).isEmpty)
+            XCTAssertEqual(Set(info.heads), [branch, latest])
+            let fingerprint = try XCTUnwrap(info.fingerprint)
+            let transfer = store.folder.appending(path: ".other.upload")
+            try save("another writer is preparing a generation", to: transfer)
+            XCTAssertFalse(try XCTUnwrap(stack.dashboard()?.sites.first?.generations).issues.isEmpty)
+            XCTAssertThrowsError(try stack.restore(site: store.site.id, generation: branch, reviewedBranch: fingerprint))
+            try removeIfPresent(transfer)
+            XCTAssertThrowsError(try stack.restore(site: store.site.id, generation: old, reviewedBranch: fingerprint))
+            XCTAssertThrowsError(try stack.restore(site: store.site.id, generation: branch, reviewedBranch: "old fingerprint"))
+            XCTAssertEqual(try Data(contentsOf: store.stateFile), originalState)
+            try stack.restore(site: store.site.id, generation: branch, reviewedBranch: fingerprint)
+            let backup = try XCTUnwrap(stack.retentionOverview().sites.first?.protectedBackups.first)
+            _ = try stack.save(site: store.site.id)
+            let resolved = try store.verified(XCTUnwrap(store.state().generation))
+            XCTAssertEqual(resolved.supersedes, [latest])
+            XCTAssertEqual(resolved.parent, branch)
+            XCTAssertNoThrow(try store.verified(latest))
+            XCTAssertEqual(try store.scan().heads, [resolved.id])
+            try stack.setRetentionLimits(site: store.site.id, shared: 1, backups: 1)
+            try stack.prune(site: store.site.id, sharedAllowed: false)
+            XCTAssertFalse(entryIsMissing(stack.layout.backups.appending(path: backup)))
+        }
+    }
+
+    func testCLIStopAndSaveReportCleanupAndReuseUnchangedGenerations() throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            let cli = Bundle(for: CreationHandoffTests.self).bundleURL.deletingLastPathComponent().appending(path: "localweb")
+            func run(_ args: [String]) -> CommandResult {
+                var isolated = commandEnvironment
+                isolated["LOCALWEB_PREFERENCES_FILE"] = stack.layout.root.appending(path: "test-preferences.json").path
+                return command(cli, ["--home", stack.layout.root.path] + args, environment: isolated, timeout: 45)
+            }
+            try stack.start(site: store.site.id)
+            try writeMarker("CLI draft", stack: stack, settings: settings)
+            let stopped = run(["stop"])
+            XCTAssertEqual(stopped.code, 0, stopped.text)
+            XCTAssertEqual(stopped.text, "")
+            XCTAssertTrue(try store.state().unsaved)
+            XCTAssertTrue(try store.scan().heads.isEmpty)
+            let saved = run(["save", store.site.id])
+            let generation = try XCTUnwrap(store.state().generation, saved.text)
+            XCTAssertEqual(saved.code, 0, saved.text)
+            XCTAssertTrue(saved.text.contains(coreText("retention.removed", store.site.name, "0", "0")))
+            XCTAssertTrue(saved.text.contains(Localization.syncReminder))
+            XCTAssertTrue(saved.text.contains(generation))
+            XCTAssertFalse(try store.state().unsaved)
+            let repeated = run(["save", store.site.id])
+            XCTAssertEqual(repeated.code, 0)
+            XCTAssertEqual(repeated.text, "")
+            try stack.start(site: store.site.id)
+            let unchanged = run(["save", store.site.id])
+            XCTAssertEqual(unchanged.code, 0)
+            XCTAssertTrue(unchanged.text.contains(coreText("stack.saved-unchanged", store.site.name, store.site.id)))
+            XCTAssertEqual(try store.scan().records.count, 1)
+            try stack.start(site: store.site.id)
+            XCTAssertEqual(run(["save", "--keep-running", store.site.id]).code, 0)
+            XCTAssertEqual(try store.state().generation, generation)
+            try writeMarker("changed during service", stack: stack, settings: settings)
+            let snapshot = run(["save", "--keep-running", store.site.id])
+            let snapshotID = try XCTUnwrap(store.state().generation)
+            XCTAssertEqual(snapshot.code, 0, snapshot.text)
+            XCTAssertTrue(snapshot.text.contains(snapshotID))
+            XCTAssertNotEqual(snapshotID, generation)
+            XCTAssertEqual(try store.scan().records.count, 2)
+            XCTAssertTrue(try stack.publicationState().sites.contains(store.site.id))
+            XCTAssertTrue(try store.state().unsaved)
+            XCTAssertEqual(run(["stop", "invalid"]).code, 2)
+            XCTAssertEqual(run(["save", "missing"]).code, 1)
+        }
+    }
+
+    private func makeSaveSite(_ stack: LocalStack, settings: Settings, php: String) throws -> GenerationStore {
+        try stack.createSite(id: "demo", kind: .php, php: php, database: true, name: "Save Fixture")
+        let site = try XCTUnwrap(stack.readSites(settings).first)
+        return GenerationStore(site: site, settings: settings, layout: stack.layout)
+    }
+
+    private func writeMarker(_ value: String, stack: LocalStack, settings: Settings) throws {
+        let database = Database(settings: settings, layout: stack.layout)
+        _ = try database.serverValue("CREATE TABLE IF NOT EXISTS lw_demo.marker (v varchar(32))")
+        _ = try database.serverValue("DELETE FROM lw_demo.marker")
+        _ = try database.serverValue("INSERT INTO lw_demo.marker VALUES ('\(value)')")
+    }
+
+    private func marker(_ stack: LocalStack, settings: Settings) throws -> String {
+        try Database(settings: settings, layout: stack.layout).serverValue("SELECT v FROM lw_demo.marker")
+    }
+
+    private func withRecoveryFixture(
+        _ body: (LocalStack, Settings, GenerationStore, String, String) throws -> Void
+    ) throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.start(site: store.site.id)
+            try writeMarker("previous shared", stack: stack, settings: settings)
+            try stack.stopAndSave()
+            let old = try XCTUnwrap(store.state().generation)
+            try stack.start(site: store.site.id)
+            try writeMarker("latest shared", stack: stack, settings: settings)
+            try stack.stopAndSave()
+            let latest = try XCTUnwrap(store.state().generation)
+            try stack.start(site: store.site.id)
+            try writeMarker("local unsaved", stack: stack, settings: settings)
+            try stack.stop()
+            try store.write(GenerationState(generation: old, unsaved: true))
+            try body(stack, settings, store, old, latest)
+        }
+    }
+
     func testMAMPDatabaseGuardWithRealWordPress() throws {
         let environment = ProcessInfo.processInfo.environment
         guard environment["LOCALWEB_TEST_LIVE_WORDPRESS"] == "1" else {
@@ -358,7 +870,7 @@ final class CreationHandoffTests: XCTestCase {
         for id in ids { try marker(b, id, "old-B") }
         let pending = try store(b, "pending")
         var pendingState = try pending.state()
-        let draft = try b.stageSave(pending, database: db(b), state: &pendingState, supersedes: [], live: true)
+        let draft = try XCTUnwrap(b.stageSave(pending, database: db(b), state: &pendingState, supersedes: [], live: true))
         let draftBytes = try Data(contentsOf: pending.staged(draft.id))
         let originalSites = try Data(contentsOf: a.settings().sites)
         var replaced = try a.readSites(a.settings())
@@ -396,8 +908,11 @@ final class CreationHandoffTests: XCTestCase {
         }
         try a.createSite(id: "healthy", kind: .php, php: php, database: true)
         try b.start(site: "healthy")
-        let warnings = try b.shutDown(saveChanges: true, retrying: Set(ids))
-        XCTAssertEqual(warnings.count, ids.count)
+        let report = try b.shutDown(saveChanges: true, retrying: Set(ids))
+        for id in ids {
+            XCTAssertTrue(report.messages.contains { $0.contains("(\(id))") && $0.contains(CreationMismatch().localizedDescription) })
+            XCTAssertEqual(try Data(contentsOf: store(b, id).stateFile), originals[id])
+        }
         XCTAssertEqual(try store(b, "healthy").scan().heads.count, 1)
         XCTAssertNil(owned(readRecord("mariadb", b.layout)))
         for id in ids {
@@ -417,13 +932,22 @@ final class CreationHandoffTests: XCTestCase {
         try marker(a, "saved", "branch-A")
         try marker(b, "saved", "branch-B")
         _ = try a.save(site: "saved")
+        // A's new files have not reached B yet. Deliver them only after B has published.
+        let remote = try store(a, "saved")
+        let remoteHead = try XCTUnwrap(remote.state().generation)
+        let delayed = [remote.archive(remoteHead), remote.folder.appending(path: "\(remoteHead).json")]
+        for file in delayed { try fs.moveItem(at: file, to: root.appending(path: file.lastPathComponent)) }
         _ = try b.save(site: "saved")
+        for file in delayed { try fs.moveItem(at: root.appending(path: file.lastPathComponent), to: file) }
         let current = try store(b, "saved")
         XCTAssertEqual(try current.scan().heads.count, 2)
         let selected = try XCTUnwrap(current.state().generation)
-        try b.restore(site: "saved", generation: selected)
+        let fork = try current.scan()
+        try b.restore(site: "saved", generation: selected, reviewedBranch: fork.fingerprint)
         _ = try b.save(site: "saved")
         XCTAssertEqual(try current.scan().heads.count, 1)
         XCTAssertEqual(try current.scan().issues, [])
+        XCTAssertEqual(try current.verified(XCTUnwrap(current.state().generation)).supersedes, [remoteHead])
+        XCTAssertNoThrow(try current.verified(remoteHead))
     }
 }

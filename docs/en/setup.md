@@ -10,19 +10,29 @@ Download the prebuilt app for Apple silicon Macs (arm64) as a ZIP from GitHub Re
 
 To build and package the app from source, see the [development guide](development.md).
 
-## Install dependencies and choose PHP
+## Requirements for Local Web Stack 1.0.0
 
-Install [Homebrew](https://brew.sh/), then install Apache, MariaDB, and Homebrew’s standard stable PHP. Install WP-CLI when creating or importing WordPress. Homebrew also installs the standard `php` as a dependency of `wp-cli`.
+Use an Apple silicon Mac with macOS 13 or later and [Homebrew](https://brew.sh/). For a fresh setup, install Apache, MariaDB 11.8, and standard PHP with the commands below. Run `brew install wp-cli` for WordPress creation or MAMP import. Homebrew also installs standard `php` as a dependency of `wp-cli`.
 
 ```sh
 brew install httpd mariadb@11.8
 brew install php
-brew install wp-cli
-brew info php
-brew info php@8.5
 ```
 
-On 2026-11-28, Homebrew’s standard `php` installed the 8.6 series (8.6.0 on the test Mac), and the previous series was available as `php@8.5` (8.5.13). Install more than one series to compare behavior after a PHP upgrade or to check compatibility with the PHP series on your actual server. For example, use `brew install php@8.5` alongside standard PHP 8.6. To match a server, use the corresponding `brew install php@<series>` form for a series listed in Homebrew Formulae. For example, use `brew install php@8.3` for a server on PHP 8.3. [Homebrew PHP formulae](https://formulae.brew.sh/formula/php)
+### Apache and MariaDB
+
+- **Apache** uses Homebrew’s standard `httpd` at `opt/httpd/bin/httpd` under the Homebrew prefix. The app leaves the patch version unpinned and has no version selector for Apache. Run `brew upgrade httpd` to update it. Compatibility with untested future releases is unverified.
+- **MariaDB** uses `mariadb@11.8` for sites that use a database. Run `brew upgrade mariadb@11.8` for patch updates within the 11.8 series. Installing another series, such as 12, leaves the app on 11.8. Switching series requires app changes and migration testing with existing databases and SQL dumps.
+
+### Choose and update PHP series
+
+The app scans Homebrew’s `opt/` directory for `php` and `php@<major>.<minor>` (for example, `php@8.2`, `php@8.3`, `php@8.4`, `php@8.5`, and `php@8.6`). It identifies the series from the major and minor version reported by the executable PHP CLI. To serve a site, PHP-FPM must report the same full version as the CLI. WordPress creation uses WP-CLI and the selected series’ PHP CLI.
+
+Use Homebrew to install or update the series that suits your site and CMS. For standard PHP, run `brew upgrade php` to update it. To use the 8.5 series alongside it, for example, run `brew install php@8.5` and update it with `brew upgrade php@8.5`. Click **Redetect PHP** in the dashboard as needed, then choose a detected series with working FPM for each site under **PHP Series** in **Add Site…** or in the site details. You can also pass `--php` to the bundled CLI. If you omit the series when creating a site, the app prefers 8.6 if it can serve sites, then falls back to the newest series that can. [Site creation example](sites.md#create-and-start-a-site)
+
+### MySQL for MAMP imports
+
+MAMP import uses the MySQL bundled with MAMP. Import was tested with MAMP 7.6 for macOS. If a MAMP update changes the bundled MySQL, the import might fail. The importer starts a copy of the source database temporarily with the matching bundled MySQL and creates an SQL dump for MariaDB. The `mysql@8.4` entry in **Diagnostics** and `localweb doctor` reports Homebrew installation status for diagnostics. [MAMP migration requirements and preparation](mamp-migration.md#requirements-and-preparation)
 
 ## Open the app
 
@@ -30,17 +40,13 @@ Open `Local Web Stack.app` after installing the dependencies.
 
 If macOS blocks launch, review the app and follow Apple’s instructions for **System Settings → Privacy & Security → Open Anyway** when that option is available. [Apple’s instructions](https://support.apple.com/en-us/102445)
 
-Local Web Stack looks for `php` and `php@<major>.<minor>` in Homebrew’s `opt/` directory. It identifies each series by the major and minor version reported by the executable CLI. To serve sites, the FPM binary must report the same full version as the CLI. Open the app and click **Redetect PHP** in the dashboard. Choose a series for the site’s needs and CMS compatibility in **Add Site… → PHP Series**, or pass the series with the bundled CLI’s `--php` option. If you omit the series when creating a site, the app picks 8.6 if it can serve sites, or the newest series that can. The app starts its own services. [Site creation example](sites.md#create-and-start-a-site)
+The app starts its own services.
 
 ## Official PHP and WordPress compatibility
 
 PHP 8.6 receives active support through 2028-12-31 and critical security support through 2030-12-31. PHP 8.5 receives active support through 2027-12-31 and critical security support through 2029-12-31. PHP 8.2 security support ends on 2026-12-31. [PHP support dates](https://www.php.net/supported-versions.php)
 
 The WordPress Core compatibility table marks PHP 8.5 as **Y** for WordPress 6.9, 7.0, and 7.1. PHP 8.5 was introduced with “beta support” in WordPress 6.9. The Core team retired that label in May 2026. As of 2026-11-28, the table does not list PHP 8.6. Check themes and plugins separately. [WordPress compatibility table](https://make.wordpress.org/core/handbook/references/php-compatibility-and-wordpress-versions/)
-
-## App requirements
-
-Use a Mac with Apple silicon and macOS 13 or later. The app manages `mariadb@11.8`. PHP serving requires an executable PHP-FPM for the selected series. MAMP imports require MySQL 8.0.46. WordPress creation needs WP-CLI and the selected PHP CLI.
 
 ## PHP 8.5 verification
 
@@ -75,7 +81,7 @@ Each Mac’s **Local Environment Folder** (local root) contains the live databas
 
 1. Choose **Local Web Stack → Settings…** (⌘,) or click **Settings** in the dashboard. Click **Choose Local Environment Folder…** and select an empty folder or an existing local environment. Use a short, writable path separate from the data folder.
 2. Check **Current folder** and **Folder to use on next launch**. Click **Cancel Pending Switch** if you want to keep the current folder.
-3. Quitting normally stops and saves running sites. When you reopen the app, the switch stays pending and the app explains why if services are still running (for example, because the CLI or another instance started them) or the app cannot verify that they have stopped.
+3. Quit normally to save databases and stop services. When you reopen the app, the switch stays pending and the app explains why if services are still running (for example, because the CLI or another instance started them) or the app cannot verify that they have stopped.
 
 If you select an empty folder, choose a data folder again after restarting. For shared sites, start from saved database generations. An existing environment uses its own data folder setting from `config/local.json` (`sharedRoot`). Databases, settings, logs, and backups stay in their original folders. To return, select the previous environment and reopen the app.
 
@@ -97,6 +103,8 @@ Use `-n` to open a new instance because `--env` does not apply to an app that is
 Use **Check Required Software…** and **Diagnostics** to check your setup. The Services panel displays the Apache and MariaDB versions the app uses on this Mac. The default site port is `18080` and the health check port is `18079`. Add an [empty PHP site](sites.md#create-and-start-a-site) and open its URL to check the first run.
 
 Set the site and health ports in Settings (⌘,), then click **Apply Ports** while Apache is stopped.
+
+Settings shows the counts and sizes of shared dumps and this Mac’s pre-restore backups. See [dump and backup retention](data-and-sync.md#dump-and-pre-restore-backup-retention).
 
 Open the offline HTML guide from **Help** in the dashboard or **Local Web Stack Help** (⌘?) in the Help menu. The guide includes step-by-step instructions and a diagram of the shared and per-Mac folders. **About Local Web Stack** shows the version, build number, and author.
 

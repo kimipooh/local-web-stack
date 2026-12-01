@@ -10,19 +10,29 @@ Apple Silicon（arm64）向けのビルド済みアプリは、GitHub Releases �
 
 ソースからビルド・梱包する場合は、[開発ガイド](development.md)を参照してください。
 
-## 依存ソフトと PHP 系列
+## Local Web Stack 1.0.0 の要件
 
-[Homebrew](https://brew.sh/ja/) を導入し、Apache、MariaDB、Homebrew の標準の安定版 PHP をインストールします。WordPress の新規作成や取り込みには WP-CLI も導入します。Homebrew は `wp-cli` の依存として標準の `php` も導入します。
+Apple Silicon Mac、macOS 13 以降、[Homebrew](https://brew.sh/ja/) が必要です。新規セットアップでは次のコマンドで Apache、MariaDB 11.8、標準の PHP を導入します。WordPress の新規作成と MAMP からの取り込みには、`brew install wp-cli` で WP-CLI も導入します。Homebrew は `wp-cli` の依存として標準の `php` も導入します。
 
 ```sh
 brew install httpd mariadb@11.8
 brew install php
-brew install wp-cli
-brew info php
-brew info php@8.5
 ```
 
-2026-11-28 の確認時点では標準の `php` は 8.6 系（検証機では 8.6.0）で、一つ前の系列は `php@8.5`（8.5.13）として提供されています。複数の系列を入れると、PHP を更新したときの動作を比較したり、実際のサーバーと同じ系列で互換性を確認したりできます。例えば、標準の PHP が 8.6 系のときは `brew install php@8.5` で一つ前の系列を併用できます。実際のサーバーに合わせる場合は、Homebrew Formulae に提供されている系列を `brew install php@<系列>` の形で指定します。例えば、サーバーが PHP 8.3 系なら `brew install php@8.3` を使います。[Homebrew の PHP formula](https://formulae.brew.sh/formula/php)
+### Apache と MariaDB
+
+- **Apache** は Homebrew 標準の `httpd`（Homebrew 配下の `opt/httpd/bin/httpd`）を使います。パッチ版の固定やアプリ内で版を選ぶ機能はありません。`brew upgrade httpd` で更新できます。動作確認していない将来版の互換性は保証しません。
+- **MariaDB** は、DB を使うサイト向けに `mariadb@11.8` を指定しています。`brew upgrade mariadb@11.8` で 11.8 系内のパッチを更新できます。12 系などを導入しても、アプリが使う系列は切り替わりません。系列の変更にはアプリ側の対応と、既存 DB・SQL ダンプの移行検証が必要です。
+
+### PHP 系列の選択と更新
+
+アプリは Homebrew の `opt/` にある `php` と `php@<メジャー>.<マイナー>`（例: `php@8.2`、`php@8.3`、`php@8.4`、`php@8.5`、`php@8.6`）を検索します。実行可能な PHP CLI が返すメジャー・マイナーバージョンで系列を判定し、配信に使う PHP-FPM は CLI と同じ完全なバージョンを返す必要があります。WordPress の新規作成には、WP-CLI と選択した系列の PHP CLI を使います。
+
+サイトや CMS に合う系列を Homebrew で導入・更新します。標準の `php` は `brew upgrade php` で更新でき、8.5 系を併用する場合は、たとえば `brew install php@8.5` で導入し、`brew upgrade php@8.5` で更新します。必要に応じてダッシュボードの「PHP を再検出」を押し、「サイトを追加…」やサイト詳細の「PHP 系列」で、検出された配信可能な系列からサイトごとに選びます。同梱 CLI では `--php` で指定できます。サイト作成時に系列を省略すると、配信に使える 8.6 を優先し、使えない場合は配信に使える最新系列を選びます。[サイト作成例](sites.md#サイトの作成と起動)
+
+### MAMP 取り込み用の MySQL
+
+MAMP からの取り込みには、MAMP に同梱されている MySQL を使用します。macOS 版 MAMP 7.6 で動作確認済みです。MAMP の更新で同梱の MySQL が変わった場合は、取り込めないことがあります。取り込み元に対応する同梱 MySQL で DB のコピーを一時起動し、MariaDB に移すための SQL ダンプを作ります。「環境診断」や `localweb doctor` に表示される `mysql@8.4` は Homebrew の導入状況を示す診断項目です。[MAMP 取り込みの対象と準備](mamp-migration.md#対象と準備)
 
 ## アプリを開く
 
@@ -30,17 +40,13 @@ brew info php@8.5
 
 macOS が起動を止めた場合は、アプリを確認してから「システム設定」の「プライバシーとセキュリティ」を開きます。「このまま開く」が表示されていれば選択します。[Apple の手順](https://support.apple.com/ja-jp/102445)
 
-アプリは Homebrew の `opt/` の `php` と `php@<メジャー>.<マイナー>` を検索し、実行可能な CLI が返すメジャー・マイナーバージョンで系列を判定します。配信用の FPM は CLI と同じ完全なバージョンを返す必要があります。アプリを開き、ダッシュボードで「PHP を再検出」を押します。「サイトを追加…」の「PHP 系列」か同梱 CLI の `--php` で、用途と CMS の互換性に合った系列を選びます。サイト作成時に系列を省略すると、アプリは配信に使える 8.6 を優先し、使えない場合は配信に使える最新系列を選びます。サービスはアプリが起動します。[サイト作成例](sites.md#サイトの作成と起動)
+サービスはアプリが起動します。
 
 ## PHP と WordPress の公式互換性
 
 PHP 8.6 は 2028-12-31 まで通常サポート、2030-12-31 まで重大なセキュリティ修正を受けられます。PHP 8.5 は 2027-12-31 まで通常サポート、2029-12-31 まで重大なセキュリティ修正を受けられます。PHP 8.2 のセキュリティサポートは 2026-12-31 までです。[PHP のサポート期間](https://www.php.net/supported-versions.php)
 
 WordPress Core の公式互換表では、WordPress 6.9、7.0、7.1 の PHP 8.5 欄はいずれも **Y** です。PHP 8.5 は WordPress 6.9 で「beta support」として導入され、Core チームは 2026 年 5 月にこの区分名を廃止しました。2026-11-28 の確認時点では PHP 8.6 の欄はありません。テーマとプラグインは個別に確認してください。[WordPress の互換表](https://make.wordpress.org/core/handbook/references/php-compatibility-and-wordpress-versions/)
-
-## アプリの要件
-
-Apple Silicon と macOS 13 以降を使います。アプリが管理する MariaDB は `mariadb@11.8` です。PHP の配信には選択系列の実行可能な PHP-FPM が必要です。MAMP の取り込みには MySQL 8.0.46、WordPress の新規作成には WP-CLI と選択系列の PHP CLI が必要です。
 
 ## PHP 8.5 の実測
 
@@ -77,7 +83,7 @@ WordPress を作る前に、**Loaded Configuration File** に表示された主�
 
 1. 「Local Web Stack」メニューの「設定…」（⌘,）かダッシュボードの「設定」ボタンを使い、「ローカル環境フォルダを選択…」で空のフォルダか既存のローカル環境を選びます。データ保存フォルダと重ならない、短く書き込み可能なパスを使います。
 2. 「現在のフォルダ」と「次回起動時に切り替わるフォルダ」を確認します。現在のフォルダを使い続けるには「切り替えを取り消す」を押します。
-3. アプリを通常どおり終了すると、稼働中のサイトを停止して保存します。アプリを開き直した際、CLI や別のインスタンスで起動したサービスなどが残っている場合や、停止を確認できない場合は、理由が表示され、切り替えは保留されます。
+3. アプリを通常どおり終了すると、DB を保存してサービスを停止します。アプリを開き直した際、CLI や別のインスタンスで起動したサービスなどが残っている場合や、停止を確認できない場合は、理由が表示され、切り替えは保留されます。
 
 空のフォルダを選んだ場合は、再起動後にデータ保存フォルダを選び直します。共有サイトは保存済みの DB 世代から使います。既存のローカル環境では、その環境の `config/local.json` に記録されたデータ保存フォルダ（`sharedRoot`）を使います。DB、設定、ログ、バックアップは元のフォルダに残ります。元に戻すには、以前のフォルダを選び直してアプリを開き直します。
 
@@ -97,6 +103,8 @@ open -n --env LOCALWEB_HOME="/path/to/local-runtime" "/path/to/Local Web Stack.a
 ## 表示言語・ヘルプ・診断
 
 「必要なソフトを確認…」と「診断」で設定を確認します。サービス欄の Apache と MariaDB には、この Mac でアプリが使うバイナリの版が表示されます。既定のポートはサイト用が `18080`、ヘルスチェック用が `18079` です。[空の PHP サイト](sites.md#サイトの作成と起動)を作り、URL を開いて初回の動作を確認します。
+
+共有ダンプとこの Mac の復元前バックアップの件数・容量は設定で確認できます。[保持件数と整理の手順](data-and-sync.md#ダンプと復元前バックアップの保持)を参照してください。
 
 ポートを変更する場合は Apache を停止し、設定画面（⌘,）でサイト用とヘルスチェック用のポートを入力して「ポートを適用」を押します。
 

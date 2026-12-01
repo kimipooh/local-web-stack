@@ -10,34 +10,32 @@ Local Web Stack runs Apache, PHP-FPM, and MariaDB for local web development. Cho
 
 Choose a data folder during setup. It holds site files (`htdocs/`), site registrations (`sites.json`), shared Apache and PHP settings (`config/`), and saved database generations (`db-dumps/`). To work across Macs, put this folder in synced storage.
 
-Each Mac keeps its live database, logs, runtime settings, and backups in its local environment folder. This folder defaults to `~/Documents/LocalWeb` and should stay outside synced storage. In **Settings…** (⌘,), you can choose the data folder again or schedule a local environment folder switch for the next app launch, when the app can confirm that services have stopped. See [folder settings](docs/en/setup.md#data-folder-and-local-environment-folder-local-root) and [switching local environments](docs/en/setup.md#switch-local-environment-folders).
+Each Mac keeps its live MariaDB database, logs, runtime settings, and backups in its local environment folder. This folder defaults to `~/Documents/LocalWeb` and should stay outside synced storage. In **Settings…** (⌘,), you can choose the data folder again or schedule a local environment folder switch for the next app launch, when the app can confirm that services have stopped. See [folder settings](docs/en/setup.md#data-folder-and-local-environment-folder-local-root) and [switching local environments](docs/en/setup.md#switch-local-environment-folders).
 
-To resume a WordPress site on another Mac, use **Stop and Save** on the first Mac to save a database generation. Wait for sync on both Macs, then start the site on the other Mac. Sync carries the site files, registrations, shared settings, and saved database generations. With a valid shared history and a single latest generation, the app can restore a missing local database or advance a local copy with no unsaved changes. If the history has branched, review it and select a generation to restore. See [saving and restoring database generations](docs/en/data-and-sync.md#save-and-restore-database-generations).
+To resume a WordPress site on another Mac, click the dashboard’s top **Stop** or quit normally and check the save result. A DB that matches a saved generation does not create a new generation. If a newer shared generation is visible and the local DB has changed or cannot be compared, the save result shows the local backup path and says the site was not saved to shared storage. After confirming sync on both Macs in your sync app, use the usual **Start** on the next Mac. When the conditions are met, the app backs up the local DB, starts from the latest shared generation, and shows the generation and backup path. If the history has branched, selecting or starting the affected site opens its generation chooser when the history is ready for review. See [saving and restoring database generations](docs/en/data-and-sync.md#save-and-restore-database-generations).
 
 ```mermaid
 flowchart LR
     subgraph M1["First Mac"]
-        L1["Local environment folder<br/>Default: ~/Documents/LocalWeb<br/>Outside sync · stays on this Mac<br/>Live database, logs,<br/>runtime settings, backups"]
+        L1["Local environment folder<br/>Default: ~/Documents/LocalWeb<br/>Outside sync · stays on this Mac<br/>Live MariaDB database, logs,<br/>runtime settings, backups"]
         D1["Data folder<br/>htdocs/ · sites.json<br/>config/ · db-dumps/"]
     end
     subgraph M2["Other Mac"]
         D2["Data folder<br/>Synced copy"]
-        L2["Local environment folder<br/>Outside sync · stays on this Mac<br/>Live database, logs,<br/>runtime settings, backups"]
+        L2["Local environment folder<br/>Outside sync · stays on this Mac<br/>Live MariaDB database, logs,<br/>runtime settings, backups"]
     end
-    L1 -->|"Stop and Save:<br/>save a DB generation"| D1
-    D1 <-->|"Synced storage"| D2
+    L1 -->|"Stop or normal quit:<br/>save databases"| D1
+    D1 <-->|"Check sync completion"| D2
     D2 -->|"Start the site:<br/>restore a DB generation<br/>when eligible"| L2
 ```
 
 ## Requirements
 
-A Mac with Apple silicon, macOS 13 or later, and Homebrew. A new setup uses Apache, MariaDB 11.8, and PHP-FPM. WordPress creation and MAMP imports require WP-CLI; MAMP imports also require MySQL 8.0.46. See [app requirements](docs/en/setup.md#app-requirements).
-
-Start with Homebrew’s standard PHP formula (`brew install php`), then choose a series compatible with your site. [Installation details](docs/en/setup.md#install-dependencies-and-choose-php)
+Use an Apple silicon Mac with macOS 13 or later and Homebrew. A new setup uses Apache, MariaDB 11.8, and PHP-FPM. WordPress creation and MAMP imports use WP-CLI. MAMP import uses the MySQL bundled with MAMP. Import was tested with MAMP 7.6 for macOS. If a MAMP update changes the bundled MySQL, the import might fail. See the [requirements for Local Web Stack 1.0.0](docs/en/setup.md#requirements-for-local-web-stack-100) for software series and update instructions.
 
 ## Get the app
 
-Download the prebuilt app for Apple silicon Macs (arm64) as a ZIP from GitHub Releases.
+Download the prebuilt app for Apple silicon Macs (arm64) as a ZIP from GitHub Releases. The app is ad-hoc signed and distributed without Apple notarization. If macOS blocks your first launch, see [Open the app](docs/en/setup.md#open-the-app).
 
 Follow the [quick start](docs/en/quick-start.md) to set up the app.
 

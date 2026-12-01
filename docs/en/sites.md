@@ -28,7 +28,7 @@ Set up the [bundled CLI](setup.md#bundled-cli-and-first-checks) first. For the C
    ```
 
    Use `static` or `php` for the sites in this guide. Select PHP with `--php`. The default is 8.6 if available, otherwise the newest available series. `--db` uses a dedicated database and account. `--db-name` and `--name` set the database name and display name. Custom PHP applications can read `socket`, `database`, `user`, and `password` from the array returned by `require getenv('LOCALWEB_SITE_CONFIG')`.
-3. To switch series, install the [corresponding formula](setup.md#install-dependencies-and-choose-php). Click **Redetect PHP** to rescan PHP and PHP-FPM, then use **PHP Series** in the site details to switch series. If the selected series is missing, reinstall it or explicitly select another series.
+3. To switch series, install the [corresponding formula](setup.md#choose-and-update-php-series). Click **Redetect PHP** to rescan PHP and PHP-FPM, then use **PHP Series** in the site details to switch series. If the selected series is missing, reinstall it or explicitly select another series.
 
 For the CLI, confirm that the target series is installed and update `php_series` to that series before running the command.
 
@@ -48,7 +48,7 @@ In the dashboard, choose **Apache Only** or **Apache + PHP** under **Startup Mod
 
 The file protection rules take precedence over `.htaccess`. **Apache Only** blocks access to PHP source even when a handler or media type is set, including a rewrite to a PHP file. Registered database-backed site folders return 403 in htdocs mode. Start the corresponding site in site mode. If sync delivers new site registrations from another Mac, restart htdocs mode.
 
-If sites are running, use **Stop and Save** for each before starting htdocs mode. With the CLI, run `save <site>` and retry. If sites are stopped, unsaved local database changes can remain when you start htdocs. Starting htdocs stops a running MariaDB and preserves the local data, unsaved state, and shared generations. Stop it with **Stop** or CLI `stop`. The last mode and PHP series are saved locally on each Mac.
+If sites are running, use **Stop and Save** for each or use the dashboard’s top **Stop** before starting htdocs mode. With the CLI, run `save <site>` and retry. Starting htdocs stops a running MariaDB and preserves local data, unsaved state, and shared generations. The dashboard’s **Stop** also saves stopped sites with unsaved changes, a pending save, or a previous save failure when stopping htdocs. See [saving and restoring database generations](data-and-sync.md#save-and-restore-database-generations). CLI `stop` only stops services. The last mode and PHP series are saved locally on each Mac.
 
 Both modes block SQL dump archives, PHP alternatives such as `.phtml` and `.phar`, `.inc`, dotfiles, PHP backups, and WordPress configuration over HTTP. Static sites in site mode also block `.php`. PHP can still read private includes from disk. Site and health listeners accept localhost and 127.0.0.1 and reject absolute-form request targets and CONNECT.
 

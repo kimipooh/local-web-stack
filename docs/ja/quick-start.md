@@ -20,9 +20,9 @@ brew install php
 ```
 
 - WordPress の作成・取り込みには WP-CLI が必要です。`brew install wp-cli` を実行します。
-- MAMP からの取り込みには MySQL 8.0.46 が必要です。[移行の要件](mamp-migration.md#対象と準備)を参照してください。
+- MAMP からの取り込みには、MAMP に同梱されている MySQL を使用します。macOS 版 MAMP 7.6 で動作確認済みです。MAMP の更新で同梱の MySQL が変わった場合は、取り込めないことがあります。[移行の要件](mamp-migration.md#対象と準備)を参照してください。
 
-詳しくは[依存ソフトと PHP 系列](setup.md#依存ソフトと-php-系列)、[アプリの要件](setup.md#アプリの要件)、[WordPress 展開時のメモリ不足](setup.md#wordpress-展開時のメモリ不足)を参照してください。
+詳しくは[Local Web Stack 1.0.0 の要件](setup.md#local-web-stack-100-の要件)、[WordPress 展開時のメモリ不足](setup.md#wordpress-展開時のメモリ不足)を参照してください。
 
 ## 4. アプリを開いて保存先を選ぶ
 
@@ -40,5 +40,7 @@ brew install php
 - [CMS の手動導入](cms.md)
 - [WordPress の作成・削除](wordpress.md)
 - [MAMP からの移行](mamp-migration.md)
+
+元の Mac でダッシュボード上部の「停止」を押すかアプリを通常終了し、保存結果を確認します。保存済み世代と同じ DB は新しい世代を作りません。保存結果に共有に保存していないことが表示された場合は、ローカルの退避先を確認します。同期アプリで両方の Mac の同期完了を確認し、次の Mac で通常の「起動」を使います。条件を満たすと、ローカル DB を退避して共有の最新版で起動します。分岐した履歴を確認できる状態では、対象サイトの選択時または「起動」時に開く画面で採用する世代を確認します。[バックアップと複数 Mac での共有](data-and-sync.md#バックアップと複数-mac-での共有)を参照してください。
 
 ソースからのビルドは[開発ガイド](development.md#ビルドと梱包)を参照してください。

@@ -20,9 +20,9 @@ brew install php
 ```
 
 - Creating or importing WordPress requires WP-CLI. Run `brew install wp-cli`.
-- Importing from MAMP requires MySQL 8.0.46. See [migration requirements](mamp-migration.md#requirements-and-preparation).
+- MAMP import uses the MySQL bundled with MAMP. Import was tested with MAMP 7.6 for macOS. If a MAMP update changes the bundled MySQL, the import might fail.  See [migration requirements](mamp-migration.md#requirements-and-preparation).
 
-See [Install dependencies and choose PHP](setup.md#install-dependencies-and-choose-php), [App requirements](setup.md#app-requirements), and [WordPress extraction memory](setup.md#wordpress-extraction-memory) for details.
+See the [requirements for Local Web Stack 1.0.0](setup.md#requirements-for-local-web-stack-100) and the [WordPress extraction memory instructions](setup.md#wordpress-extraction-memory) for details.
 
 ## 4. Open the app and choose a data folder
 
@@ -40,5 +40,7 @@ After you choose the folder, setup is complete when the **Sites** list appears i
 - [Manual CMS installation](cms.md)
 - [Create and delete WordPress sites](wordpress.md)
 - [Migrate from MAMP](mamp-migration.md)
+
+On the original Mac, click the dashboard’s top **Stop** or quit normally and check the save result. A DB that matches a saved generation does not create a new generation. If the save result says the site was not saved to shared storage, check the local backup path. Confirm synchronization on both Macs in your sync app, then use the usual **Start** on the next Mac. When the conditions are met, it backs up the local DB and starts from the latest shared generation. If the history has branched, selecting or starting the affected site opens its generation chooser when the history is ready for review. See [Back up and share across Macs](data-and-sync.md#back-up-and-share-across-macs).
 
 To build from source, see [Build and package](development.md#build-and-package).

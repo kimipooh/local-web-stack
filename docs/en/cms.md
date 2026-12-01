@@ -4,13 +4,13 @@
 
 ## Prepare the site and open the installer
 
-Check the CMS requirements for PHP, extensions, and the database. For a database managed by Local Web Stack, check that the CMS can connect through a Unix socket. See [how to install and choose PHP](setup.md#install-dependencies-and-choose-php).
+Check the CMS requirements for PHP, extensions, and the database. For a database managed by Local Web Stack, check that the CMS can connect through a Unix socket. See [how to install and choose PHP](setup.md#choose-and-update-php-series).
 
 1. Click **Add Site…** in the dashboard and choose **Empty PHP Site**. Fill in **Site ID** with the ID you’ll use for `htdocs/<site-id>/` in step 2. Under **PHP Series**, select a series compatible with the CMS. Enable **Create a database** if the CMS needs one, then click **Create**.
 2. Put the CMS files in `htdocs/<site-id>/` in the data folder. If you specified a relative path, use that folder under `htdocs/`.
 3. In the site details, click **Start**, then **Open Site** to open the CMS installer.
 4. If you created a database, open **Connection Details** in the site details. In the CMS installer, enter the database name, user, and password. If the CMS supports the `localhost:<socket>` format, use it for the host. Otherwise, follow the CMS instructions to pass the socket path shown in **Connection Details**. If the installer has separate host and socket fields, enter `localhost` in the host field and the path in the socket field. Save the settings in the CMS.
-5. For a site with a database, use **Stop and Save** to create a database generation when done.
+5. For a site with a database, click **Stop and Save** when done. If the DB matches a verifiable saved generation, the app skips creating a new one.
 
 ## Database connections across Macs
 

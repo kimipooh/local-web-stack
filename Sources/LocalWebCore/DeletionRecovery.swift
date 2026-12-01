@@ -377,8 +377,9 @@ extension LocalStack {
         func finishDetachedGeneration() throws {
             guard let generation = record.detachedGeneration else { return }
             try requireRealDirectory(record.archive.deletingLastPathComponent())
-            guard try store.verified(generation, in: record.archive).creationId == record.creationId else { throw CreationMismatch() }
-            let names = ["\(generation).sql.gz", "\(generation).json"]
+            let files = try store.historyFiles(generation, in: record.archive)
+            guard files.record.creationId == record.creationId else { throw CreationMismatch() }
+            let names = files.names
             for name in names {
                 let source = store.folder.appending(path: name)
                 if !entryIsMissing(source),
@@ -403,14 +404,15 @@ extension LocalStack {
             if !sameDirectory || replaced {
                 // A late generation can reference a parent already moved to the archive.
                 let old = Set(history.records.values.filter { $0.creationId == record.creationId }.map(\.id))
+                var files = Set(try old.flatMap { try store.historyFiles($0, in: store.folder).names })
                 var new: Set<String> = []
                 if replaced, let current = try registry().sites.first(where: { $0.id == id }),
                    let owner = current.creationId, owner != record.creationId {
                     let replacementStore = GenerationStore(site: current, settings: settings, layout: layout)
                     new = try Set(replacementStore.scan().records.values.filter { $0.creationId == owner }.map(\.id))
+                    files.formUnion(try new.flatMap { try replacementStore.historyFiles($0, in: store.folder).names })
                     try replacementStore.requireCurrentRegistration()
                 }
-                let files = Set(old.union(new).flatMap { ["\($0).json", "\($0).sql.gz"] })
                 let names = try fs.contentsOfDirectory(atPath: store.folder.path)
                 guard files.isSubset(of: names), try Set(names).subtracting(files).allSatisfy(store.isFinderMetadata) else {
                     throw LocalWebError(StoredMessage("deletionRecovery.cannot-verify-creation-id-newly-synced-generation", String(describing: store.folder.path)))
@@ -425,7 +427,7 @@ extension LocalStack {
                     try requireRealDirectory(record.archive, mayBeMissing: true)
                     try directory(record.archive)
                     for generation in old.sorted() {
-                        for name in ["\(generation).sql.gz", "\(generation).json"] {
+                        for name in try store.historyFiles(generation, in: store.folder).names {
                             let source = store.folder.appending(path: name)
                             let target = record.archive.appending(path: name)
                             if entryIsMissing(target) {
@@ -436,7 +438,7 @@ extension LocalStack {
                             }
                             guard try fileDigest(target).sha256 == fileDigest(source).sha256 else { throw CreationMismatch() }
                         }
-                        guard try store.verified(generation, in: record.archive).creationId == record.creationId else { throw CreationMismatch() }
+                        guard try store.historyFiles(generation, in: record.archive).record.creationId == record.creationId else { throw CreationMismatch() }
                         record.detachedGeneration = generation
                         try encode(record, to: journal)
                         try finishDetachedGeneration()

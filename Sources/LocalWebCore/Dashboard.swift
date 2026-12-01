@@ -5,6 +5,13 @@ public struct GenerationSummary: Sendable, Identifiable {
     public let createdAt: Date
     public let host: String
     public let parent: String?
+    public var pruned = false
+}
+
+extension GenerationSummary {
+    init(_ generation: Generation) {
+        self.init(id: generation.id, createdAt: generation.createdAt, host: generation.host, parent: generation.parent)
+    }
 }
 
 public struct SiteGenerations: Sendable {
@@ -16,6 +23,31 @@ public struct SiteGenerations: Sendable {
     public let issues: [String]
     public let blocked: String?
     public let entries: [GenerationSummary]
+    public var latest: GenerationSummary? = nil
+    public var heads: [String] = []
+    public var fingerprint: String? = nil
+    public var canStartFromLatest = false
+    public var uploadWarnings: [String] = []
+    public var adoptedBranch: GenerationSummary? = nil
+}
+
+public struct DatabaseSaveReport: Sendable {
+    var messages: [String] = []
+    var uploads: [Bool] = []
+
+    public var text: String? {
+        guard !messages.isEmpty else { return nil }
+        var lines = messages
+        if !uploads.isEmpty {
+            if uploads.allSatisfy({ $0 }) {
+                lines.append(coreText("stack.save-sync-confirmed"))
+            } else {
+                lines.append(coreText("stack.save-sync-unconfirmed"))
+                lines.append(Localization.syncReminder)
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
 }
 
 public struct DashboardSite: Sendable, Identifiable {

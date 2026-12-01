@@ -92,6 +92,11 @@ struct MAMPImportPanel: View {
                 }
             }
         }
+        .alert(MAMPImportFailure.title, isPresented: $model.showsMAMPImportWarning) {
+            Button(appText("dashboardPanels.close"), role: .cancel) {}
+        } message: {
+            Text(model.mampImportError ?? "")
+        }
         .task { await refresh() }
     }
 

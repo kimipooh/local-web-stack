@@ -3,6 +3,7 @@ import LocalWebCore
 import SwiftUI
 
 struct DashboardView: View {
+    @State private var confirmingLatest = false
     @ObservedObject var model: DashboardModel
     @State private var showsAllPHP: Bool
     @State private var softwareWindow: NSWindow?
@@ -41,7 +42,7 @@ struct DashboardView: View {
             if let configuration = model.configuration {
                 ForEach(configuration.sites) { site in
                     if let failure = site.saveFailure {
-                        Text("\(site.name): \(failure)").foregroundStyle(.secondary)
+                        Text("\(site.name) (\(site.id)) — \(failure)").foregroundStyle(.secondary)
                     }
                 }
                 ForEach(configuration.recoveryProblems, id: \.self) { Text($0).textSelection(.enabled) }
@@ -62,7 +63,7 @@ struct DashboardView: View {
                 Divider()
                 HSplitView {
                     siteList(configuration.sites).frame(minWidth: 380, idealWidth: 465)
-                    if let site = configuration.sites.first(where: { $0.id == model.selected }) {
+                    if let site = model.selectedSite {
                         detail(site).id(site.id).frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         Text(Localization.selectSite).foregroundStyle(.secondary)
@@ -91,6 +92,9 @@ struct DashboardView: View {
                 .padding(.horizontal, 16).frame(minHeight: 36)
         }
         .frame(minWidth: 800, minHeight: 520)
+        .sheet(item: branchSheet) { request in
+            BranchGenerationPanel(model: model, id: request.id)
+        }
         .sheet(isPresented: $model.showingHelp) {
             DashboardHelp { model.showingHelp = false }
         }
@@ -156,8 +160,15 @@ struct DashboardView: View {
         } message: { Text(model.alertText ?? "") }
     }
 
+    private var branchSheet: Binding<DashboardModel.BranchDialog?> {
+        let id = model.branchDialog?.id
+        return Binding(get: { model.branchDialog }, set: { request in
+            if request == nil, let id { model.closeBranchDialog(id) }
+        })
+    }
+
     private func launchControls(_ configuration: DashboardConfiguration) -> some View {
-        let selectedSite = configuration.sites.first { $0.id == model.selected }
+        let selectedSite = model.selectedSite
         let running = model.status?.services.filter { $0.state == .running }.map { serviceName($0.service) }
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
@@ -272,7 +283,9 @@ struct DashboardView: View {
                 }.disabled(model.busy)
                 Button(appText("dashboardView.add-site")) { model.panel = .createSite }.disabled(model.busy)
             }.padding(.horizontal, 16).padding(.top, 12)
-            List(sites, selection: $model.selected) { site in
+            List(sites, selection: Binding(get: { model.selected }, set: { id in
+                if id != model.selected { model.selectSite(id) }
+            })) { site in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text(site.name).font(.headline)
@@ -286,7 +299,9 @@ struct DashboardView: View {
                         Spacer()
                         Text(model.generationLabels(site).joined(separator: " ／ "))
                     }.font(.callout).foregroundStyle(.secondary)
-                }.padding(.vertical, 6).tag(site.id)
+                }
+                .padding(.vertical, 6)
+                .tag(site.id)
             }.listStyle(.inset)
         }
     }
@@ -326,6 +341,7 @@ struct DashboardView: View {
                         if site.usesDatabase { Button("MariaDB") { model.showLog("mariadb") } }
                     }.disabled(model.busy)
                 }
+                branchDetails(site)
                 if site.usesDatabase {
                     Button(appText("dashboardView.connection-details")) { model.showConnection(site.id) }.disabled(model.busy)
                 }
@@ -350,6 +366,31 @@ struct DashboardView: View {
         }
     }
 
+    @ViewBuilder
+    private func branchDetails(_ site: DashboardSite) -> some View {
+        if let reason = model.selectedBranchReason {
+            Text(reason).foregroundStyle(.secondary)
+        }
+        if model.selectedCanChooseBranch {
+            Button(appText("dashboardView.choose-branch")) { model.openBranchDialog(site.id) }
+                .disabled(model.busy)
+        }
+        if let error = model.selectedBranchError {
+            Label(error, systemImage: "exclamationmark.triangle")
+            Text(appText("dashboardView.branch-retry")).foregroundStyle(.secondary)
+            Button(appText("dashboardView.recheck-generations"), action: model.recheckGenerations)
+                .disabled(model.busy)
+        }
+        if let adopted = model.selectedAdoptedBranch {
+            Text(appText("dashboardView.branch-adopted",
+                         AppLocalization.date(adopted.createdAt), adopted.host, adopted.id))
+                .textSelection(.enabled)
+            if let backup = model.selectedBranchBackup {
+                Text(appText("dashboardModel.archive-location", backup.path)).textSelection(.enabled)
+            }
+        }
+    }
+
     private func phpPicker(_ site: DashboardSite, series: String) -> some View {
         let missing = !model.availablePHP.contains { $0.series == series }
         return VStack(alignment: .leading, spacing: 5) {
@@ -370,6 +411,8 @@ struct DashboardView: View {
             HStack {
                 Text(appText("dashboardView.database-generations")).font(.headline)
                 Button(appText("dashboardView.save-database")) { model.saveSnapshot(site.id) }.disabled(model.busy).fixedSize()
+                Button(appText("dashboardView.recheck-generations"), action: model.recheckGenerations)
+                    .disabled(model.busy).fixedSize()
             }
             Text(model.generationLabels(site).joined(separator: " ／ "))
             if let current = info.entries.first(where: { $0.id == info.local }) {
@@ -379,14 +422,34 @@ struct DashboardView: View {
                 Text(model.isPublished(site) ? appText("dashboardView.saved-site-running", date) : appText("dashboardView.saved", date))
                     .foregroundStyle(.secondary)
             }
-            if let reason = info.blocked, info.issues.isEmpty { Text(reason).foregroundStyle(.secondary) }
-            ForEach(Array(info.issues.enumerated()), id: \.offset) { item in
+            if let reason = info.blocked, !info.branched, info.issues.isEmpty { Text(reason).foregroundStyle(.secondary) }
+            if info.unsaved, info.newer, let latest = info.latest {
+                if let local = info.entries.first(where: { $0.id == info.local }) {
+                    Text(appText("dashboardView.local-generation-details", local.id, AppLocalization.date(local.createdAt), local.host))
+                        .textSelection(.enabled)
+                }
+                Text(appText("dashboardView.latest-generation-details", latest.id, AppLocalization.date(latest.createdAt), latest.host))
+                    .textSelection(.enabled)
+                if info.canStartFromLatest, let local = info.local {
+                    Button(appText("dashboardView.start-from-latest")) { confirmingLatest = true }
+                        .disabled(model.busy)
+                        .confirmationDialog(appText("dashboardView.start-from-latest"), isPresented: $confirmingLatest) {
+                            Button(appText("dashboardView.start-from-latest"), role: .destructive) {
+                                model.startFromLatest(site.id, local: local, latest: latest, reviewedHistory: info.fingerprint)
+                            }
+                            Button(appText("application.cancel"), role: .cancel) {}
+                        } message: {
+                            Text(appText("dashboardView.start-from-latest-confirmation"))
+                        }
+                }
+            }
+            ForEach(Array(((info.branched ? [] : info.issues) + info.uploadWarnings).enumerated()), id: \.offset) { item in
                 Text(item.element).foregroundStyle(.secondary)
             }
-            if info.branched || !info.issues.isEmpty || info.unsaved && info.newer {
+            if !info.issues.isEmpty { Text(appText("dashboardView.wait-for-sync-and-recheck")) }
+            if (info.branched && info.adoptedBranch == nil) || !info.issues.isEmpty || info.unsaved && info.newer {
                 Button(appText("dashboardView.save-local-changes")) { model.save(site.id) }
                     .disabled(model.busy || (!info.unsaved && !info.pending))
-                if info.branched { Text(appText("dashboardView.resolve-branch-restore-generation-you-want-keep")) }
             }
             ForEach(info.entries) { generation in
                 HStack {
@@ -396,7 +459,12 @@ struct DashboardView: View {
                         Text(appText("dashboardView.parent-generation", generation.parent ?? appText("dashboardView.none"))).foregroundStyle(.secondary)
                     }.font(.callout)
                     Spacer()
-                    Button(appText("dashboardView.restore-2")) { model.restore = generation }.disabled(model.busy || info.pending)
+                    if generation.pruned {
+                        Text(appText("retention.pruned")).foregroundStyle(.secondary)
+                    } else {
+                        Button(appText("dashboardView.restore-2")) { model.restore = generation }
+                            .disabled(!model.canRestore(generation, in: info))
+                    }
                 }.padding(.vertical, 4)
             }
         }
@@ -544,6 +612,7 @@ private struct SettingsView: View {
                 Text(LocalizedStringKey(appText("dashboardView.cli-use-init-shared-root-dir-specify"))).font(.callout)
                 localEnvironment
                 if model.configuration != nil {
+                    retentionSettings
                     TextField(appText("dashboardView.site-port"), text: $site)
                     TextField(appText("dashboardView.health-check-port"), text: $health)
                     Button(appText("dashboardView.apply-ports")) {
@@ -564,6 +633,39 @@ private struct SettingsView: View {
             site = model.configuration.map { String($0.sitePort) } ?? "18080"
             health = model.configuration.map { String($0.healthPort) } ?? "18079"
         }
+    }
+
+    @State private var confirmPruning = false
+
+    @ViewBuilder private var retentionSettings: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(appText("retention.title")).font(.headline)
+            Button(appText("dashboardView.recheck-generations"), action: model.refreshRetention)
+                .disabled(model.busy)
+            if let overview = model.retention {
+                if let confirmation = overview.confirmation {
+                    Text(appText("retention.confirmed", confirmation.host, AppLocalization.date(confirmation.date),
+                                 confirmation.version, confirmation.build))
+                    Button(appText("retention.disable")) { model.confirmPruning(false) }
+                } else {
+                    Text(appText("retention.disabled"))
+                    Button(appText("retention.enable")) { confirmPruning = true }
+                        .confirmationDialog(appText("retention.enable"), isPresented: $confirmPruning) {
+                            Button(appText("retention.confirm")) { model.confirmPruning(true) }
+                            Button(appText("application.cancel"), role: .cancel) {}
+                        } message: { Text(appText("retention.warning")) }
+                }
+                Text(appText("retention.protection")).font(.callout)
+                ForEach(overview.sites) { usage in RetentionSiteView(model: model, usage: usage) }
+                Text(appText("retention.unknown", String(overview.unidentified.count), retentionBytes(overview.unidentifiedBytes)))
+                if !overview.unidentified.isEmpty {
+                    Text(overview.unidentified.joined(separator: "\n")).font(.caption).textSelection(.enabled)
+                }
+            }
+        }
+        .disabled(model.busy)
+        .onAppear { model.refreshRetention() }
+        Divider()
     }
 
     private var localEnvironment: some View {
@@ -614,5 +716,79 @@ private func serviceName(_ service: String) -> String {
     case "apache": return "Apache"
     case "mariadb": return "MariaDB"
     default: return "PHP-FPM " + service.replacingOccurrences(of: "php-fpm-", with: "")
+    }
+}
+
+private func retentionBytes(_ bytes: UInt64) -> String {
+    ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
+}
+
+private struct RetentionSiteView: View {
+    @ObservedObject var model: DashboardModel
+    let usage: RetentionUsage
+    @State private var shared = ""
+    @State private var backups = ""
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 6) {
+                LabeledContent(appText("retention.shared-limit")) { TextField("", text: $shared).frame(width: 55) }
+                LabeledContent(appText("retention.local-limit")) { TextField("", text: $backups).frame(width: 55) }
+                Button(appText("retention.apply")) { model.setRetention(site: usage.id, shared: shared, backups: backups) }
+                Text(appText("retention.archive-usage", String(usage.archives), retentionBytes(usage.archiveBytes), String(usage.pruned)))
+                Text(appText("retention.backup-usage", String(usage.backups), retentionBytes(usage.backupBytes)))
+                Text(appText("retention.excess", String(max(0, usage.archives - usage.sharedLimit)),
+                             String(max(0, usage.backups - usage.protectedBackups.count - usage.backupLimit))))
+                if let last = usage.lastCleanup { Text(appText("retention.last", last)) }
+                if !usage.protectedBackups.isEmpty {
+                    Text(appText("retention.protected-backups"))
+                    Text(usage.protectedBackups.joined(separator: "\n")).font(.caption).textSelection(.enabled)
+                }
+                if let reason = usage.deferred {
+                    Text(appText("retention.deferred", reason))
+                } else {
+                    Text(appText("retention.preview", String(usage.candidates.count), retentionBytes(usage.reclaimableBytes),
+                                 String(usage.backupCandidates.count), retentionBytes(usage.reclaimableBackupBytes)))
+                    if !usage.candidates.isEmpty || !usage.backupCandidates.isEmpty {
+                        Text((usage.candidates + usage.backupCandidates).joined(separator: "\n")).font(.caption).textSelection(.enabled)
+                    }
+                    Button(appText("retention.run")) { model.prune(usage) }
+                        .disabled(usage.backupCandidates.isEmpty && (usage.candidates.isEmpty || model.retention?.confirmation == nil))
+                }
+            }
+        } label: { Text("\(usage.name) (\(usage.id))") }
+        .onAppear {
+            shared = String(usage.sharedLimit)
+            backups = String(usage.backupLimit)
+        }
+        .onChange(of: usage.sharedLimit) { shared = String($0) }
+        .onChange(of: usage.backupLimit) { backups = String($0) }
+    }
+}
+
+private struct BranchGenerationPanel: View {
+    @ObservedObject var model: DashboardModel
+    let id: UUID
+
+    var body: some View {
+        if let request = model.branchDialog, request.id == id {
+            DashboardPanel(title: appText("dashboardView.branch-dialog-title", request.name, request.site),
+                           close: { model.closeBranchDialog(id) }) {
+                if let head = request.choice {
+                    Text(appText("dashboardView.adopt-branch-confirmation",
+                                 AppLocalization.date(head.createdAt), head.host, head.id))
+                    Button(appText("dashboardView.adopt-branch"), role: .destructive) { model.adoptBranch(id) }
+                    Button(appText("application.cancel")) { model.closeBranchDialog(id) }
+                } else {
+                    ForEach(request.candidates) { head in
+                        let label = appText("dashboardView.branch-candidate",
+                                            AppLocalization.date(head.createdAt), head.host, head.id)
+                        Button(head.id == request.local ? appText("dashboardView.local-candidate", label) : label) {
+                            model.chooseBranchCandidate(head.id, in: id)
+                        }
+                    }
+                }
+            }
+        }
     }
 }

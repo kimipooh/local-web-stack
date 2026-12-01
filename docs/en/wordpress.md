@@ -10,11 +10,11 @@ Click **Add Site…** in the dashboard and choose **WordPress**. Enter a site ID
 
 The app downloads WordPress during creation. Before clicking **Create**, [check the selected PHP CLI’s main php.ini and set the extraction memory limit](setup.md#wordpress-extraction-memory). Click **Create**, then click **Start** in the site details. Sign in at `/wp-admin/` on the site URL.
 
-Set up the [bundled CLI](setup.md#bundled-cli-and-first-checks) first. Set `php_series` to the installed series you selected.
+Set up the [bundled CLI](setup.md#bundled-cli-and-first-checks) first. Set `php_series` to the installed series you selected and `admin_email` to the administrator’s email address.
 
 ```sh
 "$localweb" site create --id blog --kind wordpress --php "$php_series" --admin-user admin \
-  --admin-email admin@example.com --admin-password-stdin < /path/to/password-file
+  --admin-email "$admin_email" --admin-password-stdin < /path/to/password-file
 ```
 
 Supply the password through stdin from a file readable only by you. CLI creation defaults to Japanese. Use `--locale` for another locale.
@@ -36,6 +36,8 @@ Place the existing site under `htdocs/` in the data folder. Register it with a P
 ```
 
 ## Check and update WordPress
+
+On the original Mac, click the dashboard’s top **Stop** or quit normally and check the save result. A DB that matches a saved generation does not create a new generation. If the save result says the site was not saved to shared storage, check the local backup path. Confirm synchronization on both Macs in your sync app, then use the usual **Start** on the next Mac. When the conditions are met, it backs up the local DB and starts from the latest shared generation. If the history has branched, selecting or starting the affected site opens its generation chooser when the history is ready for review. See [Back up and share across Macs](data-and-sync.md#back-up-and-share-across-macs).
 
 After importing from MAMP or registering an existing WordPress site, start the site and check the versions of WordPress core, plugins, and themes and update them. Sign in at `/wp-admin/` as an administrator and open **Dashboard → Updates**. Check individual versions under **Plugins** and **Appearance → Themes**. For multisite, open **Updates** in **Network Admin**.
 

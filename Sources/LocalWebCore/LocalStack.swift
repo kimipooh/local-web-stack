@@ -129,7 +129,39 @@ public struct LocalStack: Sendable {
         try locked { try startLocked(site: id) }
     }
 
-    func startLocked(site id: String?, expected: Site? = nil) throws {
+    public func startFromLatest(site id: String, local: String, latest: String, reviewedHistory: String? = nil) throws -> URL {
+        try locked {
+            let settings = try settings()
+            let site = try selectSites(readSites(settings), id: id)[0]
+            let store = GenerationStore(site: site, settings: settings, layout: layout)
+            let state = try store.state()
+            let backup = layout.backups.appending(path: "restore-\(UUID().uuidString)")
+            try store.checkOwnership { try localDatabaseExists(site, in: settings) }
+            try requireNoDeletion(site)
+            let history = try store.scan()
+            guard try restoreEntry(id: id) == nil,
+                  reviewedHistory == nil || history.fingerprint == reviewedHistory,
+                  state.generation == local, history.latestForUnsavedRecovery(state)?.id == latest else {
+                throw LocalWebError(StoredMessage("stack.latest-recovery-unavailable"))
+            }
+            try requireRealDirectory(layout.backups)
+            var restored = false
+            do {
+                try startLocked(site: id, expected: site, latestRecovery: (local, latest, history.fingerprint, backup)) { restored = true }
+            } catch {
+                guard restored else { throw error }
+                throw LocalWebError(.localized("stack.latest-restored-start-failed", [.text(backup.path), StoredMessage(error)]))
+            }
+            guard restored else { throw LocalWebError(StoredMessage("stack.latest-recovery-unavailable")) }
+            return backup
+        }
+    }
+
+    func startLocked(site id: String?, expected: Site? = nil,
+                     latestRecovery: (local: String, latest: String, fingerprint: String, backup: URL)? = nil,
+                     reviewedBranch: (generation: String, fingerprint: String)? = nil,
+                     didRestore: () -> Void = {}) throws {
+        cleanComparisonFiles()
         let settings = try settings()
         let sites = try readSites(settings)
         let requested = try selectSites(sites, id: id)
@@ -154,6 +186,7 @@ public struct LocalStack: Sendable {
             throw rollback(started, failure: "mariadb", error: error)
         }
         for site in requested {
+            let saveFailed = active.recordedError(for: site.id)?.saveFailure != nil
             active.sites.remove(site.id)
             active.setError(nil, for: site.id)
             if let reason = site.multisitePortIssue(in: settings) {
@@ -169,23 +202,54 @@ public struct LocalStack: Sendable {
                 if site.database != nil {
                     let store = GenerationStore(site: site, settings: settings, layout: layout)
                     var state = try store.ownedState { try database.contains(site) }
-                    if let pending = state.pending {
-                        guard (try? store.verified(pending.id).matchesPublication(pending)) == true else {
-                            throw LocalWebError(StoredMessage("stack.save-incomplete-retry-save"))
+                    if let recovery = latestRecovery {
+                        let history = try store.scan()
+                        guard state.generation == recovery.local, history.fingerprint == recovery.fingerprint, try database.contains(site),
+                              history.latestForUnsavedRecovery(state)?.id == recovery.latest else {
+                            throw LocalWebError(StoredMessage("stack.latest-recovery-unavailable"))
                         }
-                        try finishSave(pending, state: &state, store: store,
-                                       unsaved: state.pendingWhilePublished == true)
-                    }
-                    let history = try store.scan()
-                    switch history.decision(state, databaseExists: try database.contains(site)) {
-                    case .local:
-                        try store.requireCurrentRegistration()
-                        try database.prepare([site])
-                    case .blocked(let reason):
-                        throw LocalWebError(reason)
-                    case .restore(let generation):
-                        try restoreGeneration(generation, store: store, database: database)
+                        let selected = state
+                        try restoreGeneration(recovery.latest, store: store, database: database, backup: recovery.backup) { verified in
+                            let current = try store.scan()
+                            guard current.latestForUnsavedRecovery(selected)?.matchesPublication(verified) == true,
+                                  current.fingerprint == history.fingerprint else {
+                                throw LocalWebError(StoredMessage("stack.latest-recovery-unavailable"))
+                            }
+                        }
+                        didRestore()
                         state = try store.state()
+                    } else {
+                        if reviewedBranch != nil, state.pending != nil {
+                            throw LocalWebError(StoredMessage("stack.branch-selection-changed"))
+                        }
+                        let protectBackup = state.unsaved || state.pending != nil || saveFailed
+                        if let pending = state.pending {
+                            guard (try? store.verified(pending.id).matchesPublication(pending)) == true else {
+                                throw LocalWebError(StoredMessage("stack.save-incomplete-retry-save"))
+                            }
+                            try finishSave(pending, state: &state, store: store,
+                                           unsaved: state.pendingWhilePublished == true)
+                        }
+                        let history = try store.scan()
+                        let decision = history.decision(state, databaseExists: try database.contains(site))
+                        if let reviewedBranch {
+                            guard state.generation == reviewedBranch.generation,
+                                  state.selectedHistory == reviewedBranch.fingerprint,
+                                  history.fingerprint == reviewedBranch.fingerprint, decision == .local else {
+                                throw LocalWebError(StoredMessage("stack.branch-selection-changed"))
+                            }
+                        }
+                        switch decision {
+                        case .local:
+                            try store.requireCurrentRegistration()
+                            try database.prepare([site])
+                        case .blocked(let reason):
+                            throw LocalWebError(reason)
+                        case .restore(let generation):
+                            try restoreGeneration(generation, store: store, database: database,
+                                                  protectBackup: protectBackup)
+                            state = try store.state()
+                        }
                     }
                     state.unsaved = true
                     try store.write(state)
@@ -238,75 +302,116 @@ public struct LocalStack: Sendable {
     }
 
     public func save(site id: String? = nil) throws -> [String] {
-        try locked { try saveLocked(site: id) }
-    }
-
-    public func saveKeepingServices(site id: String) throws -> GenerationSummary? {
-        try locked(wait: false) {
-            let settings = try settings()
-            guard let selectedSite = try selectSites(readSites(settings), id: id).first, selectedSite.database != nil else {
-                throw LocalWebError(StoredMessage("generations.specify-site-that-uses-database"))
-            }
-            try recoverUnswappedRestores()
-            try recoverRestore(for: selectedSite)
-            try requireNoDeletion(selectedSite)
-            let site = try SiteRegistry.identified(selectedSite, in: settings)
-            let store = GenerationStore(site: site, settings: settings, layout: layout)
-            let database = Database(settings: settings, layout: layout)
-            try stopSnapshotDatabase()
-            let active = try publicationState()
-            let published = active.sites.contains(id) && owned(readRecord("apache", layout)) != nil
-            var state = try store.ownedState { try localDatabaseExists(site, in: settings) }
-            let history = try store.scan(resuming: state.pending)
-            let publishedPending = state.pending.map { history.records[$0.id]?.matchesPublication($0) == true } ?? false
-            var proposed = state
-            if publishedPending { proposed.generation = state.pending?.id }
-            let supersedes = history.supersededHeads(for: state)
-            let proposedSupersedes = state.pending.map { $0.supersedes ?? [] } ?? supersedes
-            try history.checkSnapshot(state: proposed, supersedes: publishedPending ? [] : proposedSupersedes)
-
-            let generation: Generation
-            if let pending = state.pending {
-                generation = pending
-            } else {
-                guard state.unsaved || published || !supersedes.isEmpty else { return nil }
-                let databaseRunning = owned(readRecord("mariadb", layout)) != nil
-                if published && !databaseRunning { throw LocalWebError(StoredMessage("stack.cannot-verify-running-mariadb-instance")) }
-                func stage(using database: Database) throws -> Generation {
-                    try stageSave(store, database: database, state: &state, supersedes: supersedes,
-                                  keepUnsaved: published, live: databaseRunning) {
-                        let current = try store.scan()
-                        guard current.fingerprint == history.fingerprint, current.issues.isEmpty else {
-                            throw LocalWebError(StoredMessage("stack.shared-generation-history-changed-during-save-review"))
-                        }
-                    }
-                }
-                if databaseRunning { generation = try stage(using: database) }
-                else { generation = try withStoppedDatabase(settings, stage) }
-            }
-            try store.publish(generation)
-            try finishSave(generation, state: &state, store: store,
-                           unsaved: published || state.pendingWhilePublished == true)
-            return GenerationSummary(id: generation.id, createdAt: generation.createdAt,
-                                     host: generation.host, parent: generation.parent)
+        try locked {
+            let report = try saveLocked(site: id)
+            return report.uploads.isEmpty ? report.messages : report.messages + [Localization.syncReminder]
         }
     }
 
-    private func saveLocked(site id: String?, quitting quitSites: Set<String>? = nil,
-                            skipped: (String) -> Void = { _ in }) throws -> [String] {
+    public func saveKeepingServices(site id: String, onCleanup: (String) -> Void = { _ in }) throws -> GenerationSummary? {
+        try locked(wait: false) {
+            try saveSnapshotLocked(site: id, onCleanup: onCleanup).map {
+                GenerationSummary(id: $0.id, createdAt: $0.createdAt, host: $0.host, parent: $0.parent)
+            }
+        }
+    }
+
+    public func saveForDashboard(site id: String, keepingServices: Bool) throws -> DatabaseSaveReport {
+        try locked(wait: !keepingServices) {
+            guard keepingServices else { return try saveLocked(site: id, dashboard: true) }
+            let settings = try settings()
+            let site = try selectSites(readSites(settings), id: id)[0]
+            let store = GenerationStore(site: site, settings: settings, layout: layout)
+            var active = try publicationState()
+            var report = DatabaseSaveReport()
+            do {
+                var cleanup: String?
+                if let generation = try saveSnapshotLocked(site: id, retrying: active.recordedError(for: id)?.saveFailure != nil,
+                                                          onCleanup: { cleanup = $0 }) {
+                    recordSave(generation, store: store, in: &report)
+                    if let cleanup { report.messages.append(cleanup) }
+                }
+            } catch {
+                active.setError(.localized(SaveFailure.key, [StoredMessage(error)]), for: id)
+                try encode(active, to: publicationFile)
+                let detail = "\(site.name) (\(id)): \(error.localizedDescription)"
+                if error is MariaDBRestartRequired { throw MariaDBRestartRequired(detail) }
+                throw LocalWebError(detail)
+            }
+            if active.recordedError(for: id)?.saveFailure != nil {
+                active.setError(nil, for: id)
+                try encode(active, to: publicationFile)
+            }
+            return report
+        }
+    }
+
+    private func saveSnapshotLocked(site id: String, retrying: Bool = false, onCleanup: (String) -> Void) throws -> Generation? {
+        cleanComparisonFiles()
+        let settings = try settings()
+        guard let selectedSite = try selectSites(readSites(settings), id: id).first, selectedSite.database != nil else {
+            throw LocalWebError(StoredMessage("generations.specify-site-that-uses-database"))
+        }
+        try recoverUnswappedRestores()
+        try recoverRestore(for: selectedSite)
+        try requireNoDeletion(selectedSite)
+        let site = try SiteRegistry.identified(selectedSite, in: settings)
+        let store = GenerationStore(site: site, settings: settings, layout: layout)
+        let database = Database(settings: settings, layout: layout)
+        try stopSnapshotDatabase()
+        let active = try publicationState()
+        let published = active.sites.contains(id) && owned(readRecord("apache", layout)) != nil
+        var state = try store.ownedState { try localDatabaseExists(site, in: settings) }
+        let history = try store.scan(resuming: state.pending)
+        let generation: Generation
+        if let pending = state.pending {
+            generation = pending
+        } else {
+            let supersedes = history.supersededHeads(for: state)
+            try history.checkSnapshot(state: state, supersedes: supersedes)
+            guard state.unsaved || published || !supersedes.isEmpty || retrying else { return nil }
+            let databaseRunning = owned(readRecord("mariadb", layout)) != nil
+            if published && !databaseRunning { throw LocalWebError(StoredMessage("stack.cannot-verify-running-mariadb-instance")) }
+            func stage(using database: Database) throws -> Generation? {
+                try stageSave(store, database: database, state: &state, supersedes: supersedes,
+                              keepUnsaved: published, live: databaseRunning, checkHistory: {
+                    let current = try store.scan()
+                    guard current.fingerprint == history.fingerprint, current.issues.isEmpty else {
+                        throw LocalWebError(StoredMessage("stack.shared-generation-history-changed-during-save-review"))
+                    }
+                })
+            }
+            let staged = try databaseRunning ? stage(using: database) : withStoppedDatabase(settings, stage)
+            guard let staged else { return nil }
+            generation = staged
+        }
+        try store.publish(generation, state: state)
+        onCleanup(try finishSave(generation, state: &state, store: store,
+                                 unsaved: published || state.pendingWhilePublished == true))
+        return generation
+    }
+
+    private func recordSave(_ generation: Generation, store: GenerationStore, in report: inout DatabaseSaveReport) {
+        report.messages.append(coreText("stack.dashboard-saved", store.site.name, store.site.id, generation.id))
+        report.uploads.append(store.uploadConfirmed(generation.id))
+    }
+
+    private func saveLocked(site id: String?, allStopping stoppingSites: Set<String>? = nil,
+                            dashboard: Bool = false) throws -> DatabaseSaveReport {
+        cleanComparisonFiles()
         let settings = try settings()
         try recoverUnswappedRestores()
         let sites = try readSites(settings)
-        let selected = try selectSites(sites, id: id).filter { quitSites?.contains($0.id) ?? true }
+        let selected = try selectSites(sites, id: id).filter { stoppingSites?.contains($0.id) ?? true }
         let database = Database(settings: settings, layout: layout)
         var active = try publicationState()
-        if quitSites == nil { active.sites.subtract(selected.map(\.id)) }
+        if stoppingSites == nil { active.sites.subtract(selected.map(\.id)) }
         else { active.sites.removeAll() }
         try drainApache()
         let available = installations(settings)
         var started: [String] = []
         var errors: [String] = []
-        var messages: [String] = []
+        var report = DatabaseSaveReport()
         var needsRestart = false
         for site in selected where needsIdentityCheck(site) || (try? restoreEntry(id: site.id)) != nil {
             do {
@@ -316,32 +421,60 @@ public struct LocalStack: Sendable {
                 let site = try SiteRegistry.identified(site, in: settings)
                 let store = GenerationStore(site: site, settings: settings, layout: layout)
                 var state = try store.ownedState { try localDatabaseExists(site, in: settings) }
+                let retrying = dashboard && active.recordedError(for: site.id)?.saveFailure != nil
                 var saved: Generation?
-                if let pending = state.pending {
-                    try store.publish(pending)
-                    try finishSave(pending, state: &state, store: store,
-                                   unsaved: state.pendingWhilePublished == true)
-                    saved = pending
+                var cleanupMessages: [String] = []
+                let resumed = state.pending
+                do {
+                    if let pending = resumed {
+                        try store.publish(pending, state: state)
+                        cleanupMessages.append(try finishSave(pending, state: &state, store: store,
+                                                             unsaved: state.pendingWhilePublished == true))
+                        saved = pending
+                        if dashboard { recordSave(pending, store: store, in: &report) }
+                    }
+                    let supersedes = state.selectedHistory == nil ? [] : try store.scan().supersededHeads(for: state)
+                    if state.unsaved || !supersedes.isEmpty || ((stoppingSites != nil || retrying) && saved == nil) {
+                        try startDatabase(database, started: &started)
+                        var sharedHasNewerHead = false
+                        if let generation = try stageSave(store, database: database, state: &state, supersedes: supersedes,
+                                                          onUnchanged: { sharedHasNewerHead = $0 }) {
+                            try store.publish(generation, state: state)
+                            cleanupMessages.append(try finishSave(generation, state: &state, store: store))
+                            saved = generation
+                            if dashboard { recordSave(generation, store: store, in: &report) }
+                        } else {
+                            let key = sharedHasNewerHead ? "stack.stale-unchanged" : "stack.saved-unchanged"
+                            report.messages.append(coreText(key, site.name, site.id))
+                            active.setError(nil, for: site.id)
+                        }
+                    }
+                } catch let conflict as PublicationConflict {
+                    guard stoppingSites != nil, let pending = state.pending else { throw conflict }
+                    let isResumed = pending.id == resumed?.id
+                    if isResumed { try startDatabase(database, started: &started) }
+                    let backup = try protectUnpublished(pending, store: store, state: &state,
+                                                        database: database, resumed: isResumed, reason: conflict.message)
+                    report.messages.append(coreText("stack.stale-protected", site.name, site.id,
+                                                    conflict.localizedDescription, backup.path))
+                    active.setError(nil, for: site.id)
                 }
-                let supersedes = state.selectedHistory == nil ? [] : try store.scan().supersededHeads(for: state)
-                if state.unsaved || !supersedes.isEmpty {
-                    try startDatabase(database, started: &started)
-                    let generation = try stageSave(store, database: database, state: &state, supersedes: supersedes)
-                    try store.publish(generation)
-                    try finishSave(generation, state: &state, store: store)
-                    saved = generation
+                if !dashboard, let generation = saved {
+                    report.messages.append(coreText("stack.saved", site.id, generation.id))
+                    report.uploads.append(store.uploadConfirmed(generation.id))
                 }
-                guard let generation = saved else { continue }
-                active.setError(nil, for: site.id)
-                messages.append(coreText("stack.saved", String(describing: site.id), String(describing: generation.id)))
+                report.messages += cleanupMessages
+                if saved != nil { active.setError(nil, for: site.id) }
+            } catch let mismatch as CreationMismatch where stoppingSites != nil {
+                if active.recordedError(for: site.id) == nil { active.setError(mismatch.message, for: site.id) }
+                report.messages.append(coreText("stack.skipped-save", site.name, site.id, mismatch.localizedDescription))
             } catch {
                 if error is MariaDBRestartRequired { needsRestart = true }
                 let failure = StoredMessage.localized(SaveFailure.key, [StoredMessage(error)])
                 let reason = failure.display
                 active.setError(failure, for: site.id)
-                if quitSites != nil, error is CreationMismatch {
-                    skipped("\(site.id): \(reason)")
-                } else { errors.append("\(site.id): \(reason)") }
+                let label = dashboard ? "\(site.name) (\(site.id))" : site.id
+                errors.append("\(label): \(reason)")
             }
         }
         if active.sites.isEmpty {
@@ -352,12 +485,11 @@ public struct LocalStack: Sendable {
             try applyPublication(active, sites: sites, settings: settings, available: available, started: &started)
         }
         if !errors.isEmpty {
-            let detail = (messages + errors).joined(separator: "\n")
+            let detail = ([report.text].compactMap { $0 } + errors).joined(separator: "\n")
             if needsRestart { throw MariaDBRestartRequired(detail) }
             throw LocalWebError(detail)
         }
-        if !messages.isEmpty { messages.append(Localization.syncReminder) }
-        return messages
+        return report
     }
 
     public func syncStatus(site id: String? = nil) throws -> [String] {
@@ -383,13 +515,19 @@ public struct LocalStack: Sendable {
                     try store.checkOwnership { databaseExists }
                     if case .blocked(let reason) = history.decision(state, databaseExists: databaseExists) { line += "  \(reason.display)" }
                 } catch { line += "  \(error.localizedDescription)" }
+                for warning in history.uploadWarnings { line += "  \(warning)" }
                 if let error = active.recordedError(for: site.id)?.display, !line.contains(error) { line += "  \(error)" }
                 return line
             }
         }
     }
 
-    public func restore(site id: String, generation: String) throws {
+    public func restore(site id: String, generation: String, reviewedBranch: String? = nil) throws {
+        try restoreWithBackup(site: id, generation: generation, reviewedBranch: reviewedBranch)
+    }
+
+    @discardableResult
+    private func restoreWithBackup(site id: String, generation: String, reviewedBranch: String?) throws -> URL {
         try locked {
             let settings = try settings()
             let sites = try readSites(settings)
@@ -407,14 +545,30 @@ public struct LocalStack: Sendable {
             }
             let database = Database(settings: settings, layout: layout)
             let history = try store.scan()
+            func checkSelection(_ current: GenerationHistory) throws {
+                guard let reviewedBranch else { return }
+                guard current.issues.isEmpty, current.fingerprint == reviewedBranch,
+                      current.heads.count > 1, current.heads.contains(generation) else {
+                    throw LocalWebError(StoredMessage("stack.branch-selection-changed"))
+                }
+            }
+            try checkSelection(history)
+            if history.pruned.contains(generation) {
+                throw LocalWebError(StoredMessage("retention.pruned-generation", generation))
+            }
             var active = try publicationState()
+            let protectBackup = local.unsaved || active.recordedError(for: id)?.saveFailure != nil
             active.sites.remove(id)
             try drainApache()
             var started: [String] = []
+            let backup: URL
             do {
                 try startDatabase(database, started: &started)
-                try restoreGeneration(generation, store: store, database: database,
-                                      selection: history.issues.isEmpty ? history.fingerprint : nil)
+                backup = try restoreGeneration(generation, store: store, database: database,
+                                               selection: history.issues.isEmpty ? history.fingerprint : nil,
+                                               protectBackup: protectBackup) { _ in
+                    if reviewedBranch != nil { try checkSelection(store.scan()) }
+                }
                 active.setError(nil, for: id)
             } catch {
                 active.setError(StoredMessage(error), for: id)
@@ -432,6 +586,7 @@ public struct LocalStack: Sendable {
             } else {
                 try applyPublication(active, sites: sites, settings: settings, available: installations(settings), started: &started)
             }
+            return backup
         }
     }
 
@@ -445,10 +600,12 @@ public struct LocalStack: Sendable {
     }
 
     func dumpMAMPLocked(databases: [String], source: MAMPWordPressConfig? = nil,
+                        detectedServer: (installation: MAMPInstallation, version: String)? = nil,
                         jobCreated: (URL) -> Void = { _ in }) throws -> URL {
         try requireRealDirectory(layout.run)
         try requireRealDirectory(layout.logs)
-        return try makeMAMPDump(databases, source: source, layout: layout, jobCreated: jobCreated)
+        return try makeMAMPDump(databases, source: source, layout: layout,
+                                detectedServer: detectedServer, jobCreated: jobCreated)
     }
 
     public func compareMAMP(job path: URL) throws -> [String] {
@@ -655,6 +812,16 @@ public extension LocalStack {
 
     static var defaultHome: URL { LocalEnvironmentPreferences().resolve().current }
 
+    func restoreReviewedBranchForDashboard(site id: String, generation: String, fingerprint: String) throws -> URL {
+        try restoreWithBackup(site: id, generation: generation, reviewedBranch: fingerprint)
+    }
+
+    func startReviewedBranchForDashboard(site id: String, generation: String, fingerprint: String) throws {
+        try locked {
+            try startLocked(site: id, reviewedBranch: (generation, fingerprint))
+        }
+    }
+
     func dashboard() throws -> DashboardConfiguration? {
         guard fs.fileExists(atPath: layout.settings.path) else { return nil }
         return try locked {
@@ -697,7 +864,18 @@ public extension LocalStack {
                             newer: history.heads.count == 1 && history.heads.first != state.generation,
                             branched: history.heads.count > 1, issues: history.issues, blocked: reason,
                             entries: history.records.values.sorted { ($0.createdAt, $0.id) > ($1.createdAt, $1.id) }
-                                .map { GenerationSummary(id: $0.id, createdAt: $0.createdAt, host: $0.host, parent: $0.parent) })
+                                .map {
+                                    var entry = GenerationSummary($0)
+                                    entry.pruned = history.pruned.contains($0.id)
+                                    return entry
+                                },
+                            latest: history.heads.count == 1 ? history.heads.first.flatMap { history.records[$0] }.map(GenerationSummary.init) : nil,
+                            heads: history.heads, fingerprint: history.fingerprint,
+                            canStartFromLatest: observedDatabase(site) != false && !interrupted.contains(site.id) &&
+                                history.latestForUnsavedRecovery(state) != nil,
+                            uploadWarnings: history.uploadWarnings,
+                            adoptedBranch: history.heads.count > 1 && decision == .local
+                                ? state.generation.flatMap { history.records[$0] }.map(GenerationSummary.init) : nil)
                     } catch {
                         generations = SiteGenerations(local: nil, unsaved: false, pending: false, newer: false,
                                                        branched: false, issues: [redacted(error.localizedDescription)],
@@ -757,25 +935,42 @@ public extension LocalStack {
     }
 
     @discardableResult
-    func shutDown(saveChanges: Bool, retrying failedSites: Set<String> = []) throws -> [String] {
-        guard fs.fileExists(atPath: layout.settings.path) else { return [] }
+    func stopAndSave(retrying failedSites: Set<String> = []) throws -> DatabaseSaveReport {
+        try shutDown(saveChanges: true, retrying: failedSites)
+    }
+
+    @discardableResult
+    func shutDown(saveChanges: Bool, retrying failedSites: Set<String> = []) throws -> DatabaseSaveReport {
+        guard fs.fileExists(atPath: layout.settings.path) else { return DatabaseSaveReport() }
         return try locked {
-            var warnings: [String] = []
+            cleanComparisonFiles()
+            var report = DatabaseSaveReport()
             if saveChanges {
                 let settings = try settings()
-                let selected = try publicationState().sites.union(failedSites)
-                let candidates = Set(try readSites(settings).filter { needsIdentityCheck($0) && selected.contains($0.id) }.map(\.id))
+                let active = try publicationState()
+                let candidates = Set(try readSites(settings).filter { site in
+                    guard site.database != nil else { return false }
+                    if active.sites.contains(site.id) || failedSites.contains(site.id) ||
+                        active.recordedError(for: site.id)?.saveFailure != nil { return true }
+                    let store = GenerationStore(site: site, settings: settings, layout: layout)
+                    // A state that cannot be read must reach the save path and report the error.
+                    guard let state = try? store.state() else { return true }
+                    return state.unsaved || state.pending != nil
+                }.map(\.id))
                 if !candidates.isEmpty {
                     do {
-                        _ = try saveLocked(site: nil, quitting: candidates) { warnings.append($0) }
+                        report = try saveLocked(site: nil, allStopping: candidates, dashboard: true)
                     } catch {
-                        throw ShutdownSaveFailure(attemptedSites: candidates, errorDescription: redacted(error.localizedDescription),
+                        var detail = error.localizedDescription
+                        do { try stopLocked() }
+                        catch let stopError { detail += "\n" + stopError.localizedDescription }
+                        throw ShutdownSaveFailure(attemptedSites: candidates, errorDescription: redacted(detail),
                                                   requiresDatabaseRestart: error is MariaDBRestartRequired)
                     }
                 }
             }
             try stopLocked()
-            return warnings
+            return report
         }
     }
 }
@@ -1260,6 +1455,8 @@ struct RestoreTransaction: Codable {
     // Existing 0.7.1 records use inheritedJournals for the switched (candidate) side.
     var inheritedJournals: [String]?
     var inheritedOriginalJournals: [String]?
+    var backupDate: Date?
+    var protectBackup: Bool?
 
     var allowsDiscardedCopy: Bool {
         if state.creationId != nil { return state.database != nil }
@@ -1278,12 +1475,48 @@ extension LocalStack {
         return try decode(PublishedSites.self, from: publicationFile)
     }
 
+    // Interrupted comparisons own only these names. Recovery receipts refer to .sql.gz archives.
+    private func cleanComparisonFiles() {
+        guard (try? requireRealDirectory(layout.staging)) != nil,
+              let names = try? fs.contentsOfDirectory(atPath: layout.staging.path) else { return }
+        for name in names {
+            let file = layout.staging.appending(path: name)
+            var info = stat()
+            guard lstat(file.path, &info) == 0 else { continue }
+            if info.st_mode & S_IFMT == S_IFREG, name.hasSuffix(".sql"),
+               UUID(uuidString: String(name.dropLast(4))) != nil {
+                _ = unlink(file.path)
+            } else if info.st_mode & S_IFMT == S_IFDIR, UUID(uuidString: name) != nil,
+                      let items = try? fs.contentsOfDirectory(atPath: file.path),
+                      Set(items).isSubset(of: ["saved.sql", "saved.sql.gz"]) {
+                for item in items {
+                    let child = file.appending(path: item)
+                    if lstat(child.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG { _ = unlink(child.path) }
+                }
+                _ = rmdir(file.path)
+            }
+        }
+    }
+
     func stageSave(_ store: GenerationStore, database: Database, state: inout GenerationState,
                    supersedes: [String], keepUnsaved: Bool = false, live: Bool = false,
-                   checkHistory: () throws -> Void = {}) throws -> Generation {
+                   onUnchanged: (Bool) -> Void = { _ in },
+                   checkHistory: () throws -> Void = {}) throws -> Generation? {
         let sql = layout.staging.appending(path: "\(UUID().uuidString).sql")
         defer { try? removeIfPresent(sql) }
         try database.dump(store.site, to: sql, live: live)
+        if supersedes.isEmpty, let matched = try? store.matchingSavedHistory(sql, state: state, database: database),
+           matched.supersededHeads(for: state).isEmpty {
+            try checkHistory()
+            try store.requireCurrentRegistration()
+            let newer = matched.heads.count == 1 && matched.heads.first != state.generation
+            if newer { state.selectedHistory = nil }
+            state.unsaved = keepUnsaved
+            state.pendingWhilePublished = nil
+            try store.write(state)
+            onUnchanged(newer)
+            return nil
+        }
         let generation = try store.draft(sql, parent: state.generation, supersedes: supersedes, database: database)
         do {
             try store.requireCurrentRegistration()
@@ -1300,8 +1533,108 @@ extension LocalStack {
         return generation
     }
 
+    // Retention only inventories restore-* directories. Unpublished work has no automatic expiry.
+    private func protectUnpublished(_ pending: Generation, store: GenerationStore, state: inout GenerationState,
+                                    database: Database, resumed: Bool, reason: StoredMessage) throws -> URL {
+        struct Backup: Codable {
+            let generation: Generation
+            let savedGeneration: String?
+            let createdAt: Date
+            let host: String
+            let reason: StoredMessage
+        }
+        let parent = layout.backups.appending(path: "unpublished")
+        try requireRealDirectory(parent, mayBeMissing: true)
+        try directory(parent, privateAccess: true)
+        let staged = store.staged(pending.id)
+        let source = entryIsMissing(staged) ? store.archive(pending.id) : staged
+        let digest = try fileDigest(source)
+        guard digest.size == pending.size, digest.sha256 == pending.sha256 else {
+            throw LocalWebError(StoredMessage("generations.dump-verification-failed-before-publishing"))
+        }
+
+        let current = layout.staging.appending(path: "\(UUID()).sql")
+        defer { try? removeIfPresent(current) }
+        var unsaved = true
+        if resumed {
+            try database.dump(store.site, to: current)
+            unsaved = (try? store.matchingSavedHistory(current, state: state, database: database)) == nil
+        }
+        func expanded(_ archive: URL) throws -> ComparableDump {
+            let sql = layout.staging.appending(path: "\(UUID()).sql")
+            defer { try? removeIfPresent(sql) }
+            guard command(URL(fileURLWithPath: "/usr/bin/gzip"), ["-dc", archive.path], timeout: 180, outputFile: sql).ok
+            else { throw LocalWebError(StoredMessage("stack.cannot-verify-database-product-or-gzip-dump")) }
+            return try comparableDump(sql)
+        }
+        var pendingSQL: ComparableDump?
+        func contents() throws -> ComparableDump {
+            if let pendingSQL { return pendingSQL }
+            let value = try expanded(source)
+            pendingSQL = value
+            return value
+        }
+        func matchesBackup(_ folder: URL) throws -> Bool {
+            try requireRealDirectory(folder)
+            let receipt = folder.appending(path: "backup.json")
+            _ = try fileDigest(receipt)
+            let backup = try decode(Backup.self, from: receipt)
+            let g = backup.generation
+            guard backup.savedGeneration == state.generation, g.site == pending.site,
+                  g.database == pending.database, g.creationId == pending.creationId, g.parent == pending.parent,
+                  g.supersedes == pending.supersedes, g.complete, g.product == pending.product,
+                  g.version == pending.version, g.collation == pending.collation else { return false }
+            let packed = folder.appending(path: "pending.sql.gz")
+            let old = try fileDigest(packed)
+            guard old.sha256 == g.sha256, old.size == g.size else { return false }
+            if old.sha256 != digest.sha256, try expanded(packed) != contents() { return false }
+            let extra = folder.appending(path: "current.sql")
+            if entryIsMissing(extra) {
+                if !resumed { return true }
+                return try comparableDump(current) == contents()
+            }
+            _ = try fileDigest(extra)
+            return try comparableDump(extra) == (resumed ? comparableDump(current) : contents())
+        }
+        let existing = try fs.contentsOfDirectory(atPath: parent.path).sorted().first { name in
+            UUID(uuidString: name) != nil && (try? matchesBackup(parent.appending(path: name))) == true
+        }
+        let folder = parent.appending(path: existing ?? UUID().uuidString)
+        if existing == nil {
+            try directory(folder, privateAccess: true)
+            var complete = false
+            defer { if !complete { try? removeIfPresent(folder) } }
+            let copy = folder.appending(path: "pending.sql.gz")
+            try fs.copyItem(at: source, to: copy)
+            guard try fileDigest(copy) == digest else {
+                throw LocalWebError(StoredMessage("generations.dump-verification-failed-before-publishing"))
+            }
+            if resumed { try fs.moveItem(at: current, to: folder.appending(path: "current.sql")) }
+            try encode(Backup(generation: pending, savedGeneration: state.generation, createdAt: Date(),
+                              host: Host.current().localizedName ?? "Mac", reason: reason),
+                       to: folder.appending(path: "backup.json"))
+            complete = true
+        }
+        try store.requireCurrentRegistration()
+        state.unsaved = unsaved
+        state.selectedHistory = nil
+        // Keep the receipt for an archive already in transit. Its manifest can still arrive later.
+        let awaitingManifest = !entryIsMissing(store.archive(pending.id)) &&
+            entryIsMissing(store.folder.appending(path: "\(pending.id).json"))
+        if !awaitingManifest {
+            state.pending = nil
+            state.pendingWhilePublished = nil
+        } else {
+            state.pendingWhilePublished = true
+        }
+        try store.write(state)
+        if !awaitingManifest { try? removeIfPresent(staged) }
+        return folder
+    }
+
+    @discardableResult
     func finishSave(_ generation: Generation, state: inout GenerationState, store: GenerationStore,
-                    unsaved: Bool = false) throws {
+                    unsaved: Bool = false) throws -> String {
         try store.requireCurrentRegistration()
         state.generation = generation.id
         state.unsaved = unsaved
@@ -1310,6 +1643,7 @@ extension LocalStack {
         state.pendingWhilePublished = nil
         try store.write(state)
         try? removeIfPresent(store.staged(generation.id))
+        return automaticCleanup(store, afterPublication: true)
     }
 
     func migrationJob(_ path: URL) throws -> URL {
@@ -1498,8 +1832,10 @@ extension LocalStack {
         try ready(service)
     }
 
+    @discardableResult
     func restoreGeneration(_ id: String, store: GenerationStore, database: Database,
-                           selection: String? = nil) throws {
+                           selection: String? = nil, backup: URL? = nil, protectBackup: Bool = false,
+                           beforeExchange: (Generation) throws -> Void = { _ in }) throws -> URL {
         let work = layout.staging.appending(path: UUID().uuidString)
         try directory(work, privateAccess: true)
         defer { try? removeIfPresent(work) }
@@ -1512,12 +1848,18 @@ extension LocalStack {
             throw LocalWebError(StoredMessage("stack.cannot-verify-database-product-or-gzip-dump"))
         }
         try checkDumpTrailer(sql)
-        try replaceDatabase(store, sql: sql, collation: generation.collation, database: database,
-                            state: GenerationState(generation: id, selectedHistory: selection))
+        return try replaceDatabase(store, sql: sql, collation: generation.collation, database: database,
+                                   state: GenerationState(generation: id, selectedHistory: selection),
+                                   previousData: backup, protectBackup: protectBackup) {
+            try beforeExchange(generation)
+        }
     }
 
+    @discardableResult
     func replaceDatabase(_ store: GenerationStore, sql: URL, collation: String?, database: Database,
-                         state: GenerationState, mysql80Defaults: Bool = false, previousData: URL? = nil) throws {
+                         state: GenerationState, mysql80Defaults: Bool = false, previousData: URL? = nil,
+                         protectBackup: Bool = false,
+                         beforeExchange: () throws -> Void = {}) throws -> URL {
         try drainApache()
         try stop("mariadb")
         // Stage against the real schema name and grants without modifying the active datadir.
@@ -1548,7 +1890,8 @@ extension LocalStack {
             let transaction = RestoreTransaction(site: store.site.id, candidate: candidate.lastPathComponent,
                                                  originalInode: try inode(layout.data), candidateInode: try inode(candidate),
                                                  state: tagged, inheritedJournals: inherited,
-                                                 inheritedOriginalJournals: inheritedOriginals)
+                                                 inheritedOriginalJournals: inheritedOriginals,
+                                                 backupDate: Date(), protectBackup: protectBackup || previousData != nil)
             try encode(transaction, to: journal)
             let staged = Database(settings: database.settings, layout: layout, target: .staging(transaction))
             try startDatabase(staged, started: &started)
@@ -1556,12 +1899,14 @@ extension LocalStack {
             try staged.replace(store.site, sql: sql, collation: collation, mysql80Defaults: mysql80Defaults)
             try stop("mariadb")
             try store.requireCurrentRegistration()
+            try beforeExchange()
             try exchange()
             swapped = true
             // Predecessors still refer to the pre-exchange inode until this restore commits.
             let committed = Database(settings: database.settings, layout: layout, target: .recovery(transaction))
             try startDatabase(committed, started: &started)
             try store.requireCurrentRegistration()
+            try recordBackup(transaction)
             try store.write(state)
         } catch {
             if error is CreationMismatch || (try? store.requireCurrentRegistration()) == nil {
@@ -1579,8 +1924,11 @@ extension LocalStack {
             }
             throw error
         }
-        try rebindInherited(decode(RestoreTransaction.self, from: journal))
+        let committed = try decode(RestoreTransaction.self, from: journal)
+        try rebindInherited(committed)
         try removeIfPresent(journal)
+        automaticCleanup(store, afterPublication: false)
+        return candidate
     }
 
     func inode(_ path: URL) throws -> UInt64 {
@@ -1739,11 +2087,13 @@ extension LocalStack {
             if !entryIsMissing(store.stateFile) { try store.checkOwnership { true } }
             try store.requireCurrentRegistration()
             try store.write(transaction.state)
+            try recordBackup(transaction)
         } else if !entryIsMissing(candidate) {
             guard try inode(candidate) == transaction.candidateInode else { throw CreationMismatch() }
             try store.requireCurrentRegistration()
             try removeIfPresent(candidate)
         }
         try removeIfPresent(file)
+        if swapped { automaticCleanup(store, afterPublication: false) }
     }
 }

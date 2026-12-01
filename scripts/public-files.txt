@@ -27,6 +27,7 @@ Sources/LocalWebCore/Model.swift
 Sources/LocalWebCore/OperationPlan.swift
 Sources/LocalWebCore/Resources/en.lproj/Localizable.strings
 Sources/LocalWebCore/Resources/ja.lproj/Localizable.strings
+Sources/LocalWebCore/Retention.swift
 Sources/LocalWebCore/SchemaComparison.swift
 Sources/LocalWebCore/SiteLifecycle.swift
 Sources/LocalWebCore/SiteRegistry.swift
@@ -54,6 +55,7 @@ Tests/LocalWebCoreTests/GenerationTests.swift
 Tests/LocalWebCoreTests/LocalEnvironmentTests.swift
 Tests/LocalWebCoreTests/LocalizationTests.swift
 Tests/LocalWebCoreTests/MAMPSiteImportTests.swift
+Tests/LocalWebCoreTests/RetentionTests.swift
 Tests/LocalWebCoreTests/SharedRootTests.swift
 Tests/LocalWebCoreTests/SiteLifecycleTests.swift
 Tests/LocalWebCoreTests/SoftwareCheckTests.swift

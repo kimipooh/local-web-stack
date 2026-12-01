@@ -56,6 +56,7 @@ public struct MAMPSiteImportResult: Sendable {
 extension Discovery {
     public static func mampWordPressSites() throws -> MAMPSiteDiscovery {
         let mamp = try MAMPInstallation()
+        try requireRealDirectory(mamp.data)
         return MAMPSiteDiscovery(sites: mampWordPressSites(in: mamp.htdocs), mysqlRunning: try mamp.running())
     }
 
@@ -120,12 +121,28 @@ extension LocalStack {
     public func importMAMPSite(folder: URL, id: String, path: String? = nil, name: String? = nil,
                                php: String? = nil,
                                progress: (MAMPSiteImportStage) -> Void = { _ in }) throws -> MAMPSiteImportResult {
-        try performMAMPSiteImport(folder: folder, id: id, path: path, name: name, php: php,
+        try importMAMPSite(folder: folder, id: id, path: path, name: name, php: php,
+                           installation: MAMPInstallation.init, progress: progress)
+    }
+
+    func importMAMPSite(folder: URL, id: String, path: String?, name: String?, php: String?,
+                        installation: @escaping () throws -> MAMPInstallation,
+                        progress: (MAMPSiteImportStage) -> Void) throws -> MAMPSiteImportResult {
+        var detectedServer: (installation: MAMPInstallation, version: String)?
+        return try performMAMPSiteImport(folder: folder, id: id, path: path, name: name, php: php,
                            documentRoots: { Discovery.mampRoots().map { $0.appending(path: "htdocs") } },
-                           progress: progress,
+                           progress: progress, mysqlVersion: { detectedServer?.version },
                            operations: MAMPSiteImportOperations(
-                            requireStopped: { try MAMPInstallation().requireStopped() },
-                            dump: { try dumpMAMPLocked(databases: [$0.site.database], source: $0, jobCreated: $1) },
+                            requireStopped: {
+                                let mamp = try installation()
+                                try requireRealDirectory(mamp.data)
+                                try mamp.requireStopped()
+                                detectedServer = (mamp, try mamp.detectServerVersion())
+                            },
+                            dump: { config, jobCreated in
+                                try dumpMAMPLocked(databases: [config.site.database], source: config,
+                                                   detectedServer: detectedServer, jobCreated: jobCreated)
+                            },
                             compare: { _ = try compareMAMPLocked(job: $0) },
                             importDB: { try importMAMPLocked(site: $0.id, job: $1, keepDatabaseRunning: false,
                                                             previousData: $2, expected: $0) },
@@ -145,6 +162,7 @@ extension LocalStack {
 
     private func performMAMPSiteImport(folder: URL, id: String, path: String?, name: String?, php: String?,
                                       documentRoots: () -> [URL], progress: (MAMPSiteImportStage) -> Void,
+                                      mysqlVersion: () -> String? = { nil },
                                       operations: MAMPSiteImportOperations) throws -> MAMPSiteImportResult {
         var stage = MAMPSiteImportStage.preflight
         var job: URL?
@@ -468,13 +486,15 @@ extension LocalStack {
                 }
             }
         } catch {
-            var message = coreText("mampSiteImport.failed-at", stage.label, String(describing: redacted(error.localizedDescription)))
+            var failure = (error as? MAMPImportFailure)
+                ?? MAMPImportFailure(kind: .other, stage: .site(stage), version: mysqlVersion(),
+                                     reason: .text(redacted(error.localizedDescription)),
+                                     requiresDatabaseRestart: error is MariaDBRestartRequired)
             if let job {
-                try? LocalWebCore.save(coreText("mampSiteImport.failed-stage", stage.label), to: job.appending(path: "site-import-error.txt"))
-                message += coreText("mampSiteImport.migration-job", String(describing: job.path))
+                try? LocalWebCore.save(coreText("mampSiteImport.failed-stage", failure.stage.label), to: job.appending(path: "site-import-error.txt"))
+                failure.job = job
             }
-            if error is MariaDBRestartRequired { throw MariaDBRestartRequired(message) }
-            throw LocalWebError(message)
+            throw failure
         }
     }
 }

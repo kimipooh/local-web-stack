@@ -15,6 +15,10 @@ private struct RestartGuidance: LocalizedError {
     let errorDescription: String?
 }
 
+private struct MAMPWarning: Error {
+    let text: String
+}
+
 private struct Options {
     var values: [String: String] = [:]
     var flags: Set<String> = []
@@ -45,6 +49,10 @@ struct CLI {
         umask(0o077)
         signal(SIGPIPE, SIG_IGN)
         do { try await run(Array(CommandLine.arguments.dropFirst())) }
+        catch let warning as MAMPWarning {
+            FileHandle.standardError.write(Data((warning.text + "\n").utf8))
+            exit(1)
+        }
         catch {
             FileHandle.standardError.write(Data(("localweb: \(error.localizedDescription)\n").utf8))
             exit(error is UsageError ? 2 : 1)
@@ -99,13 +107,23 @@ struct CLI {
         var siteID: String?
         do {
             try await execute(name, rest, stack: stack, siteID: &siteID)
+        } catch let failure as MAMPImportFailure {
+            let guidance = failure.requiresDatabaseRestart ? "\n" + restartGuidance(stack: stack, siteID: siteID) : ""
+            throw MAMPWarning(text: stack.redacted(failure.localizedDescription + guidance))
         } catch let restart as MariaDBRestartRequired {
-            let command = "localweb --home \(shellArgument(stack.home.path))"
-            let start = siteID.map { cliText("restart-site", "\(command) start \(shellArgument($0))") } ??
-                cliText("restart-site-id")
-            let guidance = cliText("restart-guidance", "\(command) stop", start)
-            throw RestartGuidance(errorDescription: restart.localizedDescription + "\n" + guidance)
+            throw RestartGuidance(errorDescription: restart.localizedDescription + "\n" + restartGuidance(stack: stack, siteID: siteID))
         }
+    }
+
+    private static func restartGuidance(stack: LocalStack, siteID: String?) -> String {
+        let command = "localweb --home \(shellArgument(stack.home.path))"
+        let start = siteID.map { cliText("restart-site", "\(command) start \(shellArgument($0))") } ?? cliText("restart-site-id")
+        return cliText("restart-guidance", "\(command) stop", start)
+    }
+
+    private static func withMAMPWarning<T>(at stage: MAMPSiteImportStage, _ operation: () throws -> T) throws -> T {
+        do { return try operation() }
+        catch { throw MAMPImportFailure.wrapping(error, at: stage) }
     }
 
     private static func shellArgument(_ value: String) -> String {
@@ -138,8 +156,10 @@ struct CLI {
             if rest.first == "--keep-running" {
                 guard let id = try optionalSite(rest.dropFirst()) else { throw UsageError(cliText("site-required")) }
                 siteID = id
-                if let generation = try stack.saveKeepingServices(site: id) {
+                var cleanup: String?
+                if let generation = try stack.saveKeepingServices(site: id, onCleanup: { cleanup = $0 }) {
                     print(cliText("saved-generation", id, generation.id, generation.createdAt.formatted(.dateTime.locale(Locale(identifier: Localization.language)))))
+                    if let cleanup { print(cleanup) }
                 } else {
                     print(cliText("no-changes", id))
                 }
@@ -180,16 +200,19 @@ struct CLI {
             case "mamp-dump":
                 let options = try Options(rest.dropFirst(), values: ["--databases"])
                 let names = try options.require("--databases").components(separatedBy: ",")
-                print(try stack.dumpMAMP(databases: names).path)
+                print(try withMAMPWarning(at: .dump) { try stack.dumpMAMP(databases: names).path })
             case "mamp-compare":
                 let options = try Options(rest.dropFirst(), values: ["--migration"])
-                for result in try stack.compareMAMP(job: fileURL(options.require("--migration"))) { print(result) }
+                let job = try fileURL(options.require("--migration"))
+                for result in try withMAMPWarning(at: .compare, { try stack.compareMAMP(job: job) }) { print(result) }
             case "mamp-import":
                 let options = try Options(rest.dropFirst(), values: ["--migration", "--site"], flags: ["--keep-database-running"])
                 let id = try options.require("--site")
                 siteID = id
-                try stack.importMAMP(site: id, job: fileURL(options.require("--migration")),
-                                     keepDatabaseRunning: options.flags.contains("--keep-database-running"))
+                let job = try fileURL(options.require("--migration"))
+                try withMAMPWarning(at: .database) {
+                    try stack.importMAMP(site: id, job: job, keepDatabaseRunning: options.flags.contains("--keep-database-running"))
+                }
             default:
                 throw UsageError(cliText("migrate-usage"))
             }

@@ -1,6 +1,90 @@
 import Darwin
 import Foundation
 
+public struct MAMPImportFailure: LocalizedError, Sendable {
+    enum Kind: Equatable {
+        case compatibility, versionUnavailable, other
+    }
+
+    enum Stage {
+        case installation, version, pairing, copy, startup, dump, sourceCheck, copyCleanup
+        case site(MAMPSiteImportStage)
+
+        var label: String {
+            switch self {
+            case .installation: coreText("mampMigration.stage.installation")
+            case .version: coreText("mampMigration.stage.version")
+            case .pairing: coreText("mampMigration.stage.pairing")
+            case .copy: coreText("mampMigration.stage.copy")
+            case .startup: coreText("mampMigration.stage.startup")
+            case .dump: coreText("mampMigration.stage.dump")
+            case .sourceCheck: coreText("mampMigration.stage.sourceCheck")
+            case .copyCleanup: coreText("mampMigration.stage.copyCleanup")
+            case .site(let stage): stage.label
+            }
+        }
+    }
+
+    let kind: Kind
+    let stage: Stage
+    let version: String?
+    let reason: StoredMessage
+    var job: URL?
+    public internal(set) var requiresDatabaseRestart = false
+
+    public static var title: String { coreText("mampMigration.failure.title") }
+
+    public var body: String {
+        var lines: [String] = []
+        if let version {
+            lines.append(coreText("mampMigration.failure.version", version))
+        } else if kind == .versionUnavailable {
+            lines.append(coreText("mampMigration.failure.versionUnavailable"))
+        }
+        lines.append(coreText("mampMigration.failure.stage", stage.label))
+        if kind == .compatibility {
+            lines.append(coreText("mampMigration.failure.compatibility", LocalStack.version))
+        }
+        lines.append(reason.display)
+        return lines.joined(separator: "\n") + (job.map { coreText("mampSiteImport.migration-job", $0.path) } ?? "")
+    }
+
+    public var errorDescription: String? { Self.title + "\n" + body }
+
+    public static func wrapping(_ error: Error, at stage: MAMPSiteImportStage) -> Self {
+        if let failure = error as? Self { return failure }
+        return Self(kind: .other, stage: .site(stage), version: nil, reason: StoredMessage(error),
+                    requiresDatabaseRestart: error is MariaDBRestartRequired)
+    }
+}
+
+func mampServerVersion(_ output: String) -> String? {
+    let pattern = try! NSRegularExpression(
+        pattern: #"^(?:[^\r\n]*/)?mysqld[ \t]+Ver[ \t]+([0-9]+\.[0-9]+\.[0-9]+)(?=[ \t-]|$)"#)
+    let versions = output.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+        guard !line.localizedCaseInsensitiveContains("MariaDB"),
+              let banner = pattern.firstMatch(in: String(line), range: NSRange(line.startIndex..., in: line)),
+              let version = Range(banner.range(at: 1), in: line) else {
+            return nil
+        }
+        return String(line[version])
+    }
+    return versions.count == 1 ? versions.first : nil
+}
+
+func mampSeriesMatches(_ series: String, version: String) -> Bool {
+    let numbers = version.split(separator: ".", omittingEmptySubsequences: false)
+    // MAMP uses the same concatenated major/minor suffix for its bin and DB directories.
+    return numbers.count == 3 && numbers.allSatisfy { matches(String($0), #"^[0-9]+\z"#) }
+        && numbers.prefix(2).joined() == series
+}
+
+func mampCompatibilityFailure(_ diagnostics: String) -> Bool {
+    // A timeout, an inaccessible file or a generic server error is inconclusive.
+    matches(diagnostics, #"(?im)\b(?:invalid MySQL server (?:upgrade|downgrade)|cannot (?:upgrade|downgrade) (?:the )?(?:server|data dictionary)|unsupported (?:redo log format|data dictionary version))\b"#)
+        || matches(diagnostics, #"(?im)\bunknown (?:variable|option)\s+['\x22](?:--)?(?:mysqlx|persisted-globals-load|column-statistics)(?:[='\x22])"#)
+}
+
 struct MAMPInstallation {
     let root: URL
     let series: String
@@ -8,6 +92,7 @@ struct MAMPInstallation {
     let data: URL
     let mysqlPort: String?
     var mysql: URL { root.appending(path: "Library/bin/mysql\(series)") }
+    var server: URL { mysql.appending(path: "bin/mysqld") }
 
     init() throws {
         let candidates = Discovery.mampRoots().filter {
@@ -19,16 +104,55 @@ struct MAMPInstallation {
               matches(series, #"^[0-9]+\z"#) else {
             throw LocalWebError(StoredMessage("mampMigration.cannot-identify-mamp-location-or-mysql-series"))
         }
-        self.root = root
-        self.series = series
-        self.mysqlPort = preferences.mysqlPort
-        self.htdocs = canonical(root.appending(path: "htdocs"))
-        self.data = canonical(root.appending(path: "db/mysql\(series)"))
-        try requireRealDirectory(data)
+        self.init(root: root, series: series, mysqlPort: preferences.mysqlPort)
     }
 
-    var version: String {
-        systemCommand(mysql.appending(path: "bin/mysqld").path, ["--no-defaults", "--version"])
+    init(root: URL, series: String, mysqlPort: String? = nil) {
+        self.root = canonical(root)
+        self.series = series
+        self.mysqlPort = mysqlPort
+        self.htdocs = canonical(root.appending(path: "htdocs"))
+        // A relocated db directory is covered by the source snapshot. Its selected
+        // mysql<series> entry must itself be a real directory.
+        self.data = canonical(root.appending(path: "db")).appending(path: "mysql\(series)")
+    }
+
+    func requireBinary(_ url: URL) throws {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            let reason = String(cString: strerror(errno))
+            throw LocalWebError(StoredMessage("mampMigration.binary-inaccessible", url.path, reason))
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, inside(canonical(url), root) else {
+            throw LocalWebError(StoredMessage("mampMigration.binary-not-regular", url.path))
+        }
+        guard access(url.path, X_OK) == 0 else {
+            throw LocalWebError(StoredMessage("mampMigration.binary-not-executable", url.path))
+        }
+    }
+
+    func detectServerVersion() throws -> String {
+        do { try requireBinary(server) }
+        catch {
+            throw MAMPImportFailure(kind: .other, stage: .pairing, version: nil, reason: StoredMessage(error))
+        }
+        let result = command(server, ["--no-defaults", "--version"], captureErrors: false)
+        guard result.ok, let version = mampServerVersion(result.text) else {
+            throw MAMPImportFailure(kind: .versionUnavailable, stage: .version, version: nil,
+                                    reason: StoredMessage("mampMigration.failure.versionOutput", String(result.code)))
+        }
+        return version
+    }
+
+    func verifyComponents(version: String) throws {
+        guard mampSeriesMatches(series, version: version) else {
+            throw MAMPImportFailure(kind: .compatibility, stage: .pairing, version: version,
+                                    reason: StoredMessage("mampMigration.series-mismatch", series, version))
+        }
+        try requireRealDirectory(data)
+        for tool in ["mysql", "mysqldump"] {
+            try requireBinary(mysql.appending(path: "bin/" + tool))
+        }
     }
 
     func running() throws -> Bool {
@@ -72,6 +196,9 @@ struct MAMPInstallation {
         let php = root.appending(path: "bin/php/php/bin/php")
         let defaultSocket: String?
         if let host = source.databaseHost, matches(host, #"^localhost(?::[0-9]+)?\z"#) {
+            // MAMP selects PHP via symlinks. Check the resolved executable before using it.
+            let executable = canonical(php)
+            try requireBinary(executable)
             let result = command(php, ["-r", "echo ini_get('mysqli.default_socket');"], timeout: 10, captureErrors: false)
             defaultSocket = result.ok ? result.text : nil
         } else {
@@ -99,8 +226,10 @@ func requireMAMPSourceEndpoint(host: String?, socket: String, port: String?, php
 extension Discovery {
     public static func inspectMAMP() throws -> [String] {
         let mamp = try MAMPInstallation()
-        var lines = [coreText("mampMigration.mysql-series", String(describing: mamp.series)), coreText("mampMigration.binary", String(describing: mamp.mysql.appending(path: "bin/mysqld").path)),
-                     coreText("mampMigration.version", String(describing: mamp.version)), coreText("mampMigration.data-directory", String(describing: mamp.data.path)),
+        try requireRealDirectory(mamp.data)
+        let version = (try? mamp.detectServerVersion()) ?? coreText("mampMigration.failure.versionUnavailable")
+        var lines = [coreText("mampMigration.mysql-series", mamp.series), coreText("mampMigration.binary", mamp.server.path),
+                     coreText("mampMigration.version", version), coreText("mampMigration.data-directory", String(describing: mamp.data.path)),
                      "mysqld: \(try mamp.running() ? coreText("mampMigration.running") : coreText("mampMigration.stopped"))",
                      "DB: \(try mamp.databaseNames().joined(separator: ", "))"]
         let entries = try fs.contentsOfDirectory(at: mamp.htdocs, includingPropertiesForKeys: [.isDirectoryKey])
@@ -179,84 +308,119 @@ private func mampSnapshot(_ root: URL, label: String, validatingCopy: Bool = fal
     return entries.sorted { $0.path < $1.path }
 }
 
-func makeMAMPDump(_ names: [String], source: MAMPWordPressConfig?, layout: Layout, jobCreated: (URL) -> Void) throws -> URL {
-    let mamp = try MAMPInstallation()
-    try mamp.requireStopped()
-    guard mamp.series == "80", mamp.version.contains("Ver 8.0.46"),
-          !names.isEmpty, Set(names).count == names.count,
-          names.allSatisfy(validDatabase) else {
-        throw LocalWebError(StoredMessage("mampMigration.cannot-verify-mysql-8-0-46-or"))
+func makeMAMPDump(_ names: [String], source: MAMPWordPressConfig?, layout: Layout,
+                  detectedServer: (installation: MAMPInstallation, version: String)?,
+                  jobCreated: (URL) -> Void) throws -> URL {
+    var stage = MAMPImportFailure.Stage.installation
+    var version = detectedServer?.version
+    var migrationJob: URL?
+    func contextualize(_ error: Error) -> MAMPImportFailure {
+        var failure = (error as? MAMPImportFailure)
+            ?? MAMPImportFailure(kind: .other, stage: stage, version: version, reason: StoredMessage(error))
+        failure.job = migrationJob
+        return failure
     }
-    let schemas = try mamp.databaseNames()
-    if let source {
-        try mamp.requireSourceDatabase(source)
-        guard schemas.contains(source.site.database) else {
-            let expected = schemas.isEmpty ? "—" : schemas.joined(separator: Localization.listSeparator)
-            throw LocalWebError(StoredMessage("mampMigration.source-database-name-mismatch", expected, source.site.database))
-        }
-    }
-    guard Set(names).isSubset(of: schemas) else {
-        throw LocalWebError(StoredMessage("mampMigration.cannot-verify-mysql-8-0-46-or"))
-    }
-    let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
-    let job = layout.root.appending(path: "migration/mamp-\(stamp)-\(UUID().uuidString.prefix(8))")
-    let copy = job.appending(path: "datadir")
-    let original = job.appending(path: "original")
-    try requireRealDirectory(job.deletingLastPathComponent(), mayBeMissing: true)
-    try directory(original, privateAccess: true)
-    jobCreated(job)
-    try directory(copy, privateAccess: true)
-    func sourceSnapshot() throws -> [MAMPFile] {
-        let source = canonical(mamp.root.appending(path: "db")).deletingLastPathComponent()
-        return try mampSnapshot(mamp.root, label: "MAMP") + mampSnapshot(source, label: "MAMP data")
-    }
-    let before = try sourceSnapshot()
-    try encode(before, to: job.appending(path: "source-before.json"))
-    let expected = try mampSnapshot(mamp.data, label: "mysql", validatingCopy: true)
-    var outcome: Result<Void, Error>
     do {
-        for entry in expected {
-            let destination = copy.appending(path: entry.path)
-            if entry.kind == "directory" {
-                try directory(destination, privateAccess: true)
-            } else {
-                let source = mamp.data.appending(path: entry.path)
-                try fs.copyItem(at: source, to: destination)
-            }
-        }
-        let actual = try mampSnapshot(copy, label: "mysql", validatingCopy: true)
-        guard expected.filter({ $0.kind == "file" }) == actual.filter({ $0.kind == "file" }) else {
-            throw LocalWebError(StoredMessage("mampMigration.cannot-copy-verify-mamp-data"))
-        }
+        let mamp = try detectedServer?.installation ?? MAMPInstallation()
+        stage = .version
+        let detected = try detectedServer?.version ?? mamp.detectServerVersion()
+        version = detected
+
+        stage = .pairing
+        if detectedServer != nil { try mamp.requireBinary(mamp.server) }
+        try mamp.verifyComponents(version: detected)
         try mamp.requireStopped()
-        try withMAMPCopy(mamp, data: copy, job: job, layout: layout) { mysql in
-            var checksums: [String] = []
-            for name in names {
-                let sql = original.appending(path: "\(name).sql")
-                let result = mysql.run("mysqldump", ["--single-transaction", "--no-tablespaces", "--set-gtid-purged=OFF",
-                    "--column-statistics=0", "--hex-blob", "--routines", "--triggers", "--events", "--", name], output: sql)
-                guard result.ok else { throw LocalWebError(StoredMessage("mampMigration.mysqldump-failed-exit-code", String(describing: name), String(describing: result.code))) }
-                try checkDumpTrailer(sql)
-                guard chmod(sql.path, 0o400) == 0 else { throw LocalWebError(StoredMessage("mampMigration.cannot-make-original-dump-read-only")) }
-                checksums.append("\(try fileDigest(sql).sha256)  \(sql.lastPathComponent)")
-                let snapshot = try schemaSnapshot(name) { try mysql.query($0) }
-                try encode(snapshot, to: job.appending(path: "\(name)-mysql.json"))
-            }
-            let sums = original.appending(path: "SHA256SUMS")
-            try save(checksums.joined(separator: "\n") + "\n", to: sums)
-            guard chmod(sums.path, 0o400) == 0 else { throw LocalWebError(StoredMessage("mampMigration.cannot-make-sha-256-record-read-only")) }
+        guard !names.isEmpty, Set(names).count == names.count, names.allSatisfy(validDatabase) else {
+            throw LocalWebError(StoredMessage("mampMigration.invalid-database-selection"))
         }
-        outcome = .success(())
+        let schemas = try mamp.databaseNames()
+        if let source {
+            try mamp.requireSourceDatabase(source)
+            guard schemas.contains(source.site.database) else {
+                let expected = schemas.isEmpty ? "—" : schemas.joined(separator: Localization.listSeparator)
+                throw LocalWebError(StoredMessage("mampMigration.source-database-name-mismatch", expected, source.site.database))
+            }
+        }
+        guard Set(names).isSubset(of: schemas) else {
+            let missing = names.filter { !schemas.contains($0) }.joined(separator: Localization.listSeparator)
+            throw LocalWebError(StoredMessage("mampMigration.database-not-found", missing))
+        }
+
+        stage = .copy
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
+        let job = layout.root.appending(path: "migration/mamp-\(stamp)-\(UUID().uuidString.prefix(8))")
+        let copy = job.appending(path: "datadir")
+        let original = job.appending(path: "original")
+        try requireRealDirectory(job.deletingLastPathComponent(), mayBeMissing: true)
+        try directory(original, privateAccess: true)
+        migrationJob = job
+        jobCreated(job)
+        try directory(copy, privateAccess: true)
+        func sourceSnapshot() throws -> [MAMPFile] {
+            let source = canonical(mamp.root.appending(path: "db")).deletingLastPathComponent()
+            return try mampSnapshot(mamp.root, label: "MAMP") + mampSnapshot(source, label: "MAMP data")
+        }
+
+        stage = .sourceCheck
+        let before = try sourceSnapshot()
+        try encode(before, to: job.appending(path: "source-before.json"))
+
+        stage = .copy
+        let outcome = Result<Void, Error> {
+            let expected = try mampSnapshot(mamp.data, label: "mysql", validatingCopy: true)
+            for entry in expected {
+                let destination = copy.appending(path: entry.path)
+                if entry.kind == "directory" {
+                    try directory(destination, privateAccess: true)
+                } else {
+                    let source = mamp.data.appending(path: entry.path)
+                    try fs.copyItem(at: source, to: destination)
+                }
+            }
+            let actual = try mampSnapshot(copy, label: "mysql", validatingCopy: true)
+            guard expected.filter({ $0.kind == "file" }) == actual.filter({ $0.kind == "file" }) else {
+                throw LocalWebError(StoredMessage("mampMigration.cannot-copy-verify-mamp-data"))
+            }
+
+            try mamp.requireStopped()
+            stage = .startup
+            try withMAMPCopy(mamp, data: copy, job: job, layout: layout, version: detected) { mysql in
+                stage = .dump
+                var checksums: [String] = []
+                for name in names {
+                    let sql = original.appending(path: "\(name).sql")
+                    let result = mysql.run("mysqldump", ["--single-transaction", "--no-tablespaces", "--set-gtid-purged=OFF",
+                        "--column-statistics=0", "--hex-blob", "--routines", "--triggers", "--events", "--", name], output: sql)
+                    guard result.ok else {
+                        throw MAMPImportFailure(kind: mampCompatibilityFailure(result.text) ? .compatibility : .other,
+                                                stage: .dump, version: detected,
+                                                reason: StoredMessage("mampMigration.mysqldump-failed-exit-code", name, String(result.code)))
+                    }
+                    try checkDumpTrailer(sql)
+                    guard chmod(sql.path, 0o400) == 0 else { throw LocalWebError(StoredMessage("mampMigration.cannot-make-original-dump-read-only")) }
+                    checksums.append("\(try fileDigest(sql).sha256)  \(sql.lastPathComponent)")
+                    let snapshot = try schemaSnapshot(name) { try mysql.query($0) }
+                    try encode(snapshot, to: job.appending(path: "\(name)-mysql.json"))
+                }
+                let sums = original.appending(path: "SHA256SUMS")
+                try save(checksums.joined(separator: "\n") + "\n", to: sums)
+                guard chmod(sums.path, 0o400) == 0 else { throw LocalWebError(StoredMessage("mampMigration.cannot-make-sha-256-record-read-only")) }
+            }
+        }.mapError(contextualize)
+
+        stage = .sourceCheck
+        let after = try sourceSnapshot()
+        try encode(after, to: job.appending(path: "source-after.json"))
+        guard before == after else {
+            throw LocalWebError(StoredMessage("mampMigration.original-mamp-metadata-changed", job.path))
+        }
+        try outcome.get()
+        try save(coreText("mampMigration.mamp-migration-record-original-paths-types-sizes", String(before.count)),
+                 to: job.appending(path: "NOTES.md"))
+        return job
     } catch {
-        outcome = .failure(error)
+        throw contextualize(error)
     }
-    let after = try sourceSnapshot()
-    try encode(after, to: job.appending(path: "source-after.json"))
-    guard before == after else { throw LocalWebError(StoredMessage("mampMigration.original-mamp-metadata-changed", String(describing: job.path))) }
-    try outcome.get()
-    try save(coreText("mampMigration.mamp-migration-record-original-paths-types-sizes", String(describing: before.count)),
-             to: job.appending(path: "NOTES.md"))
-    return job
 }
 
 private struct CopiedMySQL {
@@ -277,7 +441,7 @@ private struct CopiedMySQL {
 }
 
 private func withMAMPCopy(_ mamp: MAMPInstallation, data: URL, job: URL, layout: Layout,
-                          _ body: (CopiedMySQL) throws -> Void) throws {
+                          version: String, _ body: (CopiedMySQL) throws -> Void) throws {
     let service = "mamp-copy"
     let socket = layout.socket(service)
     try Endpoint.unix(socket.path).checkUnused()
@@ -287,6 +451,7 @@ private func withMAMPCopy(_ mamp: MAMPInstallation, data: URL, job: URL, layout:
     env["TMPDIR"] = job.path
     let bin = mamp.mysql.appending(path: "bin")
     let mysql = CopiedMySQL(bin: bin, socket: socket, environment: env)
+    let errorLog = job.appending(path: "mysql.log")
     let writePaths = try [job, socket, URL(fileURLWithPath: socket.path + ".lock"),
                           layout.pid(service), URL(fileURLWithPath: "/dev/null")]
         .enumerated().map { index, path in "(\(index == 0 ? "subpath" : "literal") \(try configPath(path)))" }
@@ -297,21 +462,43 @@ private func withMAMPCopy(_ mamp: MAMPInstallation, data: URL, job: URL, layout:
         "--pid-file=\(layout.pid(service).path)", "--skip-networking", "--mysqlx=OFF", "--skip-grant-tables",
         "--skip-log-bin", "--persisted-globals-load=OFF", "--skip-ssl", "--event-scheduler=OFF",
         "--local-infile=0", "--secure-file-priv=NULL", "--tmpdir=\(job.path)",
-        "--log-error=\(job.appending(path: "mysql.log").path)",
+        "--log-error=\(errorLog.path)",
     ], layout: layout, environment: env,
        launcher: (URL(fileURLWithPath: "/usr/bin/sandbox-exec"), ["-p", profile]))
     let outcome = Result {
         guard eventually(seconds: 15, {
             owned(readRecord(service, layout)) != nil && (try? mysql.query("SELECT 1")) == ["1"]
-        }) else { throw LocalWebError(StoredMessage("mampMigration.cannot-start-mysql-copy-see-mysql-log")) }
+        }) else {
+            let incompatible = mampCompatibilityFailure(mampStartupDiagnostics(errorLog))
+            throw MAMPImportFailure(kind: incompatible ? .compatibility : .other, stage: .startup, version: version,
+                                    reason: StoredMessage("mampMigration.cannot-start-mysql-copy-see-mysql-log"))
+        }
         try body(mysql)
     }
-    if let process = owned(readRecord(service, layout)) {
-        _ = signalOwned(process, SIGTERM)
-        guard eventually(seconds: 30, { identity(process.pid) != process }) else {
-            throw LocalWebError(StoredMessage("mampMigration.cannot-confirm-that-mysql-copy-stopped"))
+    do {
+        if let process = owned(readRecord(service, layout)) {
+            _ = signalOwned(process, SIGTERM)
+            guard eventually(seconds: 30, { identity(process.pid) != process }) else {
+                throw LocalWebError(StoredMessage("mampMigration.cannot-confirm-that-mysql-copy-stopped"))
+            }
         }
+        try removeIfPresent(layout.record(service))
+    } catch {
+        throw MAMPImportFailure(kind: .other, stage: .copyCleanup, version: version, reason: StoredMessage(error))
     }
-    try removeIfPresent(layout.record(service))
     try outcome.get()
+}
+
+private func mampStartupDiagnostics(_ log: URL) -> String {
+    let fd = open(log.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else { return "" }
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? file.close() }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return "" }
+    let limit = 262_144
+    do {
+        try file.seek(toOffset: UInt64(max(0, info.st_size - off_t(limit))))
+        return String(decoding: try file.read(upToCount: limit) ?? Data(), as: UTF8.self)
+    } catch { return "" }
 }

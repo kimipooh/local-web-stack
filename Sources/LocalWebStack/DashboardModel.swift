@@ -28,7 +28,17 @@ final class DashboardModel: ObservableObject {
     @Published private(set) var quitState = QuitState.idle
     @Published private(set) var diagnostics: [String] = []
     @Published private(set) var serviceTransitions: [String: ServiceState] = [:]
-    @Published var selected: String?
+    @Published var selected: String? {
+        didSet {
+            if selected != oldValue {
+                branchRequest = nil
+                restore = nil
+            }
+        }
+    }
+    @Published private var branchRequest: BranchDialog?
+    @Published private var branchErrors: [String: String] = [:]
+    @Published private var branchReceipts: [String: BranchReceipt] = [:]
     @Published var alertText: String?
     @Published var log: LogContent?
     @Published var message: String?
@@ -40,18 +50,37 @@ final class DashboardModel: ObservableObject {
     @Published private(set) var mampImportStage: MAMPSiteImportStage?
     @Published private(set) var mampImportResult: MAMPSiteImportResult?
     @Published private(set) var mampImportError: String?
+    @Published var showsMAMPImportWarning = false
     @Published var requestedMode: StackMode?
     @Published var requestedPHP: String?
     private var task: Task<Void, Never>?
     private var statusTask: Task<Void, Never>?
     private var statusTimeoutTask: Task<Void, Never>?
     private var statusRefreshRequested = false
+    private var sitesAwaitingStatus: Set<String> = []
     private let statusTimeout: Duration
     private let readStatus: (@Sendable (LocalStack) async throws -> StackStatus)?
 
     enum Panel: String, Identifiable {
         case settings, diagnostics, createSite, importMAMP
         var id: Self { self }
+    }
+
+    struct BranchDialog: Identifiable {
+        let id = UUID()
+        let site: String
+        let name: String
+        let fingerprint: String
+        let candidates: [GenerationSummary]
+        let local: String?
+        let startAfterAdoption: Bool
+        var choice: GenerationSummary?
+    }
+
+    private struct BranchReceipt {
+        let fingerprint: String
+        let generation: String
+        let backup: URL
     }
 
     struct DeleteReview: Identifiable {
@@ -86,10 +115,15 @@ final class DashboardModel: ObservableObject {
     var apache: ServiceStatus? { status?.services.first { $0.service == "apache" } }
     var availablePHP: [PHPInstallation] { installations.filter { $0.fpm != nil } }
 
+    func canRestore(_ generation: GenerationSummary, in info: SiteGenerations) -> Bool {
+        !busy && !info.pending && !generation.pruned
+    }
+
     func openSettings() {
         guard !busy, panel == nil, !showingHelp, !choosingSharedRoot, restore == nil, alertText == nil,
               adoptionReview == nil, resumeReview == nil, archiveReview == nil, deleteReview == nil,
-              connectionInfo == nil, log == nil else { return }
+              connectionInfo == nil, log == nil, branchRequest == nil else { return }
+        retention = nil
         panel = .settings
     }
 
@@ -154,6 +188,38 @@ final class DashboardModel: ObservableObject {
         }
     }
 
+    @Published private(set) var retention: RetentionOverview?
+
+    func refreshRetention() {
+        changeRetention { _ in }
+    }
+
+    func setRetention(site: String, shared: String, backups: String) {
+        guard let shared = Int(shared), let backups = Int(backups) else {
+            alertText = appText("retention.range")
+            return
+        }
+        changeRetention { try $0.setRetentionLimits(site: site, shared: shared, backups: backups) }
+    }
+
+    func confirmPruning(_ enabled: Bool) {
+        changeRetention { try $0.confirmSharedPruning(enabled) }
+    }
+
+    func prune(_ reviewed: RetentionUsage) {
+        let sharedAllowed = retention?.confirmation != nil
+        changeRetention { try $0.prune(site: reviewed.id, reviewed: reviewed, sharedAllowed: sharedAllowed) }
+    }
+
+    private func changeRetention(_ action: @escaping @Sendable (LocalStack) throws -> Void) {
+        update(appText("retention.title")) { stack, model in
+            model.retention = try await Self.background(stack) {
+                try action($0)
+                return try $0.retentionOverview()
+            }
+        }
+    }
+
     func setPorts(site: UInt16, health: UInt16) {
         execute(appText("dashboardModel.setting-ports")) { try $0.setPorts(site: site, health: health) }
     }
@@ -174,6 +240,7 @@ final class DashboardModel: ObservableObject {
         mampImportStage = nil
         mampImportResult = nil
         mampImportError = nil
+        showsMAMPImportWarning = false
     }
 
     func importMAMPSite(folder: URL, id: String, name: String?, php: String?) {
@@ -197,7 +264,9 @@ final class DashboardModel: ObservableObject {
                 model.selected = id
                 model.requestedMode = .site
             } catch {
-                model.mampImportError = await model.safeError(error)
+                let failure = MAMPImportFailure.wrapping(error, at: model.mampImportStage ?? .preflight)
+                model.mampImportError = await model.safeError(failure)
+                model.showsMAMPImportWarning = true
             }
             model.mampImportStage = nil
         }
@@ -283,9 +352,20 @@ final class DashboardModel: ObservableObject {
     }
 
     func start(_ id: String) {
+        let site = configuration?.sites.first { $0.id == id }
+        if let site, needsBranchAdoption(site) {
+            openBranchDialog(id, startAfterAdoption: true)
+            return
+        }
+        if let info = site?.generations,
+           info.canStartFromLatest, let local = info.local, let latest = info.latest {
+            startFromLatest(id, local: local, latest: latest, reviewedHistory: info.fingerprint)
+            return
+        }
         update(appText("dashboardModel.starting-site")) { stack, model in
             try await Self.background(stack) { try $0.start(site: id) }
             model.requestedMode = .site
+            model.branchErrors[id] = nil
         }
     }
 
@@ -298,7 +378,13 @@ final class DashboardModel: ObservableObject {
     }
 
     func stop() {
-        execute(appText("dashboardModel.stopping-services")) { try $0.stop() }
+        update(appText("dashboardModel.stopping-and-saving")) { stack, model in
+            model.message = nil
+            let failedSites = model.failedSaves
+            let report = try await Self.background(stack) { try $0.stopAndSave(retrying: failedSites) }
+            model.message = report.text
+            model.failedSaves.removeAll()
+        }
     }
 
     func changePHP(_ id: String, to series: String) {
@@ -319,15 +405,11 @@ final class DashboardModel: ObservableObject {
 
     private func saveSite(_ id: String, keepingServices: Bool) async throws {
         savingSite = id
+        message = nil
         defer { savingSite = nil }
         do {
-            if keepingServices {
-                let generation = try await Self.background(stack) { try $0.saveKeepingServices(site: id) }
-                message = generation.map { appText("dashboardModel.saved-generation", String(describing: $0.id)) } ?? appText("dashboardModel.there-are-no-new-local-changes-save")
-            } else {
-                let messages = try await Self.background(stack) { try $0.save(site: id) }
-                message = messages.last
-            }
+            let report = try await Self.background(stack) { try $0.saveForDashboard(site: id, keepingServices: keepingServices) }
+            message = report.text ?? appText("dashboardModel.there-are-no-new-local-changes-save")
             failedSaves.remove(id)
         } catch {
             failedSaves.insert(id)
@@ -339,6 +421,129 @@ final class DashboardModel: ObservableObject {
         update(appText("dashboardModel.verifying-restoring-generation")) { stack, model in
             try await Self.background(stack) { try $0.restore(site: id, generation: generation) }
             model.failedSaves.remove(id)
+        }
+    }
+
+    func startFromLatest(_ id: String, local: String, latest: GenerationSummary, reviewedHistory: String?) {
+        update(appText("dashboardModel.verifying-restoring-generation")) { stack, model in
+            model.message = nil
+            let backup = try await Self.background(stack) { try $0.startFromLatest(site: id, local: local, latest: latest.id, reviewedHistory: reviewedHistory) }
+            model.requestedMode = .site
+            model.failedSaves.remove(id)
+            model.message = appText("dashboardModel.latest-recovery-completed", latest.id, AppLocalization.date(latest.createdAt), latest.host, backup.path)
+        }
+    }
+
+    var selectedSite: DashboardSite? { configuration?.sites.first { $0.id == selected } }
+
+    func selectSite(_ id: String?) {
+        if selected != id { selected = id }
+        if let id { openBranchDialog(id) }
+    }
+
+    private func needsBranchAdoption(_ site: DashboardSite) -> Bool {
+        site.generations?.branched == true && site.generations?.adoptedBranch == nil
+    }
+
+    private func canChooseBranch(_ site: DashboardSite) -> Bool {
+        guard needsBranchAdoption(site), let info = site.generations else { return false }
+        return info.issues.isEmpty && !info.pending && info.fingerprint != nil &&
+            configuration?.interruptedRestores.contains(site.id) != true &&
+            configuration?.interruptedDeletions.contains(site.id) != true &&
+            configuration?.recoveryProblems.isEmpty == true
+    }
+
+    var selectedBranchReason: String? {
+        guard let site = selectedSite, needsBranchAdoption(site) else { return nil }
+        return site.generations?.blocked
+    }
+
+    var selectedCanChooseBranch: Bool {
+        selectedSite.map(canChooseBranch) == true
+    }
+
+    var selectedAdoptedBranch: GenerationSummary? { selectedSite?.generations?.adoptedBranch }
+
+    var selectedBranchError: String? { selected.flatMap { branchErrors[$0] } }
+
+    var selectedBranchBackup: URL? {
+        guard let site = selectedSite, let receipt = branchReceipts[site.id],
+              site.generations?.fingerprint == receipt.fingerprint,
+              selectedAdoptedBranch?.id == receipt.generation else { return nil }
+        return receipt.backup
+    }
+
+    var branchDialog: BranchDialog? {
+        guard let request = branchRequest, let site = selectedSite, site.id == request.site,
+              canChooseBranch(site), site.generations?.fingerprint == request.fingerprint else { return nil }
+        return request
+    }
+
+    func openBranchDialog(_ id: String, startAfterAdoption: Bool = false) {
+        guard !busy, branchRequest == nil, panel == nil, !showingHelp, !choosingSharedRoot,
+              restore == nil, alertText == nil, adoptionReview == nil, resumeReview == nil,
+              archiveReview == nil, deleteReview == nil, connectionInfo == nil, log == nil,
+              let site = selectedSite, site.id == id, canChooseBranch(site),
+              let info = site.generations, let fingerprint = info.fingerprint else { return }
+        branchErrors[id] = nil
+        branchRequest = BranchDialog(site: id, name: site.name, fingerprint: fingerprint,
+                                     candidates: info.entries.filter { info.heads.contains($0.id) && !$0.pruned },
+                                     local: info.local, startAfterAdoption: startAfterAdoption)
+    }
+
+    func closeBranchDialog(_ dialog: UUID) {
+        if branchRequest?.id == dialog { branchRequest = nil }
+    }
+
+    func chooseBranchCandidate(_ generation: String, in dialog: UUID) {
+        guard !busy, let request = branchDialog, request.id == dialog, request.choice == nil,
+              let head = request.candidates.first(where: { $0.id == generation }) else { return }
+        branchRequest?.choice = head
+    }
+
+    func adoptBranch(_ dialog: UUID) {
+        guard !busy, let request = branchDialog, request.id == dialog, let head = request.choice else { return }
+        branchRequest = nil
+        branchErrors[request.site] = nil
+        branchReceipts[request.site] = nil
+        update(appText("dashboardModel.verifying-restoring-generation")) { stack, model in
+            do {
+                let backup = try await Self.background(stack) {
+                    try $0.restoreReviewedBranchForDashboard(site: request.site, generation: head.id,
+                                                             fingerprint: request.fingerprint)
+                }
+                model.failedSaves.remove(request.site)
+                // Runtime status may still carry the publication error that the restore cleared.
+                model.sitesAwaitingStatus.insert(request.site)
+                guard await model.refreshConfiguration(),
+                      let site = model.configuration?.sites.first(where: { $0.id == request.site }),
+                      site.generations?.adoptedBranch?.id == head.id,
+                      site.generations?.fingerprint == request.fingerprint else {
+                    model.branchErrors[request.site] = appText("dashboardView.branch-recheck-required")
+                    return
+                }
+                model.branchReceipts[request.site] = BranchReceipt(fingerprint: request.fingerprint,
+                                                                   generation: head.id, backup: backup)
+                guard request.startAfterAdoption else { return }
+                guard model.startIsAllowed(site) else {
+                    model.branchErrors[request.site] = appText("dashboardView.branch-start-unavailable")
+                    return
+                }
+                try await Self.background(stack) {
+                    try $0.startReviewedBranchForDashboard(site: request.site, generation: head.id,
+                                                           fingerprint: request.fingerprint)
+                }
+                model.requestedMode = .site
+            } catch {
+                model.branchErrors[request.site] = await model.safeError(error)
+            }
+        }
+    }
+
+    func recheckGenerations() {
+        let site = selected
+        update(appText("dashboardView.recheck-generations")) { _, model in
+            if let site { model.branchErrors[site] = nil }
         }
     }
 
@@ -373,13 +578,19 @@ final class DashboardModel: ObservableObject {
     }
 
     func siteStatus(_ site: DashboardSite) -> SiteStatus? {
-        status?.sites.first { $0.id == site.id }
+        guard !sitesAwaitingStatus.contains(site.id) else { return nil }
+        return status?.sites.first { $0.id == site.id }
     }
 
     func canStart(_ site: DashboardSite) -> Bool {
-        !busy &&
-            siteStatus(site)?.requiresReview != true &&
-            site.generations?.blocked == nil && site.generations?.pending != true &&
+        !busy && (canChooseBranch(site) || startIsAllowed(site))
+    }
+
+    private func startIsAllowed(_ site: DashboardSite) -> Bool {
+        siteStatus(site)?.requiresReview != true &&
+            (site.generations?.blocked == nil || site.generations?.canStartFromLatest == true) &&
+            site.generations?.pending != true && configuration?.interruptedRestores.contains(site.id) != true &&
+            configuration?.interruptedDeletions.contains(site.id) != true &&
             (site.php.map { series in availablePHP.contains { $0.series == series } } ?? true)
     }
 
@@ -393,26 +604,28 @@ final class DashboardModel: ObservableObject {
             usesDatabase: site.usesDatabase, saving: savingSite == site.id || (quitState == .saving && info?.unsaved == true),
             failed: failedSaves.contains(site.id) || site.saveFailure != nil,
             unsaved: info?.unsaved == true || isPublished(site), saved: info?.local != nil, pending: info?.pending == true,
-            newer: info?.newer == true, branched: info?.branched == true, hasIssues: info?.issues.isEmpty == false
+            newer: info?.newer == true, branched: needsBranchAdoption(site), hasIssues: info?.issues.isEmpty == false,
+            adoptedBranch: info?.adoptedBranch != nil
         )
     }
 
-    func requestQuit(completion: @escaping (Bool) -> Void, warn: @escaping ([String]) -> Void = { _ in },
+    func requestQuit(completion: @escaping (Bool) -> Void, showSaveReport: @escaping (String) -> Void = { _ in },
                      choose: @escaping (String) -> QuitChoice) {
         guard quitState.request() else { return }
+        branchRequest = nil
         invalidateStatusCheck()
         let pending = task
         Task {
             await pending?.value
             var save = true
-            var retrying: Set<String> = []
+            var retrying = failedSaves
             while true {
                 operation = save ? appText("dashboardModel.saving-sites-stopping-services-before-quitting") : appText("dashboardModel.stopping-services")
                 do {
                     let saveChanges = save
                     let sites = retrying
-                    let warnings = try await Self.background(stack) { try $0.shutDown(saveChanges: saveChanges, retrying: sites) }
-                    if !warnings.isEmpty { warn(warnings) }
+                    let report = try await Self.background(stack) { try $0.shutDown(saveChanges: saveChanges, retrying: sites) }
+                    if let text = report.text { showSaveReport(text) }
                     operation = nil
                     quitState.finish()
                     completion(true)
@@ -467,19 +680,30 @@ final class DashboardModel: ObservableObject {
         }
     }
 
-    private func refreshConfiguration() async {
+    @discardableResult
+    private func refreshConfiguration() async -> Bool {
         do {
             configuration = try await Self.background(stack) { try $0.dashboard() }
             if configuration == nil {
                 status = nil
                 statusError = nil
             }
+            if let request = branchRequest, branchDialog == nil {
+                branchRequest = nil
+                branchErrors[request.site] = appText("dashboardView.branch-recheck-required")
+            }
             if configuration?.sites.contains(where: { $0.id == selected }) != true {
                 selected = configuration?.sites.first?.id
             }
+            return true
         } catch {
+            if let request = branchRequest {
+                branchRequest = nil
+                branchErrors[request.site] = appText("dashboardView.branch-recheck-required")
+            }
             message = await safeError(error)
             statusError = appText("dashboardModel.cannot-load-dashboard-settings")
+            return false
         }
     }
 
@@ -525,13 +749,18 @@ final class DashboardModel: ObservableObject {
             if retry { checkStatus() }
             return
         }
-        if let status { self.status = status }
+        if let status {
+            sitesAwaitingStatus.removeAll()
+            self.status = status
+        }
         statusError = error
     }
 
     private func safeError(_ error: Error) async -> String {
-        var message = error.localizedDescription
-        if error is MariaDBRestartRequired || (error as? ShutdownSaveFailure)?.requiresDatabaseRestart == true {
+        let mampFailure = error as? MAMPImportFailure
+        var message = mampFailure?.body ?? error.localizedDescription
+        if error is MariaDBRestartRequired || (error as? ShutdownSaveFailure)?.requiresDatabaseRestart == true
+            || mampFailure?.requiresDatabaseRestart == true {
             message += appText("dashboardModel.click-stop-when-you-can-take-sites")
         }
         return await Task.detached { [stack, message] in stack.redacted(message) }.value

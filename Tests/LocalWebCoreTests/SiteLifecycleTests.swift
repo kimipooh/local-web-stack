@@ -559,6 +559,48 @@ final class SiteLifecycleTests: XCTestCase {
     }
 
     #if DEBUG
+    func testMAMPPreflightDetectsVersionAndDumpReusesIt() throws {
+        try withFixture { stack, settings in
+            let root = settings.sharedRoot.deletingLastPathComponent()
+            let source = root.appending(path: "source")
+            try directory(source)
+            try save(MAMPSiteImportTests.standardConfig(), to: source.appending(path: "wp-config.php"))
+            let mamp = MAMPInstallation(root: root.appending(path: "MAMP"), series: "80")
+            try directory(mamp.data)
+            let probes = root.appending(path: "probes")
+            let probe = """
+                test "$#" = 2 && test "$1" = '--no-defaults' && test "$2" = '--version' || exit 3
+                echo probe >> '\(probes.path)'
+                """
+            try executable(mamp.server, probe + "\necho 'mysql  Ver 9.1.1'")
+            var stages: [MAMPSiteImportStage] = []
+            func run() throws -> MAMPSiteImportResult {
+                stages = []
+                return try stack.importMAMPSite(folder: source, id: "demo", path: nil, name: nil, php: "8.3",
+                                                installation: { mamp }, progress: { stages.append($0) })
+            }
+            XCTAssertThrowsError(try run()) { error in
+                let failure = error as? MAMPImportFailure
+                XCTAssertEqual(failure?.kind, .versionUnavailable)
+                XCTAssertNil(failure?.version)
+                XCTAssertTrue(failure?.body.contains(coreText("mampMigration.failure.versionUnavailable")) == true)
+            }
+            XCTAssertEqual(stages, [.preflight])
+            XCTAssertEqual(try String(contentsOf: probes, encoding: .utf8), "probe\n")
+
+            try executable(mamp.server, probe + "\necho 'mysqld  Ver 9.1.1'")
+            XCTAssertThrowsError(try run()) { error in
+                let failure = error as? MAMPImportFailure
+                XCTAssertEqual(failure?.kind, .compatibility)
+                XCTAssertEqual(failure?.version, "9.1.1")
+                XCTAssertTrue(failure?.body.contains(coreText("mampMigration.failure.version", "9.1.1")) == true)
+            }
+            XCTAssertEqual(stages, [.preflight, .dump])
+            XCTAssertEqual(try String(contentsOf: probes, encoding: .utf8), "probe\nprobe\n")
+            XCTAssertTrue(entryIsMissing(stack.layout.root.appending(path: "migration")))
+        }
+    }
+
     func testMAMPPreflightRejectsRegisteredIDAndNonemptyDestination() throws {
         try withFixture { stack, settings in
             let source = settings.sharedRoot.deletingLastPathComponent().appending(path: "source")

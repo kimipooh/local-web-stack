@@ -4,7 +4,7 @@
 
 ## Requirements and preparation
 
-Automatic import requires a single WordPress site and MAMP MySQL 8.0.46. The site must be below the MAMP document root or in another folder. It cannot be the document root itself or contain a nested WordPress installation. For an existing network, see “Migrate an existing multisite network” below.
+Automatic import covers single-site WordPress. MAMP import uses the MySQL bundled with MAMP. Import was tested with MAMP 7.6 for macOS. If a MAMP update changes the bundled MySQL, the import might fail. The site must be below the MAMP document root or in another folder. It cannot be the document root itself or contain a nested WordPress installation. For an existing network, see “Migrate an existing multisite network” below.
 
 - Complete [setup](setup.md) for Local Web Stack. Install the PHP series your site supports and WP-CLI (`brew install wp-cli`).
 - Stop MySQL in MAMP and leave it stopped throughout the import.
@@ -22,6 +22,8 @@ Darwin Unix socket paths are limited to 103 UTF-8 bytes before the terminator. K
 3. Enter the **Site ID**. Fill in **Display Name (optional)** if needed. Choose the **PHP Series**, then click **Import**. The name and destination folder default to the site ID.
 4. Click **Open Site** on the completion screen to check the imported site. Then click **Stop and Save** in the site details to publish its first database generation to the data folder.
 
+If import fails, “MAMP import was stopped” shows the MySQL server version when detected, the failed step, and the reason. The importer works on a copy and leaves the source MAMP data unchanged. If a migration job is shown, check its records under `migration/mamp-*` in the local environment folder. If the copy failed to start, check `mysql.log` there if it was created.
+
 Keep MAMP MySQL and Apache stopped after switching.
 
 ## Import with the CLI
@@ -35,7 +37,7 @@ Keep MAMP MySQL and Apache stopped after switching.
 
 ## What is copied and recorded
 
-Local Web Stack copies the stopped MAMP database, temporarily starts the copy using MAMP’s MySQL 8.0.46 (`Library/bin/mysql80`), dumps it over a Unix socket with TCP disabled, then trial-restores into MariaDB and compares tables and row counts. The app copies site files, including dotfiles and uploads, preserves permissions and internal relative symlinks, and rewrites the copied `wp-config.php` to load connection settings from the local root. The original configuration stays in `backups/` in the local root. Before placing the copy under the data folder’s `htdocs/` and registering it as WordPress, the app moves configuration backups and version-control entries to the owner-only `excluded-configs/` directory in the migration job. Examples include hidden files beginning with `.wp-config` such as `.wp-config.php.svz`, other backups such as `wp-config.php.bak` and `#wp-config.php#`, and `.git`, `.svn`, and `.hg`. The final screen and `excluded-configs.json` list the excluded top-level names.
+Local Web Stack copies the stopped MAMP database, temporarily starts the copy using the bundled MySQL that matches the MAMP settings, dumps it over a Unix socket with TCP disabled, then trial-restores into MariaDB and compares tables and row counts. The app copies site files, including dotfiles and uploads, preserves permissions and internal relative symlinks, and rewrites the copied `wp-config.php` to load connection settings from the local root. The original configuration stays in `backups/` in the local root. Before placing the copy under the data folder’s `htdocs/` and registering it as WordPress, the app moves configuration backups and version-control entries to the owner-only `excluded-configs/` directory in the migration job. Examples include hidden files beginning with `.wp-config` such as `.wp-config.php.svz`, other backups such as `wp-config.php.bak` and `#wp-config.php#`, and `.git`, `.svn`, and `.hg`. The final screen and `excluded-configs.json` list the excluded top-level names.
 
 The app derives the old URL path from `home`. If the site path changes, it adjusts `RewriteBase` and the replacement targets of `RewriteRule` inside the WordPress block in `.htaccess`. It backs up the original in the local root’s `backups/` and records the changes and any warnings about old paths outside the block in `wp-htaccess.txt`. After importing the database and starting the site, the app uses WP-CLI to replace old URLs in tables with the site’s prefix, including URLs in Markdown links, CSS `url('old URL')`, and PHP serialized data. It preserves GUIDs. It checks `home` and `siteurl` and verifies HTTP 200 for the front page and one published permalink, when available. The URL replacement preserves sibling paths and avoids replacing already migrated URLs twice.
 

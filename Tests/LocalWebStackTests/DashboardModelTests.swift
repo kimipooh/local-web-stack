@@ -4,6 +4,45 @@ import XCTest
 
 final class DashboardModelTests: XCTestCase {
     @MainActor
+    func testMAMPImportWarnsOncePerFailedAttempt() async {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? removeIfPresent(root) }
+        let model = DashboardModel(stack: LocalStack(home: root.appending(path: "local")))
+        var warnings = 0
+        let observation = model.$showsMAMPImportWarning.sink { if $0 { warnings += 1 } }
+        defer { observation.cancel() }
+
+        for attempt in 1...2 {
+            model.importMAMPSite(folder: root.appending(path: "missing"), id: "demo", name: nil, php: nil)
+            await waitUntil { !model.busy }
+            XCTAssertEqual(warnings, attempt)
+            XCTAssertTrue(model.showsMAMPImportWarning)
+            XCTAssertNil(model.alertText)
+            XCTAssertNil(model.mampImportResult)
+            XCTAssertFalse(model.mampImportError?.contains("MySQLのバージョンを検出できませんでした。") == true)
+            XCTAssertFalse(model.mampImportError?.contains("The MySQL server version could not be detected.") == true)
+            model.showsMAMPImportWarning = false
+            XCTAssertNotNil(model.mampImportError)
+            XCTAssertEqual(warnings, attempt)
+        }
+    }
+
+    @MainActor
+    func testRestoreButtonAllowsVerifiedGenerationDespiteOtherHistoryIssues() {
+        let stack = LocalStack(home: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        let model = DashboardModel(stack: stack)
+        var entry = GenerationSummary(id: "good", createdAt: Date(), host: "test", parent: nil)
+        func info(pending: Bool) -> SiteGenerations {
+            SiteGenerations(local: nil, unsaved: false, pending: pending, newer: false, branched: false,
+                            issues: ["incomplete sibling"], blocked: nil, entries: [entry])
+        }
+        XCTAssertTrue(model.canRestore(entry, in: info(pending: false)))
+        XCTAssertFalse(model.canRestore(entry, in: info(pending: true)))
+        entry.pruned = true
+        XCTAssertFalse(model.canRestore(entry, in: info(pending: false)))
+    }
+
+    @MainActor
     func testOpenSettingsLeavesExistingPresentationsIntact() {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let model = DashboardModel(stack: LocalStack(home: root))
@@ -156,6 +195,144 @@ final class DashboardModelTests: XCTestCase {
         await waitUntil { !model.busy }
         XCTAssertNil(model.environmentError)
         XCTAssertNil(model.pendingEnvironment)
+    }
+
+    @MainActor
+    func testTopStopPublishesStoppedPendingDatabaseThenQuitDoesNotSaveAgain() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? removeIfPresent(root) }
+        let stack = LocalStack(home: root.appending(path: "local"))
+        let settings = Settings(sharedRoot: root.appending(path: "shared"), brewPrefix: root.appending(path: "brew"),
+                                sitePort: 48080, healthPort: 48079)
+        let layout = stack.layout
+        let site = Site(id: "demo", name: "Save Fixture", path: "demo", kind: .php, database: "lw_demo", php: "8.3",
+                        creationId: UUID())
+        let store = GenerationStore(site: site, settings: settings, layout: layout)
+        for folder in [layout.config, layout.run, layout.logs, layout.data, layout.state, layout.staging,
+                       layout.backups, settings.htdocs, store.folder] {
+            try directory(folder)
+        }
+        try encode(settings, to: layout.settings)
+        try encode([site], to: settings.sites)
+        let id = UUID().uuidString.lowercased()
+        try save("pending archive", to: store.staged(id))
+        let digest = try fileDigest(store.staged(id))
+        let pending = Generation(site: site.id, database: "lw_demo", id: id, parent: nil, sha256: digest.sha256,
+                                 size: digest.size, createdAt: Date(), host: "Test", product: "MariaDB", version: "11.8",
+                                 appVersion: LocalStack.version, complete: true, creationId: site.creationId)
+        try store.write(GenerationState(pending: pending))
+        let model = DashboardModel(stack: stack, readStatus: { _ in
+            StackStatus(services: [], sites: [], mode: .site, php: nil)
+        })
+
+        model.stop()
+        await waitUntil { !model.busy }
+        XCTAssertNil(model.alertText)
+        XCTAssertTrue(model.message?.contains(id) == true)
+        XCTAssertTrue(model.message?.contains("同期の完了は未確認") == true)
+        XCTAssertEqual(try store.state().generation, id)
+        XCTAssertNil(try store.state().pending)
+        let allowed: Bool = await withCheckedContinuation { continuation in
+            model.requestQuit(completion: { continuation.resume(returning: $0) },
+                              showSaveReport: { XCTFail("Unexpected second save: \($0)") },
+                              choose: { XCTFail($0); return .cancel })
+        }
+        XCTAssertTrue(allowed)
+        XCTAssertEqual(try store.scan().heads, [id])
+    }
+
+    @MainActor
+    func testRegularStartRechecksDisplayedHeadAndReportsProtectedRecovery() async throws {
+        guard let brew = Discovery.brewPrefix(),
+              let php = Discovery.php(in: brew).first(where: { $0.fpm != nil })?.series,
+              fs.isExecutableFile(atPath: brew.appending(path: "opt/mariadb@11.8/bin/mariadbd").path)
+        else { throw XCTSkip("Homebrew PHP and MariaDB are required") }
+        // Short root keeps the MariaDB Unix socket path within the OS limit.
+        let root = URL(fileURLWithPath: "/private/tmp").appending(path: "lw-" + UUID().uuidString.prefix(8))
+        let stack = LocalStack(home: root.appending(path: "local"))
+        defer { try? stack.stop(); try? removeIfPresent(root) }
+        try stack.initialize(sharedRoot: root.appending(path: "shared"))
+        try stack.setPorts(site: 38507, health: 38508)
+        try stack.createSite(id: "demo", kind: .php, php: php, database: true)
+        try stack.createSite(id: "other", kind: .staticSite, php: nil, database: false)
+        let settings = try stack.settings()
+        let site = try XCTUnwrap(stack.readSites(settings).first { $0.id == "demo" })
+        let store = GenerationStore(site: site, settings: settings, layout: stack.layout)
+        try stack.start(site: site.id)
+        _ = try stack.save(site: site.id)
+        let old = try XCTUnwrap(store.state().generation)
+        try stack.start(site: site.id)
+        let database = Database(settings: settings, layout: stack.layout)
+        _ = try database.serverValue("CREATE TABLE lw_demo.marker (v int)")
+        _ = try database.serverValue("INSERT INTO lw_demo.marker VALUES (2)")
+        _ = try stack.save(site: site.id)
+        let latest = try store.verified(XCTUnwrap(store.state().generation))
+        try stack.start(site: site.id)
+        _ = try database.serverValue("UPDATE lw_demo.marker SET v = 3")
+        try stack.stop()
+        try store.write(GenerationState(generation: old, unsaved: true))
+        try stack.start(site: "other")
+        let model = DashboardModel(stack: stack, readStatus: { _ in
+            StackStatus(services: [], sites: [], mode: .site, php: nil)
+        })
+        func waitForAction() async {
+            let deadline = ContinuousClock.now + .seconds(90)
+            while model.busy && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(50)) }
+            XCTAssertFalse(model.busy)
+        }
+        model.reloadPHP()
+        await waitForAction()
+        let displayed = try XCTUnwrap(model.configuration?.sites.first { $0.id == site.id })
+        XCTAssertTrue(model.canStart(displayed))
+        let original = try stack.inode(stack.layout.data)
+        let originalState = try Data(contentsOf: store.stateFile)
+        let incoming = store.archive("incoming")
+        try save("still syncing", to: incoming)
+        model.start(site.id)
+        await waitForAction()
+        XCTAssertNotNil(model.alertText)
+        XCTAssertEqual(try Data(contentsOf: store.stateFile), originalState)
+        XCTAssertEqual(try stack.inode(stack.layout.data), original)
+        XCTAssertTrue(model.canStart(try XCTUnwrap(model.configuration?.sites.first { $0.id == "other" })))
+        XCTAssertEqual(try stack.publicationState().sites, ["other"])
+        try removeIfPresent(incoming)
+        let invalidID = UUID().uuidString.lowercased()
+        let sql = stack.layout.staging.appending(path: "invalid.sql")
+        try save("THIS IS INVALID SQL;\n-- Dump completed\n", to: sql)
+        XCTAssertTrue(command(URL(fileURLWithPath: "/usr/bin/gzip"), ["-c", sql.path], outputFile: store.archive(invalidID)).ok)
+        let digest = try fileDigest(store.archive(invalidID))
+        let invalid = Generation(site: site.id, database: latest.database, id: invalidID, parent: latest.id,
+                                 sha256: digest.sha256, size: digest.size, createdAt: Date(), host: "Test",
+                                 product: latest.product, version: latest.version, appVersion: latest.appVersion,
+                                 complete: true, collation: latest.collation, creationId: site.creationId)
+        let manifest = store.folder.appending(path: "\(invalidID).json")
+        try encode(invalid, to: manifest)
+        model.alertText = nil
+        model.recheckGenerations()
+        await waitForAction()
+        model.start(site.id)
+        await waitForAction()
+        XCTAssertTrue(model.alertText?.contains("SQL") == true)
+        XCTAssertEqual(try Data(contentsOf: store.stateFile), originalState)
+        XCTAssertEqual(try stack.inode(stack.layout.data), original)
+        XCTAssertEqual(try database.serverValue("SELECT v FROM lw_demo.marker"), "3")
+        XCTAssertEqual(try stack.publicationState().sites, ["other"])
+        try removeIfPresent(manifest)
+        try removeIfPresent(store.archive(invalidID))
+        model.alertText = nil
+        model.recheckGenerations()
+        await waitForAction()
+        model.start(site.id)
+        await waitForAction()
+        XCTAssertNil(model.alertText)
+        XCTAssertEqual(try database.serverValue("SELECT v FROM lw_demo.marker"), "2")
+        XCTAssertEqual(try store.state().generation, latest.id)
+        XCTAssertEqual(try stack.publicationState().sites, [site.id, "other"])
+        let backup = try XCTUnwrap(stack.retentionOverview().sites.first { $0.id == site.id }?.protectedBackups.first)
+        XCTAssertEqual(try stack.inode(stack.layout.backups.appending(path: backup)), original)
+        for detail in [latest.id, AppLocalization.date(latest.createdAt), latest.host, backup] {
+            XCTAssertTrue(model.message?.contains(detail) == true)
+        }
     }
 
     @MainActor
@@ -360,7 +537,7 @@ extension DashboardModelTests {
         try encode(settings, to: layout.settings)
         try encode([site], to: settings.sites)
         let publication = layout.run.appending(path: "publication.json")
-        try save(#"{"sites":["demo"],"errors":{}}"#, to: publication)
+        try encode(PublishedSites(sites: [site.id]), to: publication)
         let originalPublication = try Data(contentsOf: publication)
         let apache = Process()
         apache.executableURL = URL(fileURLWithPath: "/bin/sleep")
