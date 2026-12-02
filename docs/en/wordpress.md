@@ -8,6 +8,10 @@ Install WP-CLI as shown in [setup](setup.md). If you’re serving htdocs, stop i
 
 Click **Add Site…** in the dashboard and choose **WordPress**. Enter a site ID. Under **PHP Series**, choose a series compatible with WordPress and the themes and plugins you plan to use. Enter **Admin Username**, **Admin Email**, and **Admin Password**. Under the data folder’s `htdocs/`, use **Create New** for a new folder or **Existing Folder** to select an empty folder.
 
+![Add Site form with WordPress and administrator fields](../screenshots/add-site-en.png)
+
+*Choose **WordPress** and a **PHP Series**, then enter the administrator details.*
+
 The app downloads WordPress during creation. Before clicking **Create**, [check the selected PHP CLI’s main php.ini and set the extraction memory limit](setup.md#wordpress-extraction-memory). Click **Create**, then click **Start** in the site details. Sign in at `/wp-admin/` on the site URL.
 
 Set up the [bundled CLI](setup.md#bundled-cli-and-first-checks) first. Set `php_series` to the installed series you selected and `admin_email` to the administrator’s email address.

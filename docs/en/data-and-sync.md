@@ -8,9 +8,19 @@ Keep the live database, logs, and backups in the local environment folder (defau
 
 Use **Save Database** under **Database Generations** while the site is running. When the app publishes a new dump and its manifest, it shows the generation ID and time. It dumps InnoDB in a transaction. If other engines are present, writes to the managed MariaDB wait while the dump is in progress. Avoid schema changes during a save. A running site remains marked **Unsaved** after saving because it can still change. Opening the app, serving a site, and publishing a new generation are separate events. If a new generation from another Mac appears, review the history.
 
+The Mac name is masked in these screenshots.
+
+![Database generation saved while the site remains running](../screenshots/save-database-en.png)
+
+*After **Save Database**, check the generation ID and save time. The running site remains **Unsaved**, and cloud synchronization is separate.*
+
 Use **Stop and Save** for one site. Use **Stop** at the top of the dashboard to stop services and save all serving sites with databases, as well as stopped sites with unsaved changes, a pending save, or a previous save failure. Quitting with ⌘Q or the app menu, or closing the window, saves the same sites. If the site’s ownership information does not match, the app skips it, reports its name, ID and reason, and continues stopping and quitting.
 
 App and CLI saves skip creating a generation when the DB matches a verifiable saved generation. The comparison skips only the standard dump header (tool, host and database name, and server version), the completion timestamp at the end, and the gzip header. Changes that WordPress core, plugins or cron write to the DB are saved when the usual save conditions are met. The app removes temporary comparison dumps after use. Saving to record a branch choice creates a generation even when the DB is unchanged. The app rechecks the shared history immediately before publishing, including when retrying a pending save.
+
+![Dashboard after stopping services with the database matching a saved generation](../screenshots/stop-save-result-en.png)
+
+*After the top **Stop**, the database matches the saved generation, so the site shows **Saved** and no new generation is created.*
 
 If a newer generation is already visible in the shared history, the top **Stop** and normal quit do not publish a new generation from the older copy. If the app verifies that the local DB is unchanged, it skips saving and the next **Start** can use the latest shared generation. If the DB has changed or the app cannot compare it, the report shows the site name and ID followed by “was not saved to shared storage.” Check the reason and “Local backup:” path in the save result on the dashboard after **Stop** or in the “Database save completed” dialog before the app quits. The app saves the dump locally to `backups/unpublished/<ID>/` with `pending.sql.gz`, `backup.json`, and `current.sql` when needed. The app reuses an existing unpublished backup with the same contents. These backups are outside count-based cleanup and stay there until you remove them. If the local backup fails during quit, the app stays open and offers **Retry**, **Cancel**, or **Quit Without Saving…**.
 
@@ -28,6 +38,10 @@ The app reports new generation publication separately from cloud synchronization
 | **Branched history** | If the branch is ready for review, select the affected site with the mouse or arrow keys, or click its **Start**. The chooser names the site and includes its ID. To reopen it, use **Choose a DB generation to adopt…** in the details or click **Start**. Clicking the already selected row again leaves the chooser closed. Each candidate shows its save time, source Mac, and generation ID. The matching candidate is marked “(local saved generation)”. No candidate is selected by default. Pick one, review the confirmation, then click **Adopt this generation**. **Cancel** or **Close** leaves the DB unchanged. When several sites have branches, each row shows **Branched history** or **Branched history (adopted, recorded on next save)**, and the branch reason appears only in the selected site’s details. The details show the adopted generation and, during the session in which you adopted it, the backup path. The next save records the choice in shared history. If you opened the chooser with **Start**, the app rechecks history and startup conditions before starting. If the history changes before adoption, wait for sync, click **Recheck**, and choose again. Unselected generations remain in shared history. |
 | **Review incomplete generations or history** | Read the reason in site details. Wait for the manifest and its archive or pruning marker to sync, then click **Recheck**. |
 | SQL restore failure | Check the error and the output of `sync status`. A failed trial restoration keeps the previous database. |
+
+![Generation chooser for a site with branched database history](../screenshots/branch-chooser-en.png)
+
+*For **Branched history**, compare the save time, source Mac, and generation ID before choosing a candidate.*
 
 An explicit restore replaces the local database and keeps a backup under `backups/restore-*` in the local environment folder (local root). After selecting a generation to resolve a branch, you can run `start` to check the restored data before saving if the shared history still matches. If the history changes, check it with `sync status` and choose a generation again.
 

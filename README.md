@@ -6,6 +6,20 @@ I often test websites and WordPress plugins locally on my Mac. After trying seve
 
 Local Web Stack runs Apache, PHP-FPM, and MariaDB for local web development. Choose PHP for each site, create WordPress sites, and save database snapshots to use on one Mac or share across Macs.
 
+## Screenshots
+
+![Dashboard showing service status, the site list, and the PHP series for WordPress Demo](docs/screenshots/dashboard-en.png)
+
+*Check which sites are running, stop the selected site, or choose its PHP series. See [Static and PHP sites](docs/en/sites.md).*
+
+![Add Site form with WordPress selected, showing the PHP series and administrator fields](docs/screenshots/add-site-en.png)
+
+*Choose a PHP series and enter the administrator details for a new WordPress site. See [Create and start a site](docs/en/sites.md#create-and-start-a-site) and [Create WordPress](docs/en/wordpress.md#create-wordpress).*
+
+![Settings showing the data folder and local environment folder](docs/screenshots/settings-en.png)
+
+*Choose the data folder and the local environment folder. See [folder settings](docs/en/setup.md#data-folder-and-local-environment-folder-local-root).*
+
 ## Data folder and local environment
 
 Choose a data folder during setup. It holds site files (`htdocs/`), site registrations (`sites.json`), shared Apache and PHP settings (`config/`), and saved database generations (`db-dumps/`). To work across Macs, put this folder in synced storage.

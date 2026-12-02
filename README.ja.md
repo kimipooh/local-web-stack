@@ -6,6 +6,20 @@
 
 Local Web Stack は、Mac 上で Apache、PHP-FPM、MariaDB を使ってローカルの Web 開発環境を管理します。サイトごとに PHP 系列を選び、WordPress の作成や DB の世代保存、複数の Mac での作業ができます。
 
+## スクリーンショット
+
+![サービスの稼働状況、サイト一覧、WordPress Demo の PHP 系列を表示したダッシュボード](docs/screenshots/dashboard-ja.png)
+
+*サイトの稼働状況を確認し、選んだサイトを停止したり、PHP 系列を切り替えたりできます。詳しくは[静的サイト・PHP サイト](docs/ja/sites.md)を参照してください。*
+
+![WordPress を選択し、PHP 系列と管理者情報の入力欄が表示されたサイト追加画面](docs/screenshots/add-site-ja.png)
+
+*新しい WordPress サイトの PHP 系列を選び、管理者情報を入力できます。詳しくは[サイトの作成と起動](docs/ja/sites.md#サイトの作成と起動)と[WordPress を新規作成する](docs/ja/wordpress.md#wordpress-を新規作成する)を参照してください。*
+
+![データ保存フォルダとローカル環境フォルダを表示した設定画面](docs/screenshots/settings-ja.png)
+
+*データ保存フォルダとローカル環境フォルダを選べます。詳しくは[フォルダの設定](docs/ja/setup.md#データ保存フォルダとローカル環境フォルダローカル-root)を参照してください。*
+
 ## データ保存フォルダとローカル環境
 
 初回設定でデータ保存フォルダを選びます。このフォルダには、サイトファイル（`htdocs/`）、サイト登録情報（`sites.json`）、Apache と PHP の共有設定（`config/`）、保存済みの DB 世代（`db-dumps/`）が入ります。複数の Mac で使う場合は、このフォルダをオンラインストレージなどの同期対象に置きます。

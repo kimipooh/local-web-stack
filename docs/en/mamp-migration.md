@@ -22,6 +22,10 @@ Darwin Unix socket paths are limited to 103 UTF-8 bytes before the terminator. K
 3. Enter the **Site ID**. Fill in **Display Name (optional)** if needed. Choose the **PHP Series**, then click **Import**. The name and destination folder default to the site ID.
 4. Click **Open Site** on the completion screen to check the imported site. Then click **Stop and Save** in the site details to publish its first database generation to the data folder.
 
+![Initial MAMP import form with no site selected](../screenshots/mamp-import-en.png)
+
+*Check that MAMP MySQL is stopped, then select a site under **Detected WordPress Sites** or use **Choose Another Folder…**.*
+
 If import fails, “MAMP import was stopped” shows the MySQL server version when detected, the failed step, and the reason. The importer works on a copy and leaves the source MAMP data unchanged. If a migration job is shown, check its records under `migration/mamp-*` in the local environment folder. If the copy failed to start, check `mysql.log` there if it was created.
 
 Keep MAMP MySQL and Apache stopped after switching.

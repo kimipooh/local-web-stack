@@ -12,6 +12,8 @@ Check the CMS requirements for PHP, extensions, and the database. For a database
 4. If you created a database, open **Connection Details** in the site details. In the CMS installer, enter the database name, user, and password. If the CMS supports the `localhost:<socket>` format, use it for the host. Otherwise, follow the CMS instructions to pass the socket path shown in **Connection Details**. If the installer has separate host and socket fields, enter `localhost` in the host field and the path in the socket field. Save the settings in the CMS.
 5. For a site with a database, click **Stop and Save** when done. If the DB matches a verifiable saved generation, the app skips creating a new one.
 
+For the site creation and startup screens, see [Create and start a site](sites.md#create-and-start-a-site).
+
 ## Database connections across Macs
 
 The socket is in each Mac’s local root. A hard-coded socket path can fail on another Mac with a different username or local root. When sharing the site, load the per-Mac PHP connection file from `LOCALWEB_SITE_CONFIG`, as WordPress does. Use the keys your CMS expects. Custom PHP apps can load the connection details the same way.

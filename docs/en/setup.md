@@ -77,6 +77,10 @@ For one Mac, choose a local folder outside synced storage. The dashboard lists t
 
 Each Mac’s **Local Environment Folder** (local root) contains the live database, logs, sockets, runtime settings, and backups. Its default location is `~/Documents/LocalWeb`. Keep it outside synced storage.
 
+![Settings showing data and local environment folders](../screenshots/settings-en.png)
+
+*Choose the data folder and the **Local Environment Folder** in Settings.*
+
 ### Switch local environment folders
 
 1. Choose **Local Web Stack → Settings…** (⌘,) or click **Settings** in the dashboard. Click **Choose Local Environment Folder…** and select an empty folder or an existing local environment. Use a short, writable path separate from the data folder.

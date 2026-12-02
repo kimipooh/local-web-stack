@@ -28,6 +28,10 @@ See the [requirements for Local Web Stack 1.0.0](setup.md#requirements-for-local
 
 Open `Local Web Stack.app` and click **Choose Data Folder…** on the dashboard. For one Mac, choose a local folder outside synced storage, such as `~/LocalWebData`. This folder is separate from the app location. The app initializes an empty folder.
 
+![First launch dashboard prompting for a data folder](../screenshots/first-launch-en.png)
+
+*Click **Choose Data Folder…** to set the data folder for this Mac.*
+
 If launch is blocked, see [Open the app](setup.md#open-the-app). For sharing and each Mac’s local environment, see [Data folder and local root](setup.md#data-folder-and-local-root).
 
 The default local environment folder is `~/Documents/LocalWeb`. Leave it at the default for this quick start. [Folder settings](setup.md#switch-local-environment-folders)
@@ -40,6 +44,10 @@ After you choose the folder, setup is complete when the **Sites** list appears i
 - [Manual CMS installation](cms.md)
 - [Create and delete WordPress sites](wordpress.md)
 - [Migrate from MAMP](mamp-migration.md)
+
+![Dashboard showing services and the Sites list](../screenshots/dashboard-en.png)
+
+*After setup, check that the **Sites** list appears on the dashboard.*
 
 On the original Mac, click the dashboard’s top **Stop** or quit normally and check the save result. A DB that matches a saved generation does not create a new generation. If the save result says the site was not saved to shared storage, check the local backup path. Confirm synchronization on both Macs in your sync app, then use the usual **Start** on the next Mac. When the conditions are met, it backs up the local DB and starts from the latest shared generation. If the history has branched, selecting or starting the affected site opens its generation chooser when the history is ready for review. See [Back up and share across Macs](data-and-sync.md#back-up-and-share-across-macs).
 

@@ -6,6 +6,14 @@
 
 Click **Add Site…** in the dashboard. Select **Empty PHP Site** or **Static site**, then enter the site ID. For a PHP site, choose a **PHP Series** and select **Create a database** if needed. The default site folder is `htdocs/<site-id>/` in the data folder. To use another folder, select **Existing Folder** and choose a folder under `htdocs/`. Click **Create**. Click **Start** in the site details, then open the URL shown there.
 
+![Add Site form configured for an empty PHP site with a database](../screenshots/add-php-site-en.png)
+
+*Choose **Empty PHP Site**, a **PHP Series**, and **Create a database** if needed.*
+
+![Running PHP site showing its URL and detected PHP version](../screenshots/php-site-running-en.png)
+
+*After starting a site with an index file, check **Published** and the URL in the site details.*
+
 Set up the [bundled CLI](setup.md#bundled-cli-and-first-checks) first. For the CLI examples, set `php_series` to an installed series that meets your site’s requirements.
 
 ```sh
