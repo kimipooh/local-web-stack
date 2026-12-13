@@ -13,9 +13,17 @@ struct WordPressContentDirectory {
     private var bootstrapped = false
     private var includes: Set<String> = []
 
-    static func requireNoDatabaseDropIn(in config: MAMPWordPressConfig, placingAt destination: URL? = nil) throws {
+    private var network: [String: String] = [:]
+    private var inspectNetwork = false
+    private static let networkKeys: Set<String> = ["MULTISITE", "SUBDOMAIN_INSTALL", "DOMAIN_CURRENT_SITE", "PATH_CURRENT_SITE",
+        "SITE_ID_CURRENT_SITE", "BLOG_ID_CURRENT_SITE", "VHOST", "SUNRISE", "WP_HOME", "WP_SITEURL"]
+
+    @discardableResult
+    static func requireNoDatabaseDropIn(in config: MAMPWordPressConfig, placingAt destination: URL? = nil,
+                                        inspectNetwork: Bool = false) throws -> [String: String] {
         let root = config.site.folder
         var resolver = Self(root: root)
+        resolver.inspectNetwork = inspectNetwork
         try resolver.inspect(config.text, at: root.appending(path: "wp-config.php"))
         let content = resolver.content ?? root.appending(path: "wp-content")
         func requireInside(_ actual: URL, _ expected: URL) throws {
@@ -35,7 +43,8 @@ struct WordPressContentDirectory {
             }
         }
         try checkDropIn(content)
-        guard let destination else { return }
+        guard !inspectNetwork || resolver.bootstrapped else { throw backupError("network-config", "wp-settings.php") }
+        guard let destination else { return resolver.network }
         let finalFolder = canonical(destination)
         if resolver.absoluteContent {
             // An absolute path is unchanged by copying the site.
@@ -46,7 +55,7 @@ struct WordPressContentDirectory {
         while entryIsMissing(existing), existing.path != "/" { existing.deleteLastPathComponent() }
         guard let sensitive = try existing.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames
         else { throw resolver.unresolved(content, coreText("wordPressContentDirectory.cannot-determine-how-destination-compares-file-names")) }
-        guard !sensitive else { return }
+        guard !sensitive else { return resolver.network }
         var staged = root
         let locale = Locale(identifier: "en_US_POSIX")
         for name in Array(content.pathComponents.dropFirst(root.pathComponents.count)) + ["db.php"] {
@@ -56,7 +65,7 @@ struct WordPressContentDirectory {
             guard matches.count <= 1 else {
                 throw resolver.unresolved(content, coreText("wordPressContentDirectory.multiple-matching-locations-exist-after-placement"))
             }
-            guard let match = matches.first else { return }
+            guard let match = matches.first else { return resolver.network }
             staged.append(path: match)
         }
         throw LocalWebError(StoredMessage("wordPressContentDirectory.import-blocked-by-database-drop-its-own", staged.path))
@@ -119,6 +128,12 @@ struct WordPressContentDirectory {
 
     private mutating func inspectStatement(_ words: [String], at file: URL) throws {
         if let definition = Self.definition(words) {
+            if inspectNetwork, Self.networkKeys.contains(definition.name) {
+                guard network[definition.name] == nil, definition.value.count == 1 else {
+                    throw backupError("network-config", definition.name)
+                }
+                network[definition.name] = definition.value[0]
+            }
             switch definition.name {
             case "WP_CONTENT_DIR":
                 guard content == nil, let path = resolve(definition.value, at: file, allowAbsolute: true) else {
@@ -183,6 +198,7 @@ struct WordPressContentDirectory {
               block[block.count - 2] == ";" else { return false }
         let statement = Array(block[9..<block.count - 2])
         guard let definition = Self.definition(statement), definition.name == guarded else { return false }
+        if inspectNetwork, Self.networkKeys.contains(guarded) { return false }
         switch guarded {
         case "WP_CONTENT_DIR": return false
         case "ABSPATH": return isRootDefinition(statement, file: file)

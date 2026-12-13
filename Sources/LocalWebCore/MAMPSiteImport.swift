@@ -74,7 +74,7 @@ struct MAMPWordPressConfig {
     let original: Data
     let text: String
 
-    init(folder: URL) throws {
+    init(folder: URL, managedSchema: String? = nil) throws {
         try requireRealDirectory(folder)
         let config = folder.appending(path: "wp-config.php")
         var info = stat()
@@ -85,10 +85,18 @@ struct MAMPWordPressConfig {
         guard let text = String(data: original, encoding: .utf8) else {
             throw LocalWebError(StoredMessage("mampSiteImport.cannot-read-wp-config-php-as-utf"))
         }
-        self.text = text
+        let analyzed: String
+        if let schema = managedSchema {
+            guard validDatabase(schema), text.components(separatedBy: localWordPressConnectionBlock).count == 2 else {
+                throw backupError("wordpress", folder.lastPathComponent)
+            }
+            analyzed = text.replacingOccurrences(of: localWordPressConnectionBlock, with:
+                "define('DB_NAME','\(schema)'); define('DB_USER','local'); define('DB_PASSWORD',''); define('DB_HOST','localhost');")
+        } else { analyzed = text }
+        self.text = analyzed
         func captures(_ pattern: String) -> [String] {
-            wordpressMatches(pattern, in: text).compactMap { match in
-                Range(match.range(at: 1), in: text).map { String(text[$0]) }
+            wordpressMatches(pattern, in: analyzed).compactMap { match in
+                Range(match.range(at: 1), in: analyzed).map { String(analyzed[$0]) }
             }
         }
         let databases = captures(#"(?i)\bdefine\s*\(\s*['"]DB_NAME['"]\s*,\s*['"]([A-Za-z0-9_-]+)['"]\s*\);"#)
@@ -188,8 +196,9 @@ extension LocalStack {
             let revised = try localWordPressConfig(config.text)
             try checkMAMPSiteContents(source)
             return try locked {
+                try requireDatabaseAdminReleased()
                 let settings = try settings()
-                let sites = try readSites(settings)
+                let sites = try readSites(settings, requiringUnusedID: id)
                 let available = installations(settings)
                 let series = try selectedPHP(kind: .wordpress, requested: php, available: available)
                 let schema = config.site.database
@@ -345,6 +354,7 @@ extension LocalStack {
                     databaseTouched = true
                     try startDatabase(db, started: &started)
                     try db.requireUnusedSchema(schema)
+                    try revokeNewSchemaGrants(db, schema)
                     undo.append(("mampSiteImport.previous-database-data-backup", {
                         guard entryIsMissing(restoreFile) else { return }
                         try removeIfPresent(previousData)
@@ -429,7 +439,7 @@ extension LocalStack {
                             if registered {
                                 // A sync replacement owns the target from this point onward.
                                 try store.requireCurrentRegistration()
-                            } else if try readSites(settings).contains(where: { $0.id == id ||
+                            } else if try readSites(settings, selecting: id).contains(where: { $0.id == id ||
                                 mampFoldersOverlap(settings.htdocs.appending(path: $0.path), destination) }) {
                                 throw CreationMismatch()
                             }
@@ -594,7 +604,7 @@ private func checkMAMPSiteContents(_ root: URL) throws {
     guard !listingFailed else { throw LocalWebError(StoredMessage("mampSiteImport.cannot-inspect-site-folder")) }
 }
 
-private func wordpressURLs(_ source: MAMPWordPressSite, db: Database) throws -> (home: String, site: String) {
+func wordpressURLs(_ source: MAMPWordPressSite, db: Database) throws -> (home: String, site: String) {
     func read(_ option: String) throws -> String {
         let result = try db.serverValue(
             "SELECT option_value FROM `\(source.database)`.`\(source.tablePrefix)options` WHERE option_name = '\(option)'")
@@ -743,7 +753,7 @@ struct MAMPWordPressDatabaseTarget {
     }
 }
 
-private func replaceMAMPURLs(cli: WordPressCLI, target: MAMPWordPressDatabaseTarget, originals: [String], url: URL, job: URL) throws {
+func replaceMAMPURLs(cli: WordPressCLI, target: MAMPWordPressDatabaseTarget, originals: [String], url: URL, job: URL) throws {
     let destination = url.absoluteString
     let replacements = Set(originals).subtracting([destination]).sorted {
         $0.count == $1.count ? $0 < $1 : $0.count > $1.count

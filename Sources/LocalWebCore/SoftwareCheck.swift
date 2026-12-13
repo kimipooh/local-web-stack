@@ -2,34 +2,60 @@ import Foundation
 
 public enum BinaryVersion: Equatable, Sendable {
     case installed(String)
+    case installedUnknownVersion
     case missing
     case unavailable
 
     public var label: String {
         switch self {
         case .installed(let version): version
+        case .installedUnknownVersion: coreText("softwareCheck.installed-unknown-version")
         case .missing: coreText("discovery.not-installed")
         case .unavailable: coreText("softwareCheck.unavailable")
         }
     }
 
-    static func read(_ executable: URL, arguments: [String], pattern: String,
+    var brewReleaseVersion: String? {
+        guard case .installed(let version) = self else { return nil }
+        return version.split(separator: "-", maxSplits: 1).first.map(String.init)
+    }
+
+    static func readHomebrew(_ executable: URL) -> Self {
+        read(executable, arguments: ["--version"],
+             pattern: #"\AHomebrew ([0-9]+(?:\.[0-9]+)+(?:-[0-9]+-g[0-9a-fA-F]+)?(?:-dirty)?)[ \r]*$"#,
+             unrecognized: .installedUnknownVersion)
+    }
+
+    static func read(_ executable: URL, arguments: [String], pattern: String, unrecognized: Self = .unavailable,
                      run: (URL, [String]) -> CommandResult = { command($0, $1) }) -> Self {
         guard fs.fileExists(atPath: executable.path) else { return .missing }
         let result = run(executable, arguments)
-        guard result.ok, let expression = try? NSRegularExpression(pattern: pattern, options: .anchorsMatchLines),
+        guard result.ok else { return .unavailable }
+        guard let expression = try? NSRegularExpression(pattern: pattern, options: .anchorsMatchLines),
               let match = expression.firstMatch(in: result.text, range: NSRange(result.text.startIndex..., in: result.text)),
-              let version = Range(match.range(at: 1), in: result.text) else { return .unavailable }
+              let version = Range(match.range(at: 1), in: result.text) else { return unrecognized }
         return .installed(String(result.text[version]))
     }
 }
 
 public struct SoftwareCheck: Sendable {
+    public enum Section: Sendable {
+        case stack, databaseAdministration
+
+        static func forFormula(_ formula: String) -> Self {
+            formula == "phpmyadmin" ? .databaseAdministration : .stack
+        }
+    }
+
+    public var stackItems: [Item] { items.filter { $0.section == .stack } }
+    public var databaseAdministrationItems: [Item] { items.filter { $0.section == .databaseAdministration } }
+
     public struct Item: Identifiable, Sendable {
         public var id: String { name }
         public let name: String
         public let formula: String?
         public let reasons: [String]
+        public let section: Section
         public var required: Bool { !reasons.isEmpty }
         public let installed: BinaryVersion
         public let update: String?
@@ -96,7 +122,7 @@ struct BrewFormulaInfo: Decodable {
 
 extension SoftwareCheck.Item {
     static func assess(name: String, formula: String?, reasons: [String], installed: BinaryVersion,
-                       packageVersion: String?, candidate: String?) -> Self {
+                       packageVersion: String?, candidate: String?, section: SoftwareCheck.Section = .stack) -> Self {
         func components(_ value: String?) -> (version: [Int], revision: Int)? {
             guard let value, matches(value, #"^[0-9]+(?:\.[0-9]+)+(?:_[0-9]+)?\z"#) else { return nil }
             let parts = value.split(separator: "_")
@@ -118,7 +144,7 @@ extension SoftwareCheck.Item {
             known = false
             update = nil
         }
-        return Self(name: name, formula: formula, reasons: reasons, installed: installed, update: update, updateKnown: known)
+        return Self(name: name, formula: formula, reasons: reasons, section: section, installed: installed, update: update, updateKnown: known)
     }
 }
 
@@ -154,12 +180,7 @@ public extension LocalStack {
             if htdocsPHP == series { reasons[formula, default: []].append(coreText("softwareCheck.selected-apache-php-mode")) }
         }
 
-        let brew = prefix.map {
-            BinaryVersion.read($0.appending(path: "bin/brew"), arguments: ["--version"],
-                               pattern: #"^Homebrew ([0-9]+(?:\.[0-9]+)+)[ \r]*$"#)
-        } ?? .missing
-        let installedBrew: String?
-        if case .installed(let version) = brew { installedBrew = version } else { installedBrew = nil }
+        let brew = prefix.map { BinaryVersion.readHomebrew($0.appending(path: "bin/brew")) } ?? .missing
         let repository = prefix.map { $0.path == "/usr/local" ? $0.appending(path: "Homebrew") : $0 }
         let brewCandidate = repository.flatMap {
             Self.localGit($0, ["tag", "--list", "--sort=-version:refname"]).split(whereSeparator: \.isNewline)
@@ -167,13 +188,16 @@ public extension LocalStack {
         }
         var items: [SoftwareCheck.Item] = [
             .assess(name: "Homebrew", formula: nil, reasons: [coreText("softwareCheck.used-install-manage-apache-mariadb-php")],
-                    installed: brew, packageVersion: installedBrew, candidate: brewCandidate),
+                    installed: brew, packageVersion: brew.brewReleaseVersion, candidate: brewCandidate),
         ]
 
         let sortedPHP = phpNames.keys.sorted { $0.compare($1, options: .numeric) == .orderedAscending }
         let formulas = ["httpd", "mariadb@11.8"] + sortedPHP.compactMap { phpNames[$0] }
-        let metadata = localFormulaInfo(repository: repository, prefix: prefix, names: formulas)
-        for formula in formulas {
+        let allFormulas = (formulas + ["phpmyadmin"]).reduce(into: [String]()) {
+            if !$0.contains($1) { $0.append($1) }
+        }
+        let metadata = localFormulaInfo(repository: repository, prefix: prefix, names: allFormulas)
+        for formula in allFormulas {
             let opt = prefix?.appending(path: "opt/\(formula)")
             let keg = opt.map(canonical)
             let receipt = keg.flatMap { try? Data(contentsOf: $0.appending(path: "INSTALL_RECEIPT.json")) }
@@ -181,6 +205,7 @@ public extension LocalStack {
             let tap = (receipt?["source"] as? [String: Any])?["tap"] as? String
             let package = receipt == nil ? nil : keg?.lastPathComponent
             let candidate = tap == nil || tap == "homebrew/core" ? metadata.versions[formula] : nil
+            let section = SoftwareCheck.Section.forFormula(formula)
             let installed: BinaryVersion
             let name: String
             switch formula {
@@ -190,6 +215,9 @@ public extension LocalStack {
             case "mariadb@11.8":
                 name = "MariaDB"
                 installed = services["mariadb"] ?? .unavailable
+            case "phpmyadmin":
+                name = "phpMyAdmin"
+                installed = prefix.map { DatabaseAdminDistribution(prefix: $0).version } ?? .missing
             default:
                 let series = phpNames.first(where: { $0.value == formula })?.key ?? formula
                 name = "PHP \(series)"
@@ -199,8 +227,13 @@ public extension LocalStack {
                     installed = opt.map { fs.fileExists(atPath: $0.path) } == true ? .unavailable : .missing
                 }
             }
-            items.append(.assess(name: name, formula: formula, reasons: reasons[formula, default: []],
-                                 installed: installed, packageVersion: package, candidate: candidate))
+            let itemReasons: [String]
+            switch section {
+            case .stack: itemReasons = reasons[formula, default: []]
+            case .databaseAdministration: itemReasons = []
+            }
+            items.append(.assess(name: name, formula: formula, reasons: itemReasons,
+                                 installed: installed, packageVersion: package, candidate: candidate, section: section))
         }
         return (SoftwareCheck(items: items, freshness: .evaluate(metadata.date)), services)
     }

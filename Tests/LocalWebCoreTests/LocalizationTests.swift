@@ -18,6 +18,16 @@ final class LocalizationTests: XCTestCase {
         let english = Localization.$languageOverride.withValue("en") { CLI.help }
         XCTAssertTrue(japanese.contains("CLI の出力言語は macOS"))
         XCTAssertTrue(english.contains("The CLI output language follows your macOS language preferences."))
+        XCTAssertTrue(japanese.contains("db-status は照合状態・使用元・操作可否を表示します"))
+        XCTAssertTrue(english.contains("db-status shows verification, users and permitted actions"))
+        XCTAssertTrue(japanese.contains("拡張子は追加しません"))
+        XCTAssertTrue(english.contains("No extension is added"))
+        for help in [japanese, english] {
+            XCTAssertTrue(help.contains("site-backup create --site S [--output FILE]"))
+            XCTAssertTrue(help.contains("site-backup verify|check (--generation G | --from FILE)"))
+            XCTAssertTrue(help.contains("site-backup restore --site S (--generation G | --resume | --rollback) --confirm-shared-files"))
+            XCTAssertTrue(help.contains("db-admin db-status|db-start|db-stop [--target stack]"))
+        }
         func syntax(_ help: String) -> [String] {
             help.split(separator: "\n")
                 .filter { $0.hasPrefix("  ") && !$0.hasPrefix("    ") && !$0.hasPrefix("  --dry-run ") }

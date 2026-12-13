@@ -1,7 +1,6 @@
 import Foundation
 
-func localWordPressConfig(_ text: String) throws -> String {
-    let localConfig = """
+let localWordPressConnectionBlock = """
         $localweb_config_path = getenv('LOCALWEB_SITE_CONFIG');
         if (!$localweb_config_path || !is_readable($localweb_config_path)) {
             http_response_code(503);
@@ -14,6 +13,8 @@ func localWordPressConfig(_ text: String) throws -> String {
         define('DB_HOST', 'localhost:' . $localweb_database['socket']);
         unset($localweb_config_path, $localweb_database);
         """
+
+func localWordPressConfig(_ text: String) throws -> String {
     let pattern = #"""
         (?m)^\h*(?i:define)\h*\(\s*(['"])(DB_NAME|DB_USER|DB_PASSWORD|DB_HOST)\1\s*,\s*
         """# + #"('(?:\\[^\r\n]|[^'\\\r\n])*'|"[^"\\$\r\n]*")\s*\)\s*;(?=\h*(?://[^\r\n]*|[#][^\r\n]*)?\r?$)"#
@@ -26,7 +27,7 @@ func localWordPressConfig(_ text: String) throws -> String {
     }
     let revised = NSMutableString(string: text)
     for (index, definition) in definitions.enumerated().reversed() {
-        revised.replaceCharacters(in: definition.range, with: index == 0 ? localConfig : "")
+        revised.replaceCharacters(in: definition.range, with: index == 0 ? localWordPressConnectionBlock : "")
     }
     let ns = text as NSString
     let passwordDefinition = definitions.first { ns.substring(with: $0.range(at: 2)) == "DB_PASSWORD" }!

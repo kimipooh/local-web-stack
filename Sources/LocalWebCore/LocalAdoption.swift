@@ -20,6 +20,7 @@ extension LocalStack {
         let settings = try settings()
         try Database(settings: settings, layout: layout).verifiedDatadir(allowStopped: true)
         let registry = try SiteRegistry(settings)
+        try registry.requireSupportedID(id)
         guard let index = registry.sites.firstIndex(where: { $0.id == id }) else { throw CreationMismatch() }
         let site = registry.sites[index]
         func hasDatabase() throws -> Bool? {

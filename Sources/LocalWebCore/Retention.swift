@@ -158,7 +158,7 @@ extension LocalStack {
         try RetentionSettings.validate(backups)
         try locked(wait: false) {
             let settings = try settings()
-            _ = try selectSites(readSites(settings), id: id)
+            _ = try selectSites(readSites(settings, selecting: id), id: id)
             let paths = try RetentionSettings(settings, layout)
             try paths.checkSharedFiles()
             for (folder, count) in [(paths.shared, shared), (paths.local, backups)] {
@@ -325,7 +325,7 @@ extension LocalStack {
     private func pruneLocked(site id: String, reviewed: RetentionUsage?, expected: Site? = nil, sharedAllowed: Bool,
                              removed: inout CleanupResult) throws {
         let settings = try settings()
-        let sites = try readSites(settings)
+        let sites = try readSites(settings, selecting: id)
         let site = try selectSites(sites, id: id)[0]
         if let expected, expected != site { throw CreationMismatch() }
         guard site.database != nil else { throw LocalWebError(StoredMessage("generations.specify-site-that-uses-database")) }

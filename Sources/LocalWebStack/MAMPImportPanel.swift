@@ -14,6 +14,12 @@ struct MAMPImportPanel: View {
     @State private var name = ""
     @State private var php = ""
 
+    init(model: DashboardModel, discovery: MAMPSiteDiscovery? = nil, close: @escaping () -> Void) {
+        self.model = model
+        _discovery = State(initialValue: discovery)
+        self.close = close
+    }
+
     private var selectedSite: MAMPWordPressSite? {
         discovery?.sites.first { $0.folder == folder }
     }
@@ -97,7 +103,7 @@ struct MAMPImportPanel: View {
         } message: {
             Text(model.mampImportError ?? "")
         }
-        .task { await refresh() }
+        .task { if discovery == nil { await refresh() } }
     }
 
     private func refresh() async {

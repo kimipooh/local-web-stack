@@ -4,13 +4,35 @@ English · [日本語](README.ja.md)
 
 I often test websites and WordPress plugins locally on my Mac. After trying several local development environments, I found that many of their features went unused in my workflow, so I built a tool that suited the way I work. Local Web Stack uses tools installed through Homebrew for the web server, PHP, and the database, which keeps the app itself simple.
 
-Local Web Stack runs Apache, PHP-FPM, and MariaDB for local web development. Choose PHP for each site, create WordPress sites, and save database snapshots to use on one Mac or share across Macs.
+Use Apache, PHP-FPM, and MariaDB to run static sites, PHP sites, and WordPress single sites or multisite networks. Choose PHP for each site, import WordPress from MAMP, and save and restore database generations or create full site backups with the [bundled CLI](docs/en/backup.md). Click a service tile to see its status, version, and logs.
+
+Static sites use Apache alone. PHP sites registered without a database use Apache and the selected PHP-FPM series. Neither requires or starts MariaDB.
+
+The dashboard tracks Apache, MariaDB and each PHP-FPM series as they start or stop. To work without registering a site, select **Apache Only** or **Apache + PHP**. Use **Open Folder** to see the `htdocs` directory in Finder. After startup, **Open in Browser** opens the displayed URL.
+
+## Database administration
+
+DB Administration shows the status of MariaDB. Use **Start MariaDB**, **Stop MariaDB**, **Open phpMyAdmin**, and **Close phpMyAdmin** without selecting a site first. A disabled action’s tooltip and **Details…** explain why the action is unavailable. Details also shows phpMyAdmin status, active database users, the last check time, connection details, and PHP settings. **Check status** refreshes this information and removes administration grants for deleted sites.
+
+Open phpMyAdmin starts MariaDB if needed and uses a localhost port in the range 40000–40799. Close phpMyAdmin leaves MariaDB running. If Stop MariaDB lists active users, close phpMyAdmin or stop the listed sites and retry.
+
+For first-time setup, install phpMyAdmin with `brew install phpmyadmin`. Start MariaDB and open **Details… → DB Administration Settings…**, or open **Settings…** and scroll to **DB Administration**. Enter the new password twice and choose **Set password**. Use this section to change the password and select the PHP series for phpMyAdmin on this Mac.
+
+Sign in as `_lws_db_admin` with the password you set. The account can administer the databases of registered sites. **Configured** means the account was verified on the running database. **Setup recorded (unverified)** means this Mac has a setup record and verification is pending.
+
+[DB administration guide](docs/en/sites.md#db-admin)
+
+Views, triggers, routines and events created in phpMyAdmin as `_lws_db_admin`, including imported SQL without an explicit definer, inherit the administration account as definer. If the regular site database user could not restore them, saving stops and identifies the object types and names. The previous generation and the unsaved marker remain. Change each definer to the site database user in phpMyAdmin, then save again.
+
+Changes made through DB Administration to a stopped site count as unsaved. The next start retains those changes even when a newer shared generation exists.
+
+When you quit from the app menu or press ⌘Q, the app shows **Preparing to quit…** at the top, or **Preparing to save databases…** if there are databases to save. When saving begins, it changes to **Saving databases…**, with the site name when available. If no database needs saving, the app proceeds to stop services.
 
 ## Screenshots
 
 ![Dashboard showing service status, the site list, and the PHP series for WordPress Demo](docs/screenshots/dashboard-en.png)
 
-*Check which sites are running, stop the selected site, or choose its PHP series. See [Static and PHP sites](docs/en/sites.md).*
+*Check which sites are running, stop the selected site, or choose its PHP series. See [Static and PHP sites](docs/en/sites.md). This example shows MariaDB stopped. Starting a WordPress site normally starts MariaDB too.*
 
 ![Add Site form with WordPress selected, showing the PHP series and administrator fields](docs/screenshots/add-site-en.png)
 
@@ -24,9 +46,9 @@ Local Web Stack runs Apache, PHP-FPM, and MariaDB for local web development. Cho
 
 Choose a data folder during setup. It holds site files (`htdocs/`), site registrations (`sites.json`), shared Apache and PHP settings (`config/`), and saved database generations (`db-dumps/`). To work across Macs, put this folder in synced storage.
 
-Each Mac keeps its live MariaDB database, logs, runtime settings, and backups in its local environment folder. This folder defaults to `~/Documents/LocalWeb` and should stay outside synced storage. In **Settings…** (⌘,), you can choose the data folder again or schedule a local environment folder switch for the next app launch, when the app can confirm that services have stopped. See [folder settings](docs/en/setup.md#data-folder-and-local-environment-folder-local-root) and [switching local environments](docs/en/setup.md#switch-local-environment-folders).
+Each Mac keeps its live MariaDB database, logs, runtime settings, and default full backup vault in its local environment folder. This folder defaults to `~/Documents/LocalWeb` and should stay outside synced storage. In **Settings…** (⌘,), you can choose the data folder again or schedule a local environment folder switch for the next app launch, when the app can confirm that services have stopped. See [folder settings](docs/en/setup.md#data-folder-and-local-environment-folder-local-root) and [switching local environments](docs/en/setup.md#switch-local-environment-folders).
 
-To resume a WordPress site on another Mac, click the dashboard’s top **Stop** or quit normally and check the save result. A DB that matches a saved generation does not create a new generation. If a newer shared generation is visible and the local DB has changed or cannot be compared, the save result shows the local backup path and says the site was not saved to shared storage. After confirming sync on both Macs in your sync app, use the usual **Start** on the next Mac. When the conditions are met, the app backs up the local DB, starts from the latest shared generation, and shows the generation and backup path. If the history has branched, selecting or starting the affected site opens its generation chooser when the history is ready for review. See [saving and restoring database generations](docs/en/data-and-sync.md#save-and-restore-database-generations).
+To resume a WordPress site on another Mac, click **Stop and Save Database** under **Start and Stop** or quit normally and check the save result. A DB that matches a saved generation does not create a new generation. If a newer shared generation is visible and the local DB has changed or cannot be compared, the save result shows the local backup path and says the site was not saved to shared storage. After confirming sync on both Macs in your sync app, select the site and use its named **Start** button on the next Mac. When the conditions are met, the app backs up the local DB, starts from the latest shared generation, and shows the generation and backup path. If the history has branched, selecting or starting the affected site opens its generation chooser when the history is ready for review. See [saving and restoring database generations](docs/en/data-and-sync.md#save-and-restore-database-generations).
 
 ```mermaid
 flowchart LR
@@ -45,7 +67,7 @@ flowchart LR
 
 ## Requirements
 
-Use an Apple silicon Mac with macOS 13 or later and Homebrew. A new setup uses Apache, MariaDB 11.8, and PHP-FPM. WordPress creation and MAMP imports use WP-CLI. MAMP import uses the MySQL bundled with MAMP. The import process was tested using MAMP 7.6 for macOS. Results may vary depending on the MySQL configuration and the site. See the [requirements for Local Web Stack 1.0.0](docs/en/setup.md#requirements-for-local-web-stack-100) for software series and update instructions.
+Use an Apple silicon Mac with macOS 13 or later and Homebrew. A new setup uses Apache, MariaDB 11.8, and PHP-FPM. WordPress creation and MAMP imports use WP-CLI. MAMP import uses the MySQL bundled with MAMP. The import process was tested using MAMP 7.6 for macOS. Results may vary depending on the MySQL configuration and the site. See the [requirements for Local Web Stack 1.2.0](docs/en/setup.md#requirements-for-local-web-stack-120) for software series and update instructions.
 
 ## Get the app
 
@@ -63,9 +85,10 @@ To build from source, see the [development guide](docs/en/development.md).
 | [Install and set up](docs/en/setup.md) | Dependencies, first launch, and [app replacement](docs/en/setup.md#replace-the-app). |
 | [Static and PHP sites](docs/en/sites.md) | Site creation and registration, PHP switching, and htdocs serving. |
 | [Manual CMS installation](docs/en/cms.md) | Empty PHP site setup and CMS installation. |
-| [Create and delete WordPress sites](docs/en/wordpress.md) | WordPress site creation, registration, updates, and deletion. |
+| [Create and delete WordPress sites](docs/en/wordpress.md) | Create, register, update, and delete sites. Optionally move a verified WordPress folder to the Trash. |
 | [Migrate from MAMP](docs/en/mamp-migration.md) | Single-site imports and existing network migrations. |
 | [Save, restore, and share data](docs/en/data-and-sync.md) | Database generation backups and restores, and working across Macs. |
+| [Backup guide](docs/en/backup.md) | Export with `site-backup create --output`, import a new site or restore the original. |
 | [Build, test, and package](docs/en/development.md) | Source builds, app packaging, and verification. |
 
 ## Development

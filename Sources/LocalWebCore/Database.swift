@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import OSLog
 
 public struct MariaDBRestartRequired: MessageError, Sendable {
     private static let restartMessage = StoredMessage("database.restart-mariadb-because-its-startup-data-directory")
@@ -11,7 +12,32 @@ public struct MariaDBRestartRequired: MessageError, Sendable {
     init(_ text: String) { self.init(.text(text)) }
 }
 
+struct MariaDBUnresponsive: MessageError {
+    let message: StoredMessage
+}
+
+func databaseResponse<T>(until deadline: TimeInterval?, timeout: TimeInterval, sameProcess: () -> Bool,
+                         probe: (TimeInterval) throws -> T) throws -> T {
+    guard let deadline else { return try probe(timeout) }
+    var remaining = deadline - ProcessInfo.processInfo.systemUptime
+    // An uneventful inventory may itself take longer than the retry window. Each
+    // existing check still gets its first attempt, but no retry outside the window.
+    while true {
+        guard sameProcess() else { throw CreationMismatch() }
+        do { return try probe(remaining > 0 ? min(timeout, remaining) : timeout) }
+        catch let unavailable as MariaDBUnresponsive {
+            remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { throw unavailable }
+            Thread.sleep(forTimeInterval: min(remaining, 0.075))
+            remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { throw unavailable }
+        }
+    }
+}
+
 struct Database {
+    @TaskLocal static var shutdownPhase: String?
+
     let settings: Settings
     let layout: Layout
     enum Target {
@@ -22,6 +48,8 @@ struct Database {
 
     var service = "mariadb"
     var target: Target = .normal
+    var pinnedSocket: URL?
+    var responseRetryDeadline: TimeInterval?
 
     var dataDirectory: URL {
         if case .staging(let tx) = target { return layout.backups.appending(path: tx.candidate) }
@@ -38,7 +66,8 @@ struct Database {
     // All local MariaDB clients and server starts pass here. Only this identity probe
     // may connect before verification, including bootstrap before lw_admin exists.
     @discardableResult
-    func verifiedDatadir(allowStopped: Bool = false, inspectingRecoveryCopy: Bool = false) throws -> URL? {
+    func verifiedDatadir(allowStopped: Bool = false, inspectingRecoveryCopy: Bool = false,
+                         starting processToVerify: ProcessIdentity? = nil, probeTimeout: Double = 2) throws -> URL? {
         let stack = LocalStack(home: layout.root)
         do {
             var allowed = [dataDirectory]
@@ -58,18 +87,47 @@ struct Database {
             }
             let identities = try allowed.map(FolderIdentity.init)
             let record = readRecord(service, layout)
+            if let processToVerify, record?.process != processToVerify {
+                throw LocalWebError(StoredMessage("database.running-mariadb-data-directory-does-not-match"))
+            }
             guard let process = owned(record) else {
+                if let processToVerify {
+                    // spawn records the forked child before it execs mariadbd.
+                    guard let live = identity(processToVerify.pid), live.start == processToVerify.start,
+                          live == processToVerify || live.executable == identity(getpid())?.executable else {
+                        throw LocalWebError(StoredMessage("database.running-mariadb-data-directory-does-not-match"))
+                    }
+                    throw MariaDBUnresponsive(message: StoredMessage("database.mariadb-not-responding", layout.log(service).path))
+                }
                 let socket = layout.socket(service)
                 if !entryIsMissing(socket) { try Endpoint.unix(socket.path).checkUnused(removeStaleSocket: false) }
-                guard allowStopped else { throw LocalWebError(StoredMessage("database.mariadb-stopped")) }
+                guard allowStopped else { throw MariaDBUnresponsive(message: StoredMessage("database.mariadb-stopped")) }
                 return nil
             }
             guard let startupDirectory = record?.dataDirectory else {
                 throw MariaDBRestartRequired()
             }
-            let probe = command(settings.client, clientArguments(user: NSUserName()) +
-                ["--connect-timeout=1", "--batch", "--raw", "--skip-column-names"], input: "SELECT @@datadir;",
-                environment: environment, timeout: 2)
+            let probe = try databaseResponse(until: responseRetryDeadline, timeout: probeTimeout, sameProcess: {
+                owned(readRecord(service, layout)) == process
+            }) { timeout in
+                let began = ProcessInfo.processInfo.systemUptime
+                let result = command(settings.client, clientArguments(user: NSUserName()) +
+                    ["--connect-timeout=1", "--batch", "--raw", "--skip-column-names"], input: "SELECT @@datadir;",
+                    environment: environment, timeout: timeout)
+                // Only transport failures can be transient. An unexpected reply is final.
+                if !result.ok, result.timedOut || matches(result.text, #"(?m)^ERROR (2002|2003|2006|2013|2055) \("#) {
+                    if let phase = Self.shutdownPhase {
+                        let elapsed = Int((ProcessInfo.processInfo.systemUptime - began) * 1000)
+                        let current = readRecord(service, layout)
+                        let state = owned(current) == process ? (current?.transition ?? .running).rawValue : "no longer owned"
+                        let probe = processToVerify == nil ? "datadir" : "readiness"
+                        Logger(subsystem: "org.localwebstack.app", category: "quit").error(
+                            "MariaDB phase=\(phase, privacy: .public)/\(probe, privacy: .public) elapsedMS=\(elapsed) exit=\(result.code) timeout=\(result.timedOut) state=\(state, privacy: .public)")
+                    }
+                    throw MariaDBUnresponsive(message: StoredMessage("database.mariadb-not-responding", layout.log(service).path))
+                }
+                return result
+            }
             let path = probe.text.trimmingCharacters(in: .newlines)
             guard probe.ok, path.hasPrefix("/") else { throw LocalWebError(StoredMessage("database.cannot-identify-running-mariadb-data-directory")) }
             let running = canonical(URL(fileURLWithPath: path))
@@ -80,6 +138,8 @@ struct Database {
                 throw LocalWebError(StoredMessage("database.running-mariadb-data-directory-does-not-match"))
             }
             return running
+        } catch let unavailable as MariaDBUnresponsive {
+            throw unavailable
         } catch let restart as MariaDBRestartRequired {
             throw restart
         } catch {
@@ -90,21 +150,63 @@ struct Database {
         }
     }
 
+    var optionsDirectory: URL { pinnedSocket?.deletingLastPathComponent() ?? layout.run }
+
+    func requirePrivateOptionsDirectory() throws {
+        var info = stat()
+        let parent = optionsDirectory
+        guard lstat(parent.path, &info) == 0, info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFDIR,
+              info.st_mode & 0o7777 == 0o700 else {
+            throw LocalWebError(StoredMessage("database.options-private", parent.path))
+        }
+    }
+
+    func cleanOldConnectionOptions(now: Date = Date()) throws {
+        try requirePrivateOptionsDirectory()
+        let parent = optionsDirectory
+        let prefix = ".connection-options-"
+        // Database client operations time out within minutes. Use a full
+        // day of grace and the inode's creation time, independently of its mtime.
+        for name in try fs.contentsOfDirectory(atPath: parent.path)
+            where name.hasPrefix(prefix) && name.hasSuffix(".cnf") {
+            let token = String(name.dropFirst(prefix.count).dropLast(4))
+            guard UUID(uuidString: token)?.uuidString == token.uppercased(), token.utf8.count == 36 else { continue }
+            let file = parent.appending(path: name)
+            var info = stat()
+            guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+                  info.st_nlink == 1, info.st_birthtimespec.tv_sec > 0,
+                  Double(info.st_birthtimespec.tv_sec) < now.timeIntervalSince1970 - 86_400 else { continue }
+            if unlink(file.path) != 0 && errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+    }
+
     private func checkedClient(_ executable: URL, _ arguments: [String], input: String = "",
-                               environment: [String: String], timeout: Double,
+                               environment: [String: String], timeout: Double, password: String? = nil,
                                inputFile: URL? = nil, outputFile: URL? = nil) throws -> CommandResult {
+        var arguments = arguments
+        let parent = optionsDirectory
+        let defaults = parent.appending(path: ".connection-options-" + UUID().uuidString + ".cnf")
+        if let password {
+            try requirePrivateOptionsDirectory()
+            guard matches(password, #"^[0-9a-f]{64}\z"#), arguments.first == "--no-defaults" else { throw CreationMismatch() }
+            try writePrivateFile(Data("[client]\npassword=\(password)\n".utf8), to: defaults)
+            arguments[0] = "--defaults-file=\(defaults.path)"
+        }
+        defer { if password != nil { try? removeIfPresent(defaults) } }
         try verifiedDatadir()
         return command(executable, arguments, input: input, environment: environment, timeout: timeout,
                        inputFile: inputFile, outputFile: outputFile)
     }
 
     private func connect(as name: String, password: String? = nil, sql: String, timeout: Double = 0.9,
-                         raw: Bool = false) throws -> CommandResult {
-        var env = environment
-        env["MYSQL_PWD"] = password
-        return try checkedClient(settings.client, clientArguments(user: name) +
+                         raw: Bool = false, socket: URL? = nil) throws -> CommandResult {
+        return try checkedClient(settings.client, clientArguments(user: name, socket: socket) +
             ["--connect-timeout=1", "--batch", "--skip-column-names"] + (raw ? ["--raw"] : []),
-            input: sql, environment: env, timeout: timeout)
+            input: sql, environment: environment, timeout: timeout, password: password)
+    }
+
+    func databaseAdminQuery(_ sql: String, socket: URL? = nil) throws -> CommandResult {
+        try connect(as: NSUserName(), sql: sql, timeout: 10, raw: true, socket: socket)
     }
 
     func initialize() throws {
@@ -186,7 +288,10 @@ struct Database {
         }
     }
 
-    func ping() -> Bool {
+    func ping() -> Bool { (try? checkedPing()) == true }
+
+    func checkedPing() throws -> Bool {
+        try requirePrivateOptionsDirectory()
         guard let accounts = try? decode(Accounts.self, from: layout.account) else { return false }
         guard let result = try? connect(as: "lw_monitor", password: accounts.monitor, sql: "SELECT 1;") else { return false }
         return result.ok && result.text.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
@@ -202,6 +307,107 @@ struct Database {
     func contains(_ site: Site) throws -> Bool {
         guard let schema = site.database else { return false }
         return try serverValue("SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '\(schema)'") == "1"
+    }
+
+    // Use the server's catalog as the independent inventory: a site-account dump can omit
+    // an object it could not see. Hex encoding keeps arbitrary identifier characters in one row.
+    private func foreignDefinitions(_ schema: String) throws -> [String] {
+        guard validDatabase(schema) else { throw CreationMismatch() }
+        let sets = [
+            ("'VIEW'", "TABLE_NAME", "VIEW_DEFINITION", "VIEWS", "TABLE_SCHEMA"),
+            ("'TRIGGER'", "TRIGGER_NAME", "ACTION_STATEMENT", "TRIGGERS", "TRIGGER_SCHEMA"),
+            ("ROUTINE_TYPE", "ROUTINE_NAME", "ROUTINE_DEFINITION", "ROUTINES", "ROUTINE_SCHEMA"),
+            ("'EVENT'", "EVENT_NAME", "EVENT_DEFINITION", "EVENTS", "EVENT_SCHEMA"),
+        ]
+        let query = sets.map { kind, name, definition, table, owner in
+            "SELECT \(kind), HEX(\(name)), HEX(DEFINER), IFNULL(SHA2(\(definition),256),'missing') " +
+            "FROM information_schema.\(table) WHERE \(owner)='\(schema)' AND BINARY DEFINER <> '\(schema)@localhost'"
+        }.joined(separator: " UNION ALL ")
+        return try serverValue(query).split(separator: "\n").map(String.init).sorted()
+    }
+
+    func dumpForSave(_ site: Site, to sql: URL, live: Bool, fullBackup: Bool = false) throws {
+        try cleanOldConnectionOptions()
+        guard let schema = site.database else { throw CreationMismatch() }
+        let inventory = try foreignDefinitions(schema)
+        func describe(_ rows: [String]) -> String {
+            rows.map { row in
+                let fields = row.components(separatedBy: "\t")
+                guard fields.count == 4 else { return schema }
+                let hex = Array(fields[1].utf8)
+                let bytes = stride(from: 0, to: hex.count, by: 2).compactMap {
+                    UInt8(String(decoding: hex[$0..<min($0 + 2, hex.count)], as: UTF8.self), radix: 16)
+                }
+                return fields[0] + " " + String(decoding: bytes, as: UTF8.self)
+            }.joined(separator: ", ")
+        }
+        do {
+            try dump(site, to: sql, live: live)
+            let after = try foreignDefinitions(schema)
+            guard after == inventory else {
+                throw LocalWebError(StoredMessage("database.definitions-changed", describe(after)))
+            }
+            guard !inventory.isEmpty else { return }
+            guard !inventory.contains(where: { $0.hasSuffix("\tmissing") }) else { throw CreationMismatch() }
+            try verifyRestoreCandidate(site, sql: sql, inventory: inventory, recordReservation: fullBackup)
+        } catch where !inventory.isEmpty {
+            throw LocalWebError(.localized("database.foreign-definer", [.text(describe(inventory)), StoredMessage(error), .text(schema)]))
+        }
+    }
+
+    func verifyRestoreCandidate(_ site: Site, sql: URL, inventory: [String]? = nil, expected: BackupDatabase? = nil, recordReservation: Bool = false,
+                                inspect: (Database) throws -> Void = { _ in }) throws {
+        guard let schema = site.database else { throw CreationMismatch() }
+        // Prefer this stack's private staging area. Long home paths need the
+        // system's short per-user temporary path to fit a Unix socket address.
+        var parent = fs.temporaryDirectory
+        if expected != nil || recordReservation {
+            try requirePrivateFile(layout.staging, mode: 0o700, type: S_IFDIR)
+            let socket = layout.staging.appending(path: "lwXXXXXX/db/run/dbsave.sock")
+            if socket.path.utf8CString.count <= MemoryLayout.size(ofValue: sockaddr_un().sun_path) {
+                parent = layout.staging
+            }
+        }
+        var pattern = Array(parent.appending(path: "lwXXXXXX").path.utf8CString)
+        guard mkdtemp(&pattern) != nil else { throw POSIXError(.EIO) }
+        let work = URL(fileURLWithPath: String(decoding: pattern.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self))
+        let candidate = LocalStack(home: work.appending(path: "db"))
+        let ledger = layout.state.appending(path: ".full-verifier-" + UUID().uuidString)
+        var started: [String] = []
+        var stopped = false
+        defer {
+            if started.isEmpty || stopped {
+                if (try? removeIfPresent(work)) != nil { try? removeIfPresent(ledger) }
+            }
+        }
+        if expected != nil || recordReservation {
+            let record = BackupVerifierReservation(path: canonical(work), directory: try FolderIdentity(work), purpose: "site-verifier")
+            let bytes = try backupJSON(record)
+            try writePrivateFile(bytes, to: work.appending(path: ".full-verifier"))
+            try writePrivateFile(bytes, to: ledger)
+        }
+        try candidate.initialize(sharedRoot: work.appending(path: "shared"))
+        let db = Database(settings: Settings(sharedRoot: work.appending(path: "shared"), brewPrefix: settings.brewPrefix,
+                                              sitePort: settings.sitePort, healthPort: settings.healthPort), layout: candidate.layout, service: candidate.snapshotDatabaseService)
+        do {
+            try candidate.startDatabase(db, started: &started, purpose: .verifyBackup)
+            try db.prepare([site])
+            try db.replace(site, sql: sql, collation: expected?.collation)
+            if let inventory, try db.foreignDefinitions(schema) != inventory { throw CreationMismatch() }
+            if let expected {
+                let copied = try db.backupMetadata(schema)
+                guard copied.inventory == expected.inventory, copied.charset == expected.charset,
+                      copied.version.split(separator: ".").prefix(2) == expected.version.split(separator: ".").prefix(2)
+                else { throw backupError("database", schema) }
+            }
+            try inspect(db)
+        } catch {
+            try candidate.stop(db.service)
+            stopped = true
+            throw error
+        }
+        try candidate.stop(db.service)
+        stopped = true
     }
 
     func dump(_ site: Site, to destination: URL, live: Bool = false, asAdministrator: Bool = false) throws {
@@ -224,13 +430,11 @@ struct Database {
         // Nontransactional tables need a stable read view. The local admin has the RELOAD
         // privilege needed for the dump tool's global read lock. Dump only the selected schema.
         let consistency = lockWrites ? ["--lock-all-tables"] : ["--single-transaction", "--skip-lock-tables"]
-        var env = environment
-        env["MYSQL_PWD"] = lockWrites ? accounts.admin : password
         let utility = settings.maria.appending(path: "bin/mariadb-dump")
         let selection = (asAdministrator ? ["--databases"] : []) + ["--", schema]
         let result = try checkedClient(utility, clientArguments(user: lockWrites || asAdministrator ? "lw_admin" : schema) + consistency + [
             "--no-tablespaces", "--hex-blob", "--routines", "--triggers", "--events",
-        ] + selection, environment: env, timeout: 180, outputFile: destination)
+        ] + selection, environment: environment, timeout: 180, password: lockWrites ? accounts.admin : password, outputFile: destination)
         guard result.ok else {
             throw LocalWebError(StoredMessage("database.mariadb-dump-failed-exit-code", String(describing: result.code)))
         }
@@ -244,6 +448,29 @@ struct Database {
         guard result.ok else { throw LocalWebError(StoredMessage("database.cannot-verify-mariadb-database-account")) }
         guard result.text.trimmingCharacters(in: .whitespacesAndNewlines) == "0" else {
             throw LocalWebError(StoredMessage("database.local-database-or-account-same-name-already", String(describing: schema)))
+        }
+    }
+
+    func revokeDatabaseAdminScope(_ schemas: [String]) throws {
+        guard !schemas.isEmpty else { return }
+        guard schemas.allSatisfy(validDatabase), let child = owned(readRecord(service, layout)) else { throw CreationMismatch() }
+        try requireServiceOrigin(service, files: layout, process: child)
+        try withDatabaseSocketPin(layout.socket(service), process: child) { pin in
+            var db = self
+            db.pinnedSocket = pin
+            try db.verifiedDatadir()
+            for schema in schemas {
+                let pattern = schema.replacingOccurrences(of: "_", with: "\\_")
+                let hex = pattern.utf8.map { String(format: "%02x", $0) }.joined()
+                let count = try db.databaseAdminQuery("""
+                    SELECT COUNT(*) FROM mysql.db WHERE User='_lws_db_admin' AND Host='localhost' AND BINARY Db=UNHEX('\(hex)');
+                    """)
+                guard count.ok, let grants = Int(count.text.trimmingCharacters(in: .whitespacesAndNewlines)) else { throw DatabaseAdminAccount.accessError }
+                if grants > 0 {
+                    let revoke = try db.databaseAdminQuery("REVOKE ALL PRIVILEGES ON `\(pattern)`.* FROM \(DatabaseAdminAccount.principal);")
+                    guard revoke.ok else { throw DatabaseAdminAccount.accessError }
+                }
+            }
         }
     }
 
@@ -358,14 +585,12 @@ struct Database {
                             sql: "DROP DATABASE IF EXISTS `\(schema)`; CREATE DATABASE `\(schema)`\(clause);",
                             timeout: 30)
         guard setup.ok else { throw LocalWebError(StoredMessage("database.cannot-create-database-restore")) }
-        var env = environment
-        env["MYSQL_PWD"] = password
         let migration = mysql80Defaults
             ? ["--init-command=SET SESSION character_set_collations = 'utf8mb3=utf8mb3_general_ci'"]
             : []
         let result = try checkedClient(settings.client, clientArguments(user: schema) + migration + [
             "--binary-mode", "--local-infile=0", "--skip-reconnect", "--batch", "--database=\(schema)",
-        ], environment: env, timeout: 180, inputFile: sql)
+        ], environment: environment, timeout: 180, password: password, inputFile: sql)
         guard result.ok else {
             let line = result.text.range(of: #"ERROR [0-9]+ \([A-Z0-9]+\)( at line [0-9]+)?"#,
                                          options: .regularExpression).map { String(result.text[$0]) }
@@ -373,8 +598,8 @@ struct Database {
         }
     }
 
-    private func clientArguments(user: String) -> [String] {
-        ["--no-defaults", "--protocol=socket", "--socket=\(layout.socket(service).path)", "--user=\(user)"]
+    private func clientArguments(user: String, socket: URL? = nil) -> [String] {
+        ["--no-defaults", "--protocol=socket", "--socket=\((socket ?? pinnedSocket ?? layout.socket(service)).path)", "--user=\(user)"]
     }
 
     func privateMode(_ url: URL) throws {

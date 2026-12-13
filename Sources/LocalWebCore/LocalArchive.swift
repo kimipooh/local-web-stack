@@ -52,6 +52,7 @@ extension LocalStack {
     private func archiveTarget(id: String) throws -> (LocalArchivePlan, GenerationStore, URL?) {
         let settings = try settings()
         let registry = try SiteRegistry(settings, allowSharedDatabase: true)
+        try registry.requireSupportedID(id)
         let index = registry.sites.firstIndex { $0.id == id }
         let row = index.map { registry.sites[$0] }
         let entry = try restoreEntry(id: id)
@@ -145,6 +146,7 @@ extension LocalStack {
 
     public func archiveLocalData(id: String, confirmedPlan: LocalArchivePlan? = nil, planToken: UUID? = nil) throws -> URL {
         try locked {
+            try requireDatabaseAdminReleased()
             let (review, store, pending) = try archiveTarget(id: id)
             var plan = review
             let confirmation = layout.state.appending(path: ".archive-plan-\(id).json")

@@ -4,6 +4,23 @@ import XCTest
 @testable import LocalWebCore
 
 final class SiteLifecycleTests: XCTestCase {
+    func testDeletionLeavesUnknownAdminWebUntouched() throws {
+        try withFixture { stack, settings in
+            try stack.createSite(id: "example", kind: .staticSite)
+            let runtime = Layout(root: stack.layout.run.appending(path: "db-admin"))
+            try directory(runtime.run, privateAccess: true)
+            let pid = runtime.pid("php-fpm")
+            try save("unconfirmed", to: pid)
+            try stack.deleteSite(id: "example")
+            XCTAssertTrue(try stack.readSites(settings).isEmpty)
+            XCTAssertEqual(try String(contentsOf: pid, encoding: .utf8), "unconfirmed")
+            XCTAssertTrue(try stack.deletionFiles().entries.isEmpty)
+            try encode(ServiceRecord(process: nil, transition: .starting), to: runtime.record("php-fpm"))
+            XCTAssertThrowsError(try stack.stopDatabaseAdmin())
+            XCTAssertEqual(try String(contentsOf: pid, encoding: .utf8), "unconfirmed")
+        }
+    }
+
     func testSiteWritesPreserveUnknownRegistrationFields() throws {
         try withFixture { stack, settings in
             try stack.addSite(id: "original", path: "original", kind: .php, php: "8.3", database: false)
@@ -158,6 +175,308 @@ final class SiteLifecycleTests: XCTestCase {
         }
     }
 
+    func testExistingWordPressFolderStaysByDefaultAndOnlySelectedFolderIsTrashed() throws {
+        try withFixture { stack, settings in
+            let folder = settings.htdocs.appending(path: "group/blog")
+            try directory(folder)
+            let marker = folder.appending(path: "wp-load.php")
+            try save("WordPress fixture", to: marker)
+            try stack.createSite(id: "other", kind: .php, database: true)
+            let other = try XCTUnwrap(stack.readSites(settings).first)
+            let otherFolder = settings.htdocs.appending(path: other.path)
+            let otherIdentity = try FolderIdentity(otherFolder)
+            let otherConnection = try XCTUnwrap(stack.siteDatabaseConnection(id: other.id))
+
+            for deleteFolder in [false, true] {
+                try stack.addSite(id: "demo", path: "group/blog", kind: .wordpress, php: "8.3", database: false)
+                XCTAssertNil(try stack.readSites(settings).last?.createdFolder)
+                let plan = try stack.siteDeletionPlan(id: "demo", deleteFolder: deleteFolder)
+                XCTAssertTrue(plan.isWordPress && plan.canTrashFolder)
+                XCTAssertEqual(plan.removes.contains { $0.contains(folder.path) }, deleteFolder)
+                let target = stack.layout.backups.appending(path: "trash-fixture")
+                let result = try stack.deleteSite(id: "demo", deleteFolder: deleteFolder, confirmedPlan: plan) { source in
+                    XCTAssertTrue(deleteFolder)
+                    XCTAssertEqual(source.path, folder.path)
+                    try fs.moveItem(at: source, to: target)
+                    return target
+                }
+                XCTAssertTrue(result?.contains(deleteFolder ? "ゴミ箱に移しました" : "元の場所に残しました") == true)
+                XCTAssertEqual(entryIsMissing(folder), deleteFolder)
+                XCTAssertEqual(try String(contentsOf: deleteFolder ? target.appending(path: marker.lastPathComponent) : marker,
+                                          encoding: .utf8), "WordPress fixture")
+                XCTAssertEqual(try stack.readSites(settings), [other])
+                XCTAssertEqual(try FolderIdentity(otherFolder), otherIdentity)
+                XCTAssertEqual(try stack.siteDatabaseConnection(id: other.id)?.password, otherConnection.password)
+                XCTAssertFalse(entryIsMissing(stack.layout.data.appending(path: "lw_other")))
+            }
+        }
+    }
+
+    func testWordPressNonRegularMarkersAndMissingFolderHaveDistinctReasons() throws {
+        try withFixture { stack, settings in
+            let folder = settings.htdocs.appending(path: "blog")
+            let site = Site(id: "demo", name: "Demo", path: "blog", kind: .wordpress, database: nil, php: "8.3")
+            let unrelated = settings.htdocs.appending(path: "not-a-wordpress-marker")
+            try save("fixture", to: unrelated)
+            for missing in [true, false] {
+                try encode([site], to: settings.sites)
+                if !missing {
+                    try directory(folder.appending(path: "wp-config.php"))
+                    try fs.createSymbolicLink(at: folder.appending(path: "wp-load.php"), withDestinationURL: unrelated)
+                }
+                let plan = try stack.siteDeletionPlan(id: "demo", deleteFolder: true)
+                XCTAssertTrue(plan.isWordPress)
+                XCTAssertFalse(plan.canTrashFolder)
+                let reason = missing ? "フォルダが存在しません" : "WordPress のフォルダと確認できません"
+                XCTAssertTrue(plan.keeps.contains { $0.contains(reason) })
+                let result = try stack.deleteSite(id: "demo", deleteFolder: true, confirmedPlan: plan) { _ in
+                    XCTFail("An ineligible folder was sent to the Trash")
+                    return nil
+                }
+                XCTAssertTrue(result?.contains(reason) == true)
+                XCTAssertTrue(try stack.readSites(settings).isEmpty)
+                XCTAssertEqual(entryIsMissing(folder), missing)
+            }
+        }
+    }
+
+    func testWordPressDeletionPlanRejectsInvalidRegistrationsInCoreAndCLI() throws {
+        let cli = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appending(path: "localweb")
+        XCTAssertTrue(fs.isExecutableFile(atPath: cli.path))
+        let invalidPaths = ["", ".", "..", "blog", "blog", "blog/child", "alias", "alias/child"]
+        let peerPaths: [String?] = [nil, nil, nil, "blog", "blog/child", "blog", nil, nil]
+        for (index, path) in invalidPaths.enumerated() {
+            try withFixture { stack, settings in
+                let actual = settings.htdocs.appending(path: "blog")
+                let child = actual.appending(path: "child")
+                try directory(child)
+                let marker = child.appending(path: "wp-config.php")
+                try save("fixture", to: marker)
+                let link = settings.htdocs.appending(path: "alias")
+                try fs.createSymbolicLink(at: link, withDestinationURL: actual)
+                let token = stack.layout.state.appending(path: ".delete-plan-demo.json")
+                if index.isMultiple(of: 2) {
+                    try encode([Site(id: "demo", name: "Demo", path: "blog", kind: .wordpress, database: nil, php: "8.3")],
+                               to: settings.sites)
+                    _ = try stack.siteDeletionPlan(id: "demo", remember: true)
+                }
+                let tokenBefore = try? Data(contentsOf: token)
+                let foldersBefore = try [settings.htdocs, actual, child].map(FolderIdentity.init)
+                let demo = Site(id: "demo", name: "Demo", path: path, kind: .wordpress, database: nil, php: "8.3")
+                let registrations = peerPaths[index].map {
+                    [demo, Site(id: "peer", name: "Peer", path: $0, kind: .staticSite, database: nil, php: nil)]
+                } ?? [demo]
+                try encode(registrations, to: settings.sites)
+                let registryBefore = try Data(contentsOf: settings.sites)
+                let stateBefore = Set(try fs.contentsOfDirectory(atPath: stack.layout.state.path))
+                let preferences = stack.layout.root.appending(path: "test-preferences.json")
+                let environment = commandEnvironment.merging(["LOCALWEB_PREFERENCES_FILE": preferences.path]) { _, value in value }
+                let expected: [String] = index < 3 ? ["htdocs"] : index < 6 ? ["demo", "peer"] : ["demo"]
+                for deleteFolder in [false, true] {
+                    var localizedErrors: [String] = []
+                    for language in ["ja", "en"] {
+                        try Localization.$languageOverride.withValue(language) {
+                            XCTAssertThrowsError(try stack.siteDeletionPlan(id: "demo", deleteFolder: deleteFolder)) { error in
+                                XCTAssertTrue(expected.allSatisfy { error.localizedDescription.contains($0) }, error.localizedDescription)
+                                localizedErrors.append(error.localizedDescription)
+                            }
+                        }
+                    }
+                    let args = ["--home", stack.layout.root.path, "site", "delete", "--id", "demo", "--dry-run"]
+                    let result = command(cli, args + (deleteFolder ? ["--delete-folder"] : []), environment: environment)
+                    XCTAssertEqual(result.code, 1, result.text)
+                    XCTAssertTrue(localizedErrors.contains { result.text.contains($0) }, result.text)
+                    XCTAssertEqual(try Data(contentsOf: settings.sites), registryBefore)
+                    XCTAssertEqual(try? Data(contentsOf: token), tokenBefore)
+                    XCTAssertEqual(Set(try fs.contentsOfDirectory(atPath: stack.layout.state.path)), stateBefore)
+                    XCTAssertEqual(try [settings.htdocs, actual, child].map(FolderIdentity.init), foldersBefore)
+                    XCTAssertEqual(try fs.destinationOfSymbolicLink(atPath: link.path), actual.path)
+                    XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "fixture")
+                }
+            }
+        }
+    }
+
+    func testWordPressOwnedFolderMayMoveWithoutMarkersAndOldPlanRequiresReview() throws {
+        try withFixture { stack, settings in
+            let folder = settings.htdocs.appending(path: "blog")
+            try directory(folder)
+            let site = Site(id: "demo", name: "Demo", path: "blog", kind: .wordpress, database: nil,
+                            php: "8.3", createdFolder: true, folderIdentity: try FolderIdentity(folder))
+            try encode([site], to: settings.sites)
+            let plan = try stack.siteDeletionPlan(id: "demo", deleteFolder: true)
+            XCTAssertTrue(plan.canTrashFolder)
+            var oldJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(plan)) as? [String: Any])
+            var conditions = try XCTUnwrap(oldJSON["conditions"] as? [String: Any])
+            XCTAssertNotNil(conditions.removeValue(forKey: "wordpressTrash"))
+            oldJSON["conditions"] = conditions
+            let old = try JSONDecoder().decode(SiteDeletionPlan.self, from: JSONSerialization.data(withJSONObject: oldJSON))
+            XCTAssertThrowsError(try stack.deleteSite(id: "demo", deleteFolder: true, confirmedPlan: old) { _ in
+                XCTFail("An old WordPress plan should require a fresh review")
+                return nil
+            }) { XCTAssertTrue($0.localizedDescription.contains("開き直し")) }
+            let target = stack.layout.backups.appending(path: "trash-fixture")
+            try stack.deleteSite(id: "demo", deleteFolder: true, confirmedPlan: plan) { source in
+                try fs.moveItem(at: source, to: target)
+                return target
+            }
+            XCTAssertTrue(entryIsMissing(folder))
+            XCTAssertEqual(try FolderIdentity(target), site.folderIdentity)
+        }
+    }
+
+    func testWordPressTrashFailureReportsRollbackAndAllowsRetry() throws {
+        try withFixture { stack, settings in
+            let setup = WordPressSetup(username: "admin", email: "admin@example.com", password: UUID().uuidString)
+            try stack.createSite(id: "blog", kind: .wordpress, php: "8.3", wordpress: setup)
+            var site = try XCTUnwrap(stack.readSites(settings).first)
+            site.createdFolder = nil
+            site.folderIdentity = nil
+            try encode([site], to: settings.sites)
+            let folder = settings.htdocs.appending(path: site.path)
+            let identity = try FolderIdentity(folder)
+            let store = GenerationStore(site: site, settings: settings, layout: stack.layout)
+            let generation = store.folder.appending(path: "fixture")
+            try directory(store.folder)
+            try save("saved history", to: generation)
+            for (language, reason, period, recovery) in [
+                ("ja", "ゴミ箱の試験エラー", "。", "サイトの登録は残っており、フォルダは元の場所にあります。エラーの原因を解消してから、サイトの削除をやり直せます。"),
+                ("en", "Trash test error", ".", " The site registration remains and the folder is in its original location. Resolve the error and try deleting the site again."),
+            ] {
+                for sourceEnding in ["", period, period + " "] {
+                    try Localization.$languageOverride.withValue(language) {
+                        let plan = try stack.siteDeletionPlan(id: site.id, deleteFolder: true)
+                        XCTAssertTrue(plan.canTrashFolder)
+                        XCTAssertTrue(plan.removes.contains { $0.contains("lw_blog") })
+                        XCTAssertTrue(plan.keeps.contains { $0.contains("backups/") })
+                        XCTAssertTrue(plan.keeps.contains { $0.contains("deleted-site-generations/") })
+                        XCTAssertThrowsError(try stack.deleteSite(id: site.id, deleteFolder: true, confirmedPlan: plan) { _ in
+                            throw LocalWebError(reason + sourceEnding)
+                        }) { error in
+                            XCTAssertEqual(error.localizedDescription, reason + period + recovery)
+                        }
+                    }
+                }
+            }
+            XCTAssertEqual(try stack.readSites(settings), [site])
+            XCTAssertEqual(try FolderIdentity(folder), identity)
+            XCTAssertEqual(try String(contentsOf: generation, encoding: .utf8), "saved history")
+            XCTAssertNotNil(try stack.siteDatabaseConnection(id: site.id))
+            XCTAssertFalse(entryIsMissing(stack.layout.data.appending(path: "lw_blog")))
+            XCTAssertFalse(entryIsMissing(stack.layout.data.appending(path: "lw_blog-user")))
+            XCTAssertEqual(try stack.interruptedDeletions(), [site.id])
+            let retry = try stack.siteDeletionPlan(id: site.id, deleteFolder: true)
+            let target = stack.layout.backups.appending(path: "trash-fixture")
+            try stack.deleteSite(id: site.id, deleteFolder: true, confirmedPlan: retry) { source in
+                try fs.moveItem(at: source, to: target)
+                return target
+            }
+            XCTAssertTrue(try stack.interruptedDeletions().isEmpty)
+            XCTAssertTrue(try stack.readSites(settings).isEmpty)
+            XCTAssertEqual(try FolderIdentity(target), identity)
+        }
+    }
+
+    func testResumedWordPressTrashFailureReportsWhatCompletedAndAllowsRetryOrDiscard() throws {
+        for discard in [false, true] {
+            try withFixture { stack, settings in
+                let folder = settings.htdocs.appending(path: "blog")
+                try directory(folder)
+                try save("fixture", to: folder.appending(path: "wp-config.php"))
+                try stack.addSite(id: "blog", path: "blog", kind: .wordpress, php: "8.3", database: false)
+                try stack.createSite(id: "other", kind: .staticSite)
+                let other = try XCTUnwrap(stack.readSites(settings).first { $0.id == "other" })
+                let otherFolder = settings.htdocs.appending(path: other.path)
+                let otherIdentity = try FolderIdentity(otherFolder)
+                let marker = otherFolder.appending(path: "marker.txt")
+                try save("other site", to: marker)
+                let identity = try FolderIdentity(folder)
+                let target = stack.layout.backups.appending(path: "trash-fixture")
+
+                let initial = try stack.siteDeletionPlan(id: "blog", deleteFolder: true)
+                XCTAssertThrowsError(try stack.deleteSite(id: "blog", deleteFolder: true, confirmedPlan: initial) { _ in
+                    throw LocalWebError("Initial trash failure")
+                })
+                XCTAssertTrue(try stack.readSites(settings).contains { $0.id == "blog" })
+                XCTAssertEqual(try stack.interruptedDeletions(), ["blog"])
+
+                for (language, reason, period, detail) in [
+                    ("ja", "ゴミ箱の試験エラー", "。", "サイトの登録は削除済みです。フォルダは元の場所に残っています。エラーの原因を解消してから「削除を完了」でやり直せます。フォルダを残す場合は「中断記録を破棄」を選んでください。"),
+                    ("en", "Trash test error", ".", " The site registration has been removed. The folder remains in its original location. Resolve the error and retry with Finish Deletion. To keep the folder, choose Discard Interruption Record."),
+                ] {
+                    for ending in ["", period, period + " "] {
+                        try Localization.$languageOverride.withValue(language) {
+                            let review = try stack.resumeDeletionPlan(id: "blog")
+                            let token = try XCTUnwrap(review.token)
+                            XCTAssertThrowsError(try stack.resumeDeletion(id: "blog", planToken: token) { source in
+                                XCTAssertEqual(source, folder)
+                                throw LocalWebError(reason + ending)
+                            }) { error in
+                                XCTAssertEqual(error.localizedDescription, reason + period + detail)
+                            }
+                        }
+                        XCTAssertEqual(try stack.readSites(settings), [other])
+                        XCTAssertEqual(try FolderIdentity(folder), identity)
+                        XCTAssertTrue(entryIsMissing(target))
+                        XCTAssertEqual(try stack.interruptedDeletions(), ["blog"])
+                    }
+                }
+
+                let review = try stack.resumeDeletionPlan(id: "blog")
+                let token = try XCTUnwrap(review.token)
+                if discard {
+                    try stack.discardDeletionRecord(id: "blog", planToken: token)
+                    XCTAssertEqual(try FolderIdentity(folder), identity)
+                    XCTAssertTrue(entryIsMissing(target))
+                } else {
+                    try stack.resumeDeletion(id: "blog", planToken: token) { source in
+                        try fs.moveItem(at: source, to: target)
+                        return target
+                    }
+                    XCTAssertTrue(entryIsMissing(folder))
+                    XCTAssertEqual(try FolderIdentity(target), identity)
+                }
+                XCTAssertTrue(try stack.interruptedDeletions().isEmpty)
+                XCTAssertEqual(try stack.readSites(settings), [other])
+                XCTAssertEqual(try FolderIdentity(otherFolder), otherIdentity)
+                XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "other site")
+            }
+        }
+    }
+
+    func testResumedWordPressTrashFailureReportsOnlyVerifiedState() throws {
+        for (registryReadable, folderRemains) in [(true, false), (false, true), (false, false)] {
+            try withFixture { stack, settings in
+                let folder = settings.htdocs.appending(path: "blog")
+                try directory(folder)
+                try save("fixture", to: folder.appending(path: "wp-config.php"))
+                try stack.addSite(id: "blog", path: "blog", kind: .wordpress, php: "8.3", database: false)
+                let plan = try stack.siteDeletionPlan(id: "blog", deleteFolder: true)
+                var interrupted = stack
+                interrupted.deletionCheckpoint = { if $0 == "before-trash" { throw DeletionInterruption() } }
+                XCTAssertThrowsError(try interrupted.deleteSite(id: "blog", deleteFolder: true, confirmedPlan: plan)) {
+                    XCTAssertTrue($0 is DeletionInterruption)
+                }
+
+                try Localization.$languageOverride.withValue("en") {
+                    XCTAssertThrowsError(try stack.resumeDeletion(id: "blog") { source in
+                        if !registryReadable { try save("invalid registry", to: settings.sites) }
+                        if !folderRemains {
+                            try fs.moveItem(at: source, to: stack.layout.backups.appending(path: "trash-fixture"))
+                        }
+                        throw LocalWebError("Trash test error.")
+                    }) { error in
+                        let message = error.localizedDescription
+                        XCTAssertTrue(message.hasPrefix("Trash test error."))
+                        XCTAssertEqual(message.contains("The site registration has been removed"), registryReadable)
+                        XCTAssertEqual(message.contains("The folder remains in its original location"), folderRemains)
+                        if !registryReadable && !folderRemains { XCTAssertEqual(message, "Trash test error.") }
+                    }
+                }
+            }
+        }
+    }
+
     func testWordPressConfigurationUsesLocalCredentialsAndPasswordStdin() throws {
         try withFixture { stack, settings in
             let setup = WordPressSetup(username: "admin", email: "admin@example.com", password: UUID().uuidString)
@@ -263,8 +582,10 @@ final class SiteLifecycleTests: XCTestCase {
             let otherConnection = try XCTUnwrap(stack.siteDatabaseConnection(id: "other"))
 
             XCTAssertThrowsError(try stack.deleteSite(id: "demo", deleteFolder: true) { _ in
-                throw LocalWebError("ゴミ箱の試験エラー")
-            })
+                throw LocalWebError("ゴミ箱の試験エラー。")
+            }) { error in
+                XCTAssertEqual(error.localizedDescription, "ゴミ箱の試験エラー。「中断した削除」から再開できます")
+            }
             XCTAssertEqual(try stack.readSites(settings).map(\.id), ["demo", "other"])
             XCTAssertNotNil(try stack.siteDatabaseConnection(id: "demo"))
             XCTAssertTrue(try store.state().unsaved)
@@ -402,8 +723,10 @@ final class SiteLifecycleTests: XCTestCase {
                 let bytes = try JSONSerialization.data(withJSONObject: rows)
                 try bytes.write(to: settings.sites, options: .atomic)
             }
-            XCTAssertThrowsError(try interrupted.deleteSite(id: "demo", deleteFolder: true) { _ in throw LocalWebError("ゴミ箱の試験エラー") }) { error in
-                XCTAssertTrue(error.localizedDescription.contains("復元未完了"))
+            XCTAssertThrowsError(try interrupted.deleteSite(id: "demo", deleteFolder: true) { _ in
+                throw LocalWebError("ゴミ箱の試験エラー。")
+            }) { error in
+                XCTAssertTrue(error.localizedDescription.hasPrefix("ゴミ箱の試験エラー。復元未完了"), error.localizedDescription)
                 XCTAssertTrue(error.localizedDescription.contains("再読後"))
             }
             XCTAssertEqual(try registrations(settings).first?["syncedField"] as? String, "arrived after rollback read")
@@ -736,8 +1059,8 @@ final class SiteLifecycleTests: XCTestCase {
         }
     }
 
-    func testMAMPWithoutDropInCompletesImport() throws {
-        try withFixture { stack, settings in
+    static func withMAMPImportFixture(_ body: (LocalStack, Settings, URL, MAMPSiteImportOperations) throws -> Void) throws {
+        try lifecycleFixture { stack, settings in
             let source = settings.sharedRoot.deletingLastPathComponent().appending(path: "source")
             try directory(source)
             let original = MAMPSiteImportTests.standardConfig(extra: "// define('WP_CONTENT_DIR', dynamic());")
@@ -746,7 +1069,7 @@ final class SiteLifecycleTests: XCTestCase {
             try fs.createSymbolicLink(atPath: source.appending(path: "wp-content").path, withDestinationPath: "content-target")
             let job = stack.layout.root.appending(path: "migration/mamp-test")
             try directory(job)
-            try executable(settings.brewPrefix.appending(path: "bin/wp"), #"""
+            try writeExecutable(settings.brewPrefix.appending(path: "bin/wp"), #"""
                 if [ "$5" = search-replace ]; then
                     for argument in "$@"; do
                         case "$argument" in
@@ -782,7 +1105,7 @@ final class SiteLifecycleTests: XCTestCase {
                 return CommandResult(code: 0, text: "200")
             }
             // The fixture emulates readiness and an unused schema before reading WordPress options.
-            try executable(settings.client, #"""
+            try writeExecutable(settings.client, #"""
                 sql="$(cat)"
                 case "$sql" in
                   'SELECT @@datadir;') echo "$HOME/mariadb/" ;;
@@ -798,6 +1121,13 @@ final class SiteLifecycleTests: XCTestCase {
                   *) exit 1 ;;
                 esac
                 """#)
+            try body(stack, settings, source, operations)
+            XCTAssertEqual(try String(contentsOf: source.appending(path: "wp-config.php"), encoding: .utf8), original)
+        }
+    }
+
+    func testMAMPWithoutDropInCompletesImport() throws {
+        try Self.withMAMPImportFixture { stack, settings, source, operations in
             let result = try stack.importMAMPSiteForTesting(folder: source, id: "demo", path: nil, name: nil,
                                                  php: "8.3", operations: operations)
             XCTAssertEqual(result.url.absoluteString, "http://localhost:28080/demo")
@@ -806,7 +1136,6 @@ final class SiteLifecycleTests: XCTestCase {
             XCTAssertFalse(entryIsMissing(settings.htdocs.appending(path: "demo/wp-config.php")))
             XCTAssertEqual(try fs.destinationOfSymbolicLink(atPath: settings.htdocs.appending(path: "demo/wp-content").path),
                            "content-target")
-            XCTAssertEqual(try String(contentsOf: source.appending(path: "wp-config.php"), encoding: .utf8), original)
         }
     }
 
@@ -941,6 +1270,9 @@ final class SiteLifecycleTests: XCTestCase {
             try stack.addSite(id: "other", path: "other", kind: .staticSite, php: nil, database: false)
             var initial = try registrations(settings)
             initial[0]["future"] = "preserved during import"
+            let legacy = LegacyDataFixture.registration("legacy-import", kind: "redmine")
+            let unknown = LegacyDataFixture.registration("future-import", kind: "future")
+            initial = [legacy] + initial + [unknown]
             try writeRegistrations(initial, settings)
             var stages: [MAMPSiteImportStage] = []
             let db = Database(settings: settings, layout: stack.layout)
@@ -954,14 +1286,14 @@ final class SiteLifecycleTests: XCTestCase {
                 compare: {
                     XCTAssertEqual($0, migration)
                     var rows = try self.registrations(settings)
-                    rows[0]["name"] = "Updated before registration"
+                    rows[1]["name"] = "Updated before registration"
                     try self.writeRegistrations(rows, settings)
                 },
                 importDB: { expected, job, previousData in
                     let id = expected.id
                     XCTAssertEqual(job, migration)
                     let site = try XCTUnwrap(stack.readSites(settings).first { $0.id == id })
-                    let retained = try XCTUnwrap(self.registrations(settings).first)
+                    let retained = try XCTUnwrap(self.registrations(settings).first { $0["id"] as? String == "other" })
                     XCTAssertEqual(retained["name"] as? String, "Updated before registration")
                     XCTAssertEqual(retained["future"] as? String, "preserved during import")
                     XCTAssertEqual(site.id, id)
@@ -985,8 +1317,8 @@ final class SiteLifecycleTests: XCTestCase {
                 },
                 start: { _ in
                     var rows = try self.registrations(settings)
-                    rows[0]["name"] = "Updated during rollback"
-                    rows[0]["future"] = "new field value"
+                    rows[1]["name"] = "Updated during rollback"
+                    rows[1]["future"] = "new field value"
                     rows.append(["id": "new", "path": "new", "name": "Added", "kind": "static", "future": ["new"]])
                     try self.writeRegistrations(rows, settings)
                     try save("added during import", to: empty.appending(path: "user-file"))
@@ -1004,11 +1336,17 @@ final class SiteLifecycleTests: XCTestCase {
                         .filter { $0.hasPrefix(".mamp-site-") }.isEmpty)
                 }
             }
+            for id in ["legacy-import", "future-import"] {
+                XCTAssertThrowsError(try stack.importMAMPSiteForTesting(folder: source, id: id, path: "existing", name: nil,
+                                                                        php: "8.3", operations: operations)) {
+                    XCTAssertTrue($0.localizedDescription.contains(id))
+                }
+            }
             try Localization.$languageOverride.withValue("en") {
                 XCTAssertThrowsError(try stack.importMAMPSiteForTesting(folder: source, id: "demo", path: "existing", name: nil,
                                                               php: "8.3", progress: observe,
                                                               operations: operations)) { error in
-                    XCTAssertTrue(error.localizedDescription.contains("Import failed at this step: Starting the site."))
+                    XCTAssertTrue(error.localizedDescription.contains("Failed step: Starting the site"))
                     XCTAssertTrue(error.localizedDescription.contains("起動の試験エラー"))
                     XCTAssertTrue(error.localizedDescription.contains(migration.path))
                     XCTAssertFalse(error.localizedDescription.contains("Cleanup failed"))
@@ -1016,10 +1354,12 @@ final class SiteLifecycleTests: XCTestCase {
             }
             XCTAssertEqual(stages, [.preflight, .dump, .compare, .copy, .configure, .register, .database, .start, .cleanup])
             let remaining = try registrations(settings)
-            XCTAssertEqual(remaining.compactMap { $0["id"] as? String }, ["other", "new"])
-            XCTAssertEqual(remaining[0]["name"] as? String, "Updated during rollback")
-            XCTAssertEqual(remaining[0]["future"] as? String, "new field value")
-            XCTAssertEqual(remaining[1]["future"] as? [String], ["new"])
+            XCTAssertEqual(remaining[0] as NSDictionary, legacy as NSDictionary)
+            XCTAssertEqual(remaining[2] as NSDictionary, unknown as NSDictionary)
+            XCTAssertEqual(remaining.compactMap { $0["id"] as? String }, ["legacy-import", "other", "future-import", "new"])
+            XCTAssertEqual(remaining[1]["name"] as? String, "Updated during rollback")
+            XCTAssertEqual(remaining[1]["future"] as? String, "new field value")
+            XCTAssertEqual(remaining[3]["future"] as? [String], ["new"])
             XCTAssertEqual(try String(contentsOf: empty.appending(path: "user-file"), encoding: .utf8),
                            "added during import")
             XCTAssertEqual(try stack.inode(empty), originalInode)
@@ -1740,6 +2080,130 @@ final class SiteLifecycleTests: XCTestCase {
     }
 
     #if DEBUG
+    func testWordPressTrashRechecksAfterReviewAndImmediatelyBeforeMoving() throws {
+        for atTrash in [false, true] {
+            for change in ["overlap", "link", "parent-link", "replacement", "missing-marker"] {
+                try withFixture { stack, settings in
+                    let parent = settings.htdocs.appending(path: "group")
+                    let folder = parent.appending(path: "blog")
+                    let marker = folder.appending(path: "wp-load.php")
+                    try directory(folder)
+                    try save("original", to: marker)
+                    try stack.addSite(id: "demo", path: "group/blog", kind: .wordpress, php: "8.3", database: false)
+                    let plan = try stack.siteDeletionPlan(id: "demo", deleteFolder: true)
+                    let relocated = settings.htdocs.appending(path: "relocated")
+                    @Sendable func changeFolder() throws {
+                        switch change {
+                        case "overlap":
+                            let peer = Site(id: "peer", name: "Peer", path: "group", kind: .staticSite, database: nil, php: nil)
+                            let current = try decode([Site].self, from: settings.sites)
+                            try encode(current + [peer], to: settings.sites)
+                        case "parent-link":
+                            try fs.moveItem(at: parent, to: relocated)
+                            try fs.createSymbolicLink(at: parent, withDestinationURL: relocated)
+                        case "link", "replacement":
+                            try fs.moveItem(at: folder, to: relocated)
+                            if change == "link" {
+                                try fs.createSymbolicLink(at: folder, withDestinationURL: relocated)
+                            } else {
+                                try directory(folder)
+                                try save("replacement", to: marker)
+                            }
+                        default:
+                            try fs.moveItem(at: marker, to: relocated)
+                        }
+                    }
+                    var deleting = stack
+                    if atTrash {
+                        deleting.deletionCheckpoint = { if $0 == "before-trash" { try changeFolder() } }
+                    } else {
+                        try changeFolder()
+                    }
+                    XCTAssertThrowsError(try deleting.deleteSite(id: "demo", deleteFolder: true, confirmedPlan: plan) { _ in
+                        XCTFail("A changed folder reached the Trash callback: \(change), at trash: \(atTrash)")
+                        return nil
+                    }) { error in
+                        let text = error.localizedDescription
+                        switch change {
+                        case "overlap":
+                            XCTAssertTrue(text.contains("peer") || text.contains("別の登録"), text)
+                        case "link", "parent-link":
+                            XCTAssertTrue(text.contains("シンボリックリンク"), text)
+                        case "replacement", "missing-marker":
+                            XCTAssertTrue(text.contains("変わりました") || text.contains("開き直し") || text.contains("WordPress のフォルダと確認できません"), text)
+                        default:
+                            XCTFail(text)
+                        }
+                    }
+                    XCTAssertFalse(entryIsMissing(folder))
+                    if change == "replacement" {
+                        XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "replacement")
+                    }
+                }
+            }
+        }
+    }
+
+    func testWordPressTrashResumesAcrossMoveAndOldJournalCannotMoveExistingFolder() throws {
+        for point in ["before-trash", "after-trash", "legacy-journal"] {
+            try withFixture { stack, settings in
+                let folder = settings.htdocs.appending(path: "blog")
+                try directory(folder)
+                try save("fixture", to: folder.appending(path: "wp-config.php"))
+                try stack.addSite(id: "demo", path: "blog", kind: .wordpress, php: "8.3", database: false)
+                let plan = try stack.siteDeletionPlan(id: "demo", deleteFolder: true)
+                let target = stack.layout.backups.appending(path: "trash-fixture")
+                var trashCalls = 0
+                func trash(_ folder: URL) throws -> URL? {
+                    trashCalls += 1
+                    try fs.moveItem(at: folder, to: target)
+                    return target
+                }
+                var interrupted = stack
+                interrupted.deletionCheckpoint = {
+                    if $0 == point || ($0 == "before-trash" && point == "legacy-journal") { throw DeletionInterruption() }
+                }
+                XCTAssertThrowsError(try interrupted.deleteSite(id: "demo", deleteFolder: true, confirmedPlan: plan, trash: trash)) {
+                    XCTAssertTrue($0 is DeletionInterruption)
+                }
+                if point == "legacy-journal" {
+                    let record = try XCTUnwrap(stack.deletionRecords().first)
+                    let file = record.file(stack.layout)
+                    var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+                    XCTAssertNotNil(json.removeValue(forKey: "wordpressTrashReviewed"))
+                    try JSONSerialization.data(withJSONObject: json).write(to: file, options: .atomic)
+                }
+                let review = try stack.resumeDeletionPlan(id: "demo")
+                try stack.resumeDeletion(id: "demo", planToken: XCTUnwrap(review.token), trash: trash)
+                XCTAssertEqual(trashCalls, point == "legacy-journal" ? 0 : 1)
+                XCTAssertEqual(entryIsMissing(folder), point != "legacy-journal")
+                XCTAssertTrue(try stack.interruptedDeletions().isEmpty)
+            }
+        }
+    }
+
+    func testWordPressTrashChecksPendingDeletionOfAnotherSite() throws {
+        try withFixture { stack, settings in
+            let folder = settings.htdocs.appending(path: "blog")
+            try directory(folder)
+            try save("fixture", to: folder.appending(path: "wp-load.php"))
+            try stack.addSite(id: "peer", path: "blog", kind: .wordpress, php: "8.3", database: false)
+            var interrupted = stack
+            interrupted.deletionCheckpoint = { if $0 == "before-trash" { throw DeletionInterruption() } }
+            XCTAssertThrowsError(try interrupted.deleteSite(id: "peer")) { XCTAssertTrue($0 is DeletionInterruption) }
+            try stack.addSite(id: "demo", path: "blog", kind: .wordpress, php: "8.3", database: false)
+            let plan = try stack.siteDeletionPlan(id: "demo", deleteFolder: true)
+            XCTAssertFalse(plan.canTrashFolder)
+            XCTAssertTrue(plan.keeps.contains { $0.contains("peer") && $0.contains("中断した削除") })
+            try stack.deleteSite(id: "demo", deleteFolder: true, confirmedPlan: plan) { _ in
+                XCTFail("An unfinished deletion also uses the folder")
+                return nil
+            }
+            XCTAssertFalse(entryIsMissing(folder))
+            XCTAssertEqual(try stack.interruptedDeletions(), ["peer"])
+        }
+    }
+
     func testTrashRollbackDoesNotRestoreIntoRecreatedRegistration() throws {
         try withFixture { stack, settings in
             try stack.createSite(id: "demo", kind: .staticSite)
@@ -2049,6 +2513,115 @@ final class SiteLifecycleTests: XCTestCase {
         }
     }
 
+    func testDatabaseProbeDistinguishesConnectionFailuresFromIdentityErrors() throws {
+        try withFixture { stack, settings in
+            let db = Database(settings: settings, layout: stack.layout)
+            for body in ["echo 'ERROR 2002 (HY000): Cannot connect' >&2; exit 1", "exec /bin/sleep 4"] {
+                try executable(settings.client, body)
+                XCTAssertThrowsError(try db.verifiedDatadir()) {
+                    XCTAssertTrue($0.localizedDescription.contains(stack.layout.log("mariadb").path))
+                    XCTAssertFalse($0.localizedDescription.contains("site resume-restore"))
+                }
+            }
+            for body in ["echo 'ERROR 1045 (28000): Access denied' >&2; exit 1", "echo invalid", "echo /other"] {
+                try executable(settings.client, body)
+                XCTAssertThrowsError(try db.verifiedDatadir()) {
+                    XCTAssertTrue($0.localizedDescription.contains("site resume-restore"))
+                    XCTAssertTrue($0.localizedDescription.contains(coreText(body == "echo /other"
+                        ? "database.running-mariadb-data-directory-does-not-match"
+                        : "database.cannot-identify-running-mariadb-data-directory")))
+                }
+            }
+            try save("{", to: stack.restoreFile)
+            try executable(settings.client, #"touch "$HOME/unexpected-probe""#)
+            XCTAssertThrowsError(try db.verifiedDatadir()) {
+                XCTAssertTrue($0.localizedDescription.contains("site interrupted-restores"))
+            }
+            XCTAssertTrue(entryIsMissing(stack.layout.root.appending(path: "unexpected-probe")))
+        }
+    }
+
+    func testStartRetriesRecordedServerThatIsNotAChild() throws {
+        try withFixture(shortPath: true) { stack, settings in
+            // The fixture records this test process. waitpid(getpid()) returns ECHILD.
+            XCTAssertEqual(waitpid(getpid(), nil, WNOHANG), -1)
+            XCTAssertEqual(errno, ECHILD)
+            try executable(settings.client, #"""
+                case "$(cat)" in
+                'SELECT @@datadir;')
+                    if [ ! -f "$HOME/ready" ]; then echo 'ERROR 2002 (HY000): starting' >&2; exit 1; fi
+                    echo "$HOME/mariadb/" ;;
+                'SELECT 1;') echo 1 ;;
+                *) exit 1 ;;
+                esac
+                """#)
+            let ready = stack.layout.root.appending(path: "ready")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 3) { try? save("", to: ready) }
+            var started: [String] = []
+            try stack.startDatabase(Database(settings: settings, layout: stack.layout), started: &started)
+            XCTAssertTrue(started.isEmpty)
+        }
+    }
+
+    func testDatabaseWaitRetriesOnlyUntilVerifiedOrTimedOut() throws {
+        try withFixture { stack, settings in
+            let db = Database(settings: settings, layout: stack.layout)
+            let child = try spawn("mariadb", executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["40"],
+                                  layout: stack.layout, environment: db.environment,
+                                  dataDirectory: FolderIdentity(db.dataDirectory))
+            defer {
+                _ = signalOwned(child, SIGTERM)
+                _ = waitpid(child.pid, nil, 0)
+            }
+            try executable(settings.client, #"""
+                [ "$(cat)" = 'SELECT @@datadir;' ] || { touch "$HOME/unexpected-query"; exit 1; }
+                [ -f "$HOME/accepting" ] || { echo 'ERROR 2002 (HY000): not ready' >&2; exit 1; }
+                echo "$HOME/mariadb/"
+                """#)
+            XCTAssertThrowsError(try stack.waitForDatabase(db, child: child, timeout: 0.5)) {
+                XCTAssertEqual(StoredMessage($0), StoredMessage("database.startup-timed-out", stack.layout.log("mariadb").path))
+            }
+            let accepting = stack.layout.root.appending(path: "accepting")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 9) { try? save("", to: accepting) }
+            XCTAssertNoThrow(try stack.waitForDatabase(db, child: child))
+            XCTAssertTrue(entryIsMissing(stack.layout.root.appending(path: "unexpected-query")))
+
+            let wrongExecutable = ProcessIdentity(pid: child.pid, start: child.start, executable: "/usr/bin/false")
+            try encode(ServiceRecord(process: wrongExecutable, transition: .starting, error: nil,
+                                     dataDirectory: FolderIdentity(db.dataDirectory)), to: stack.layout.record("mariadb"))
+            XCTAssertThrowsError(try stack.waitForDatabase(db, child: wrongExecutable, timeout: 1)) {
+                XCTAssertTrue($0.localizedDescription.contains(coreText("database.running-mariadb-data-directory-does-not-match")))
+            }
+
+            // A different recorded process must not be accepted even if the probe could return the right path.
+            try encode(ServiceRecord(process: identity(getpid()), transition: nil, error: nil,
+                                     dataDirectory: FolderIdentity(db.dataDirectory)), to: stack.layout.record("mariadb"))
+            XCTAssertThrowsError(try stack.waitForDatabase(db, child: child)) {
+                XCTAssertTrue($0.localizedDescription.contains(coreText("database.running-mariadb-data-directory-does-not-match")))
+            }
+        }
+    }
+
+    func testDatabaseExitingDuringStartupReportsItsLogImmediately() throws {
+        try withFixture(shortPath: true) { stack, settings in
+            try removeIfPresent(stack.layout.record("mariadb"))
+            // Exercise the server exit after a valid, unused data directory passes preflight.
+            for name in ["aria_log_control", "ibdata1", "mysql/global_priv.frm", "mysql/global_priv.MAI", "mysql/global_priv.MAD"] {
+                try save("fixture", to: stack.layout.data.appending(path: name))
+            }
+            try fs.createSymbolicLink(at: settings.maria.appending(path: "bin/mariadbd"),
+                                      withDestinationURL: URL(fileURLWithPath: "/usr/bin/false"))
+            var started: [String] = []
+            let begin = ContinuousClock.now
+            XCTAssertThrowsError(try stack.startDatabase(Database(settings: settings, layout: stack.layout),
+                                                          started: &started)) {
+                XCTAssertEqual(StoredMessage($0), StoredMessage("database.startup-process-exited", stack.layout.log("mariadb").path))
+            }
+            XCTAssertLessThan(begin.duration(to: .now), .seconds(5))
+            XCTAssertEqual(started, ["mariadb"])
+        }
+    }
+
     func testNormalPathWithReplacedDirectoryCannotReuseServer() throws {
         try withFixture { stack, settings in
             let path = stack.layout.record("mariadb")
@@ -2326,10 +2899,19 @@ final class SiteLifecycleTests: XCTestCase {
     }
     #endif
 
-    private func withFixture(_ test: (LocalStack, Settings) throws -> Void) throws {
-        let root = canonical(fs.temporaryDirectory).appending(path: UUID().uuidString)
+    private func withFixture(shortPath: Bool = false, _ test: (LocalStack, Settings) throws -> Void) throws {
+        try Self.lifecycleFixture(shortPath: shortPath, test)
+    }
+
+    private static func lifecycleFixture(shortPath: Bool = false, _ test: (LocalStack, Settings) throws -> Void) throws {
+        let root = shortPath ? try makeServiceTestDirectory() : canonical(fs.temporaryDirectory).appending(path: UUID().uuidString)
         defer { try? removeIfPresent(root) }
-        let stack = LocalStack(home: root.appending(path: "local"))
+        var stack = LocalStack(home: root.appending(path: "local"))
+        // This fixture represents schemas by files and the server by the XCTest process.
+        // Model revocation in that same database. Real socket and grant checks run in verify-db-admin.
+        stack.revokeNewSchemaGrants = { db, schema in
+            try removeIfPresent(db.layout.data.appending(path: schema + "-admin-grant"))
+        }
         let settings = Settings(sharedRoot: root.appending(path: "shared"), brewPrefix: root.appending(path: "brew"),
                                 sitePort: 28080, healthPort: 28079)
         for folder in [stack.layout.config, stack.layout.run, stack.layout.logs, stack.layout.data,
@@ -2344,15 +2926,15 @@ final class SiteLifecycleTests: XCTestCase {
                                  dataDirectory: FolderIdentity(stack.layout.data)),
                    to: stack.layout.record("mariadb"))
         let php = settings.formula("php@8.3")
-        try executable(php.appending(path: "sbin/php-fpm"), "printf 'PHP 8.3.99 (fpm-fcgi)\\n'")
-        try executable(php.appending(path: "bin/php"), #"""
+        try writeExecutable(php.appending(path: "sbin/php-fpm"), "printf 'PHP 8.3.99 (fpm-fcgi)\\n'")
+        try writeExecutable(php.appending(path: "bin/php"), #"""
             if [ "$1" = -n ] && [ "$2" = -l ]; then [ -f "$3" ]; exit; fi
             if [ "$1" = -n ]; then printf '8.3.99'; exit; fi
             [ "$1" = -d ] && [ "$2" = display_errors=stderr ] || exit 1
             shift 2
             exec "$@"
             """#)
-        try executable(settings.brewPrefix.appending(path: "bin/wp"), #"""
+        try writeExecutable(settings.brewPrefix.appending(path: "bin/wp"), #"""
             folder="$(printf '%s' "$1" | cut -c8-)"
             [ "$2" = --skip-packages ] || exit 1
             shift 2
@@ -2395,7 +2977,7 @@ final class SiteLifecycleTests: XCTestCase {
               *) exit 1 ;;
             esac
             """#)
-        try executable(settings.client, #"""
+        try writeExecutable(settings.client, #"""
             sql="$(cat)"
             schema="$(printf '%s\n' "$sql" | sed -n "s/.*SCHEMA_NAME = '\([^']*\)'.*/\1/p" | head -1)"
             case "$sql" in
@@ -2420,6 +3002,7 @@ final class SiteLifecycleTests: XCTestCase {
                 [ ! -f "$HOME/fail-restore" ] && touch "$HOME/mariadb/lw_demo" ;;
               *'FROM information_schema.SCHEMATA'*)
                 if [ -f "$HOME/mariadb/$schema" ]; then printf '1\n'; else printf '0\n'; fi ;;
+              *'FROM information_schema.VIEWS'*) exit 0 ;;
               *'FROM information_schema.TABLES'*) printf '0\n' ;;
               'CREATE DATABASE IF NOT EXISTS '*)
                 schema="$(printf '%s\n' "$sql" | sed -n 's/^CREATE DATABASE IF NOT EXISTS .\([a-z0-9_-]*\).;$/\1/p')"
@@ -2430,11 +3013,15 @@ final class SiteLifecycleTests: XCTestCase {
               *) exit 1 ;;
             esac
             """#)
-        try executable(settings.maria.appending(path: "bin/mariadb-dump"), "printf '%s\\n' '-- Dump completed'")
+        try writeExecutable(settings.maria.appending(path: "bin/mariadb-dump"), "printf '%s\\n' '-- Dump completed'")
         try test(stack, settings)
     }
 
     private func executable(_ url: URL, _ body: String) throws {
+        try Self.writeExecutable(url, body)
+    }
+
+    private static func writeExecutable(_ url: URL, _ body: String) throws {
         try directory(url.deletingLastPathComponent())
         try save("#!/bin/sh\n" + body + "\n", to: url)
         XCTAssertEqual(chmod(url.path, 0o700), 0)

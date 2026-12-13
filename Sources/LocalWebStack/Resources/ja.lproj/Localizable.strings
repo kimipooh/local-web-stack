@@ -25,7 +25,7 @@
 "dashboardModel.cannot-check-service-status" = "サービスの状態を取得できませんでした";
 "dashboardModel.cannot-load-dashboard-settings" = "ダッシュボードの設定を取得できませんでした";
 "dashboardModel.checking-deletion-record" = "削除記録を確認中";
-"dashboardModel.click-stop-when-you-can-take-sites" = "\n公開を止められる時点で「停止」を押してください。通常のデータ領域が元のものか確認し、再開したいサイトを選んで「起動」を押してください。";
+"dashboardModel.click-stop-when-you-can-take-sites" = "\n公開を止められる時点で「起動と停止」の「停止」または「停止してDBを保存」を押してください。通常のデータ領域が元のものか確認し、再開したいサイトを選んで「起動」を押してください。";
 "dashboardModel.created-site" = "サイトを作成しました（%1$@）";
 "dashboardModel.creating-site" = "サイトを作成中";
 "dashboardModel.deleted-site" = "サイトを削除しました（%1$@）";
@@ -48,6 +48,7 @@
 "dashboardModel.starting-site" = "サイトを起動中";
 "dashboardModel.stopping-saving-site" = "サイトを停止して保存中";
 "dashboardModel.stopping-services" = "サービスを停止中";
+"dashboardModel.stopping-site" = "サイトを停止中";
 "dashboardModel.switching-php" = "PHP を切り替え中";
 "dashboardModel.there-are-no-new-local-changes-save" = "新たに保存するローカル変更はありません";
 "dashboardModel.verifying-restoring-generation" = "世代を検証して復元中";
@@ -90,11 +91,14 @@
 "dashboardView.delete-site" = "サイトを削除…";
 "dashboardView.diagnostics" = "診断";
 "dashboardView.diagnostics-2" = "環境診断";
-"dashboardView.example-url-http-localhost" = "配信 URL の例  http://localhost:%1$@/";
+"dashboardView.document-root" = "ドキュメントルート";
+"dashboardView.access-url" = "アクセスURL";
+"dashboardView.open-folder" = "フォルダを開く";
+"dashboardView.open-browser" = "ブラウザで開く";
 "dashboardView.expanded" = "展開中";
 "dashboardView.finish-deletion" = "削除を完了";
 "dashboardView.health-check-port" = "ヘルスチェックのポート";
-"dashboardView.import-from-mamp" = "MAMP から取り込む…";
+"dashboardView.import-from-mamp" = "MAMP 取込…";
 "dashboardView.interrupted-deletion" = "中断した削除（%1$@）";
 "dashboardView.interrupted-deletion-2" = "中断した削除";
 "dashboardView.interrupted-restore" = "中断した復元（%1$@）";
@@ -141,9 +145,10 @@
 "dashboardView.startup-mode" = "起動方法";
 "dashboardView.static-site" = "静的サイト";
 "dashboardView.stop" = "停止";
-"dashboardView.stop-save" = "停止して保存";
+"dashboardView.stop-save" = "停止してDBを保存";
 "dashboardView.this-will-adopt-database" = "%1$@ の DB（%2$@）を引き継ぎます。%3$@";
 "dashboardView.this-will-finish-deleting-creation-id" = "%1$@ の削除を完了します。作成 ID: %2$@";
+"dashboardView.checking-page" = "ページの応答を確認中…";
 "dashboardView.unavailable" = "%1$@（利用不可）";
 "dashboardView.unset" = "未設定";
 "dashboardView.unverified" = "未確認";
@@ -202,6 +207,7 @@
 "sitePanels.items-delete" = "削除するもの";
 "sitePanels.items-keep" = "残すもの";
 "sitePanels.move-folder-trash-as-well" = "フォルダもゴミ箱へ移す";
+"sitePanels.move-wordpress-folder-to-trash" = "WordPress のフォルダもゴミ箱に移す";
 "sitePanels.no-connection-settings-exist-this-mac-start" = "この Mac の接続設定はまだありません。サイトを起動すると作成されます。";
 "sitePanels.password" = "パスワード";
 "sitePanels.path-relative-htdocs-defaults-site-id" = "htdocs からの相対パス（既定は ID）";
@@ -270,3 +276,72 @@
 "dashboardView.branch-start-unavailable" = "採用後にサイトを起動できませんでした。現在のサイト設定と状態を確認してください。";
 "dashboardView.branch-retry" = "同期完了後に「再確認」を押してください。履歴に選択が必要な場合は、もう一度世代を選んでください。";
 "presentation.adopted-branch" = "分岐あり（採用済み・次回保存で記録）";
+
+
+
+
+"dashboardModel.preparing-to-quit" = "終了を準備中…";
+"dashboardModel.preparing-database-save" = "DB の保存を準備中…";
+"dashboardModel.saving-before-quit" = "DB を保存中…";
+"dashboardModel.saving-site-before-quit" = "DB を保存中…（%1$@）";
+"dashboardView.regular-stack-controls" = "起動と停止";
+"dashboardView.services-web" = "Web";
+"dashboardView.services-database" = "データベース";
+"dashboardView.services-php" = "PHP";
+"dashboardView.services-scroll" = "スクロールしてほかのサービスを表示";
+"dashboardView.start-site" = "「%1$@」を起動";
+"dashboardView.reapply-site" = "「%1$@」の設定を再適用";
+
+"databaseAdmin.title" = "DB 管理";
+"databaseAdmin.php" = "DB 管理用 PHP";
+"databaseAdmin.open" = "phpMyAdmin を開く";
+"databaseAdmin.not-installed" = "未導入";
+"databaseAdmin.version-unknown" = "版を取得できません";
+"databaseAdmin.running" = "稼働中";
+"databaseAdmin.missing-series" = "%1$@（見つかりません）";
+"databaseAdmin.unavailable" = "互換状態を取得できません";
+"databaseAdmin.start-site" = "DB を使うサイトを起動してから、もう一度お試しください。";
+"databaseAdmin.install-php" = "Homebrew で PHP を導入し、「PHP を再検出」を押してください。";
+"databaseAdmin.retry" = "エラーを確認し、別の PHP 系列を選ぶか、原因を解消してから開き直してください。";
+"databaseAdmin.working" = "DB 管理を処理中…";
+"databaseAdmin.browser-failed" = "ブラウザーを開けませんでした。";
+"databaseAdmin.select-php" = "PHP 系列が未選択です";
+"databaseAdmin.check-status" = "状態を確認";
+"databaseAdmin.unchecked" = "未確認";
+"databaseAdmin.configured" = "設定済み";
+"databaseAdmin.unset" = "未設定";
+"databaseAdmin.account" = "管理専用アカウント";
+"databaseAdmin.setup-guidance" = "選択した接続先の MariaDB を起動し、「DB 管理の設定」でアカウントのパスワードを設定してください。";
+"databaseAdmin.login-user-name" = "ログインユーザー名";
+"databaseAdmin.settings" = "DB 管理の設定…";
+"databaseAdmin.unchecked-stopped" = "対象の MariaDB が停止中のため未確認";
+"databaseAdmin.unchecked-unresponsive" = "対象の MariaDB の応答を確認できないため未確認";
+"databaseAdmin.new-password" = "新しいパスワード";
+"databaseAdmin.confirm-password" = "新しいパスワード（確認）";
+"databaseAdmin.mismatch" = "2 つのパスワードが一致しません。";
+"databaseAdmin.set-password" = "パスワードを設定";
+"databaseAdmin.change-password" = "パスワードを変更";
+"databaseAdmin.password-saved" = "設定済みです。「接続情報」でユーザー名を確認し、phpMyAdmin を開いてそのユーザー名と新しいパスワードを入力してください。以前のログインは無効になります。";
+"databaseAdmin.setup-retry" = "対象と上記の原因を確認し、同じ接続先でパスワードを設定し直してください。";
+"databaseAdmin.stop" = "phpMyAdmin を終了";
+
+"databaseAdmin.last-checked" = "前回の確認: %1$@";
+"databaseAdmin.start-db" = "MariaDB を起動";
+"databaseAdmin.stop-db" = "MariaDB を停止";
+"databaseAdmin.check-first" = "「状態を確認」を押して、選択中の接続先の操作可否を確認してください。";
+"databaseAdmin.verified-running" = "稼働中（照合済み）";
+"databaseAdmin.auto-started" = "選択した MariaDB と phpMyAdmin の管理用 Web 環境を起動しました。";
+"databaseAdmin.web-closed" = "phpMyAdmin を終了しました。MariaDB の運転は継続します。";
+"dashboardView.save-error-log" = "保存エラーの詳細";
+"databaseAdmin.details" = "詳細…";
+"databaseAdmin.start-db-guidance" = "「MariaDB を起動」で選択中のデータベースだけを起動できます。";
+"databaseAdmin.login-failed-guidance" = "ログインできない場合は、表示中の接続先とユーザー名を確かめてパスワードを入力し直してください。必要に応じてパスワードを設定し直せます。";
+
+"dashboardView.services-websites" = "Webサイト用";
+"dashboardView.service-title" = "%1$@（%2$@）";
+"dashboardView.result-log" = "操作結果";
+"dashboardView.reload-sites" = "再読込";
+"dashboardModel.reloading-sites" = "サイト一覧を再読み込み中";
+"dashboardPanels.needed-for-db-admin" = "DB 管理に必要";
+"databaseAdmin.none" = "なし";
+"databaseAdmin.password-help" = "パスワードはこの Mac で使います。忘れた場合はここで再設定してください。";

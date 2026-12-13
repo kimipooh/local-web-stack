@@ -18,6 +18,7 @@ class ReleaseSymbolsTests(unittest.TestCase):
                 self.assertTrue(binary.is_file(), str(binary))
                 symbols = subprocess.check_output(["nm", str(binary)])
                 names = subprocess.check_output(["swift", "demangle"], input=symbols)
-                for hook in (b"beforeWrite", b"beforeRollbackWrite", b"deletionCheckpoint", b"DeletionInterruption",
-                             b"importMAMPSiteForTesting"):
+                for hook in (b"beforeWrite", b"beforeSwap", b"beforeRollback", b"beforeRollbackWrite", b"deletionCheckpoint", b"DeletionInterruption",
+                             b"importMAMPSiteForTesting", b"adminWebProcessCheck", b"beforeGenerationRetirement",
+                             b"afterGenerationRetirement", b"adminWebDirectoriesCreated"):
                     self.assertFalse(hook in names, hook.decode())

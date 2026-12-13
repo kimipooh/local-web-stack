@@ -4,6 +4,15 @@ import XCTest
 @testable import LocalWebStack
 
 final class PresentationTests: XCTestCase {
+    func testStopLabelsInBothLanguages() {
+        for (language, stop, save) in [("ja", "停止", "停止してDBを保存"), ("en", "Stop", "Stop and Save Database")] {
+            Localization.$languageOverride.withValue(language) {
+                XCTAssertEqual(LaunchPresentation.stop(savesDatabase: false), stop)
+                XCTAssertEqual(LaunchPresentation.stop(savesDatabase: true), save)
+            }
+        }
+    }
+
     @MainActor
     func testApplicationMenuSettingsInBothLanguages() {
         for (language, about, settings, quit) in [
@@ -73,25 +82,39 @@ final class PresentationTests: XCTestCase {
 
     func testQuitWaitsForSaveAndCanCancelRetryOrConfirmDiscard() {
         var state = QuitState.idle
+        XCTAssertEqual(state.terminationRequest, .begin)
         XCTAssertTrue(state.request())
-        XCTAssertEqual(state, .saving)
+        XCTAssertEqual(state, .preparing)
+        XCTAssertEqual(state.progressLabel, appText("dashboardModel.preparing-to-quit"))
         XCTAssertFalse(state.request())
+        XCTAssertEqual(state.terminationRequest, .waitForReply)
+        state.show(.saving("Demo PHP"))
+        XCTAssertEqual(state.progressLabel, appText("dashboardModel.saving-before-quit"))
         state.fail()
         XCTAssertEqual(state, .failed)
+        XCTAssertEqual(state.terminationRequest, .waitForReply)
+        XCTAssertNil(state.progressLabel)
         state.retry()
-        XCTAssertEqual(state, .saving)
+        XCTAssertEqual(state, .preparing)
+        state.show(.stopping)
+        XCTAssertEqual(state.progressLabel, appText("dashboardModel.stopping-services"))
         state.fail()
         state.confirmDiscard()
         XCTAssertEqual(state, .confirmingDiscard)
         state.cancel()
         XCTAssertEqual(state, .idle)
+        XCTAssertEqual(state.terminationRequest, .begin)
         XCTAssertTrue(state.request())
         state.fail()
         state.confirmDiscard()
         state.discard()
         XCTAssertEqual(state, .stopping)
+        state.showingSaveReport()
+        XCTAssertEqual(state.terminationRequest, .waitForReply)
+        XCTAssertNil(state.progressLabel)
         state.finish()
         XCTAssertEqual(state, .finished)
+        XCTAssertEqual(state.terminationRequest, .terminate)
         XCTAssertFalse(state.request())
     }
 

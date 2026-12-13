@@ -46,7 +46,7 @@ struct HelpWebView: NSViewRepresentable {
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
-        webView.loadFileURL(document, allowingReadAccessTo: document)
+        webView.loadFileURL(document, allowingReadAccessTo: document.deletingLastPathComponent())
         return webView
     }
 

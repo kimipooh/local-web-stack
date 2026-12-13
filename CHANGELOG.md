@@ -1,5 +1,26 @@
 # 変更履歴
 
+## 1.2.0 (2026-12-13)
+
+1.0.0 からの変更点 / Changes since 1.0.0
+
+- 同梱 CLI の `site-backup` で、サイトのファイル、登録情報、使用している DB をまとめて保存できます。`create --output FILE` は保管庫に世代を残し、ファイルにも書き出します。ファイルは別の Mac でも新規サイトとして取り込めます。既存サイトの復元には元の Mac で保管庫の世代を使います。[バックアップガイド](docs/ja/backup.md)を参照してください。 / The bundled `site-backup` command saves site files, registration details and the site database, if any. Use `create --output FILE` to keep a vault generation and export a file. Import the file as a new site on this Mac or another Mac. Restore an existing site from a vault generation on the original Mac. See the [backup guide](docs/en/backup.md).
+- 静的サイトと DB なしで登録した PHP サイトの起動時に MariaDB を起動しないようにしました。 / Static sites and PHP sites registered without a database no longer start MariaDB.
+- Apache、MariaDB、PHP-FPM の各系列の状態を起動・停止の途中から個別に表示します。処理中はタイルに進捗インジケータが表示されます。タイルを選ぶとバージョン、エラー、ログを確認できます。 / The dashboard updates Apache, MariaDB and each PHP-FPM series individually during startup and shutdown. A spinner marks work in progress. Select a tile for version details, errors and logs.
+- サイトの選択、作成、取り込みに合わせて起動方法が「サイト」に切り替わり、起動ボタンにサイト名が表示されます。サイト一覧と詳細に画面の約半分を確保し、操作結果の全文を「詳細」で読めるようにしました。 / Selecting, creating or importing a site switches Startup Mode to Site and names the site on the start button. The list and site details occupy about half the dashboard. Open Details to read the full operation result.
+- 「Apache のみ」「Apache＋PHP」では、ドキュメントルートとアクセスURLを表示します。停止中でも Finder でフォルダを開けます。配信中はブラウザでも開けます。起動ボタンは「起動」と表示します。 / Apache Only and Apache + PHP show the document root and access URL. Open the folder in Finder at any time or open the URL in a browser while it is served. The start button is labeled “Start”.
+- 「起動と停止」とサイト詳細の停止ボタンは、保存対象の DB があれば「停止してDBを保存」、なければ「停止」と表示します。一括停止では、停止済みサイトの未保存・保留・保存失敗の DB も対象です。 / The stop button under Start and Stop and in site details reads “Stop and Save Database” when there is a database to save and “Stop” otherwise. Stopping all sites includes stopped sites with unsaved changes, a pending save, or a previous save failure.
+- 「起動と停止」の隣に「DB 管理」を追加しました。MariaDB と phpMyAdmin を個別に操作でき、確認時刻、使用元、操作できない理由を確認できます。GUI と CLI のどちらで起動しても、もう一方から停止できます。 / DB Administration beside Start and Stop offers separate controls for MariaDB and phpMyAdmin. It shows the last check time, active users and reasons for unavailable actions. Start either service in the app or CLI and stop it from the other.
+- 「設定」の「DB 管理」で管理ユーザー `_lws_db_admin` のパスワードと PHP 系列を設定できます。管理対象は登録サイトの DB に限られます。設定記録と稼働中の DB での確認結果を区別し、phpMyAdmin には localhost のポート 40000–40799 を自動選択します。 / Set the password for `_lws_db_admin` and select PHP in DB Administration settings. The account is limited to registered site databases. The app distinguishes saved setup records from live account verification and selects a localhost port from 40000–40799 for phpMyAdmin.
+- CLI に `db-admin status|info|set-password|php|open|stop|db-status|db-start|db-stop` を追加しました。 / Added `db-admin status|info|set-password|php|open|stop|db-status|db-start|db-stop` to the CLI.
+- phpMyAdmin の設定が書き換わり、MariaDB の利用状況を確認できない場合は、DB の復元と停止を保留します。 / Database restores and shutdown are blocked when changes to the phpMyAdmin configuration prevent verification of MariaDB usage.
+- 共有登録の同期競合時に他の変更を保持し、所有者や形式を確認できないバックアップや管理用 Web サービスの記録を保護します。再起動やボリュームの再マウント後も同じサイトフォルダの所有を確認できます。 / Concurrent changes to shared registrations are preserved. Backups and administration web records with uncertain ownership or format are protected. Site folder ownership checks now survive restarts and volume remounts.
+- WordPress サイトの削除時に、利用者が指定した既存フォルダも、安全条件を満たせばゴミ箱に移せます。初期値はオフで、オンにすると対象の絶対パスを表示します。削除を再開して移動に失敗した場合は、確認できた登録とフォルダの状態を表示し、再試行または中断記録の破棄を案内します。 / When deleting a WordPress site, you can also move a verified existing folder to the Trash. The checkbox starts unchecked and shows the absolute path when selected. If the move fails during a resumed deletion, the error reports the verified state of the registration and folder and explains how to retry or discard the interruption record.
+- MariaDB の起動が遅いときは最大 60 秒、データ領域の確認を待ちます。応答待ちの時間切れや起動中の終了時は、MariaDB のログの場所を表示します。 / A slow MariaDB startup now waits up to 60 seconds for data directory verification. If MariaDB times out or exits during startup, the message shows where to find its log.
+- ファイル数の多いサイトを登録していると「サービスの状態確認がタイムアウトしました」と表示され、サービスの状態が「取得失敗」になる問題を修正しました。状態確認ではサイトフォルダを走査しません。`.htaccess` は起動・公開のときに確認し、その結果を表示します。応答に時間がかかるページはバックグラウンドで確認し、結果が出るまで「ページの応答を確認中…」と表示します。 / Fixed service status timing out and showing every service as “Check failed” when registered sites contain many files. Status checks no longer scan site folders. `.htaccess` is checked when a site starts or is published, and the dashboard shows the recorded result. Slow pages are checked in the background and show “Checking page response…” until the result arrives.
+- 「必要なソフトを確認…」で、開発版の Homebrew（例: `7.0.19-43-ge88a432`）が「取得できません」と表示される問題を修正しました。更新候補とはリリース番号で比較します。バージョンを読み取れない場合は「導入済み（バージョン不明）」と表示します。 / Fixed Software Check reporting Homebrew development versions (for example `7.0.19-43-ge88a432`) as unavailable. Update candidates are compared by release number. Installed copies with unrecognized version output are shown as “Installed (version unknown)”.
+- 終了操作の直後に画面上部へ「終了を準備中…」または「DB の保存を準備中…」を表示し、保存開始後は対象サイトと進捗を表示します。ヘルプなどのシートを表示中でも終了操作を受け付け、シートを閉じて終了処理を進めます。 / A banner appears immediately on quit and shows progress and the target site when saving begins. Quit also works while a sheet such as Help is open. The app closes the sheet and continues quitting.
+
 ## 1.0.0
 
 - 共有ダンプは有効化後の発行時に既定 7 世代、各 Mac の通常の復元前バックアップは世代の保存記録の確定後と復元ジャーナルの確定・削除後に既定 2 件を目安に、サイトごとに自動整理します。全 Mac の更新と同期を確認してから共有側の整理を有効にします。同期途中や分岐などで延期した場合は次の発行で再試行します。設定で保持件数、直近の結果、延期理由を確認し、手動でも整理できます。
@@ -42,7 +63,7 @@
 ## 0.9.0
 
 - 共有フォルダを利用したアプリ内アップデート機能を削除しました。
-- 0.8.x 以前からは、アプリを終了して新しい ZIP を展開し、アプリを手動で入れ替えます。ローカル root とデータ保存フォルダを引き継ぎます。[ZIP でアプリを入れ替える](README.ja.md#zip-でアプリを入れ替える)
+- 0.8.x 以前からは、アプリを終了して新しい ZIP を展開し、アプリを手動で入れ替えます。ローカル root とデータ保存フォルダを引き継ぎます。[ZIP でアプリを入れ替える](docs/ja/setup.md#アプリの入れ替え)
 - README にソースからのビルド手順を追加し、同梱の日英ヘルプ、インストール手順、開発ガイドを 0.9.0 の操作に合わせました。
 
 ## 0.8.0

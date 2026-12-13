@@ -33,6 +33,9 @@
 "database.local-database-or-account-same-name-already" = "A local database or account with the same name already exists (%1$@)";
 "database.mariadb-data-directory-contains-unrecognized-files" = "The MariaDB data directory contains unrecognized files";
 "database.mariadb-dump-failed-exit-code" = "MariaDB dump failed (exit code %1$@)";
+"database.mariadb-not-responding" = "MariaDB did not respond. Wait a moment and retry. Check the MariaDB log at %1$@.";
+"database.startup-process-exited" = "MariaDB exited during startup. Check the MariaDB log at %1$@ and retry startup.";
+"database.startup-timed-out" = "MariaDB did not become responsive before the startup deadline. Check the MariaDB log at %1$@ and retry startup.";
 "database.mariadb-stopped" = "MariaDB is stopped";
 "database.none-no-database-existed-before-deletion" = "None (no database existed before deletion)";
 "database.restart-mariadb-because-its-startup-data-directory" = "Restart MariaDB because its startup data directory could not be verified.";
@@ -66,6 +69,10 @@
 "deletionRecovery.resume-from-interrupted-deletion" = ". Resume from Interrupted Deletion";
 "deletionRecovery.site-creation-id-path-or-database-name" = "Site, creation ID, path, or database name does not match the deletion record";
 "deletionRecovery.site-folder-changed" = "The site folder changed";
+"deletionRecovery.trash-failed-registration-and-folder-restored" = ". The site registration remains and the folder is in its original location. Resolve the error and try deleting the site again.";
+"deletionRecovery.trash-retry-registration-removed" = ". The site registration has been removed";
+"deletionRecovery.trash-retry-folder-remains" = ". The folder remains in its original location";
+"deletionRecovery.trash-retry-options" = ". Resolve the error and retry with Finish Deletion. To keep the folder, choose Discard Interruption Record.";
 "discovery.active-developer-directory" = "Active developer directory: %1$@";
 "discovery.apache-port" = "Apache port";
 "discovery.app" = "  App: %1$@";
@@ -117,6 +124,7 @@
 "generations.there-are-unsaved-local-changes" = "There are unsaved local changes";
 "health.another-file-exists-at-socket-path" = "Another file exists at the socket path: %1$@";
 "health.cannot-check-port" = "Couldn’t check port %1$@: %2$@";
+"health.listen-address-unavailable" = "IP address %1$@ is not assigned to this Mac. The network connection or IP address may have changed.";
 "health.health-check-response-too-large" = "The health check response is too large";
 "health.health-check-timed-out" = "The health check timed out";
 "health.port-use" = "Port in use: %1$@%2$@";
@@ -269,10 +277,12 @@
 "model.creation-id-does-not-match-or-origin" = "The creation ID does not match, or the origin of the local database, state, or pending dump could not be verified. Archive the local data. If the data came from an older version and has no shared generation, you can review and explicitly adopt it";
 "model.duplicate-database-name" = "Duplicate database name (%1$@)";
 "model.invalid-site-definition" = "Invalid site definition (%1$@)";
+"model.invalid-site-folder-path" = "Invalid site definition (%1$@). The path “%2$@” must name a folder or file inside htdocs.";
 "model.saved-multisite-domain-localhost-does-not-match" = "The saved multisite domain localhost:%1$@ does not match the current site port %2$@";
 "model.site-id-or-path-duplicated-or-one" = "A site ID or path is duplicated, or one site path contains another (%1$@)";
+"model.site-path-overlaps-another-site" = "The path “%2$@” for site “%1$@” is the same as, contains, or is inside the path for site “%3$@”.";
 "model.site-root-cannot-be-symbolic-link" = "The site root cannot be a symbolic link (%1$@)";
-"model.some-sites-are-published-use-stop-save" = "Some sites are published. Use Stop and Save on these sites before starting htdocs: %1$@.";
+"model.some-sites-are-published-use-stop-save" = "Some sites are published. Before starting htdocs, open the details for each published site and click Stop for sites without a database or Stop and Save Database for sites with one. Sites: %1$@.";
 "model.trash" = "Trash";
 "operationPlan.plan-changed-reopen-plan" = "The plan changed. Reopen the plan";
 "schemaComparison.cannot-retrieve-table-row-count-or-definition" = "Couldn’t retrieve the table row count or definition (%1$@)";
@@ -315,6 +325,17 @@
 "siteLifecycle.site-registration" = "Site registration (%1$@)";
 "siteLifecycle.stop-publishing-htdocs-before-creating-wordpress-site" = "Stop publishing htdocs before creating a WordPress site";
 "siteLifecycle.stop-restart-htdocs-mode-remove-access-restrictions" = "Stop and restart htdocs mode to remove access restrictions for the deleted site.";
+"siteLifecycle.wordpress-folder-kept" = "The WordPress folder was kept.";
+"siteLifecycle.wordpress-folder-missing" = "The folder does not exist";
+"siteLifecycle.wordpress-folder-not-directory" = "The path could not be verified as a directory";
+"siteLifecycle.wordpress-folder-not-trashed-reason" = "The WordPress folder was not moved to the Trash: %1$@.";
+"siteLifecycle.wordpress-folder-outside-htdocs" = "Select a folder inside htdocs";
+"siteLifecycle.wordpress-folder-overlapping-deletion" = "The folder overlaps the unfinished deletion for site “%1$@”";
+"siteLifecycle.wordpress-folder-overlapping-site" = "The folder is the same as, contains, or is inside the folder for site “%1$@”";
+"siteLifecycle.wordpress-folder-select-checkbox" = "Select the checkbox to move it to the Trash";
+"siteLifecycle.wordpress-folder-symbolic-link" = "The path includes a symbolic link";
+"siteLifecycle.wordpress-folder-trashed" = "The WordPress folder was moved to the Trash.";
+"siteLifecycle.wordpress-folder-unverified" = "Could not verify a WordPress folder. A regular wp-config.php or wp-load.php file is required directly inside it";
 "siteRegistry.cannot-find-requested-site-registration" = "Couldn’t find the requested site registration (%1$@)";
 "siteRegistry.cannot-initialize-sites-json" = "Couldn’t initialize sites.json";
 "siteRegistry.cannot-read-site-registry" = "Couldn’t read the site registry";
@@ -327,6 +348,7 @@
 "siteRegistry.site-registration-not-found" = "Site registration not found (%1$@)";
 "siteRegistry.sites-json-missing-from-data-folder-already" = "sites.json is missing from a data folder already in use. Wait for it to sync or restore the registry (%1$@)";
 "softwareCheck.selected-apache-php-mode" = "Selected in Apache + PHP mode";
+"softwareCheck.installed-unknown-version" = "Installed (version unknown)";
 "softwareCheck.unavailable" = "Unavailable";
 "softwareCheck.used-by" = "Used by %1$@";
 "softwareCheck.used-install-manage-apache-mariadb-php" = "Used to install and manage Apache, MariaDB, and PHP";
@@ -419,6 +441,7 @@
 "stack.start-mariadb" = "Start MariaDB";
 "stack.static-sites-don-t-support-php-or" = "Static sites don’t support PHP or databases";
 "stack.stop-apache-before-migrating" = "Stop Apache before migrating";
+"stack.legacy-redmine-port" = "Port %1$@ is reserved by settings from an earlier version. Choose another port.";
 "stack.stop-published-sites-before-changing-ports" = "Stop published sites before changing ports";
 "stack.stop-services-this-mac-before-switching-data" = "Stop services on this Mac before switching data folders";
 "stack.tables-or-row-counts-differ-check-schema" = "Tables or row counts differ for %1$@. Check SCHEMA.md";
@@ -498,7 +521,6 @@
 "cli.interrupted-restore" = "Interrupted restore: %1$@";
 "cli.invalid-option" = "Invalid option or missing value";
 "cli.keep-items" = "Items to keep";
-"cli.kind-values" = "Use static, php, or wordpress for --kind";
 "cli.logs-usage" = "Use logs <service>";
 "cli.migrate-usage" = "Use migrate mamp-site | mamp-inspect | mamp-dump | mamp-compare | mamp-import";
 "cli.migration-job" = "Migration job: %1$@";
@@ -574,6 +596,7 @@
 "stack.stale-unchanged" = "%1$@ (%2$@): A newer shared generation is available. The local DB is unchanged and did not need saving.";
 "stack.stale-protected" = "%1$@ (%2$@) was not saved to shared storage. %3$@ Local backup: %4$@";
 
+"generations.shared-lock-unavailable" = "Could not lock the shared generation directory. Retry after synchronization or the other save finishes.";
 "generations.stale-upload" = "Old temporary upload (%1$@) blocks cleanup only.";
 
 "retention.removed" = "%1$@ cleanup removed %2$@ shared dumps and %3$@ local backups.";
@@ -581,3 +604,161 @@
 "retention.changed" = "History, settings or cleanup candidates changed during cleanup.";
 "retention.record-failed" = "Could not record cleanup status: %1$@";
 "retention.shared-off" = "Shared cleanup is off until all Macs are confirmed updated.";
+
+"operation.cleanup-also-failed" = "%1$@\nCleanup also failed. %2$@";
+
+
+
+
+
+"softwareCheck.apache-module-verified" = "Included with Apache (verified)";
+
+"dbAdmin.compatibility.requirementsUnavailable" = "Requirements unavailable";
+"dbAdmin.compatibility.incompatible" = "Requirements not met";
+"dbAdmin.compatibility.untested" = "Untested";
+"dbAdmin.compatibility.verified" = "Verified";
+"dbAdmin.compatibility.startupError" = "Startup error";
+"dbAdmin.server.shared" = "MariaDB";
+"dbAdmin.block.databaseStopped" = "The target database is not running.";
+"dbAdmin.block.distributionMissing" = "phpMyAdmin is not installed.";
+"dbAdmin.block.requirementsUnavailable" = "Could not determine the phpMyAdmin version or its PHP requirements.";
+"dbAdmin.block.phpMissing" = "The selected PHP could not be found. DB administration requires PHP-FPM.";
+"dbAdmin.block.incompatible" = "The selected PHP does not meet phpMyAdmin’s requirements.";
+"dbAdmin.next.databaseStopped" = "Start MariaDB for the selected target.";
+"dbAdmin.next.distributionMissing" = "Install phpMyAdmin with Homebrew.";
+"dbAdmin.next.requirementsUnavailable" = "Check the installed phpMyAdmin distribution.";
+"dbAdmin.next.phpMissing" = "Select an available PHP series for DB administration.";
+"dbAdmin.next.incompatible" = "Review PHP compatibility and choose a series that meets the requirements.";
+"dbAdmin.invalid-configuration" = "Could not validate the DB administration configuration for %1$@.";
+"dbAdmin.login-not-ready" = "The phpMyAdmin login page did not respond. Check the logs in %1$@.";
+"dbAdmin.shutdown-unverified" = "Could not confirm that the DB administration %1$@ process stopped.";
+"dbAdmin.php-inspection-failed" = "Could not inspect the PHP-FPM version or extensions.";
+"dbAdmin.extension-missing" = "PHP extension %1$@ is missing.";
+"dbAdmin.php-required" = "Required PHP version constraint: %1$@.";
+"cli.db-admin.usage" = "Use localweb db-admin <status|info|set-password|php|open|stop>.";
+"cli.db-admin.running" = "running";
+"cli.db-admin.stopped" = "stopped";
+"cli.db-admin.unknown" = "version unknown";
+"cli.db-admin.missing" = "not installed";
+"cli.db-admin.selected-php" = "DB administration PHP %1$@";
+"cli.db-admin.accounts" = "Login accounts %1$@";
+"cli.db-admin.instance" = "DB administration instance %1$@ (%2$@)";
+"dbAdmin.block.unset" = "The database administration account is not configured on this instance.";
+"dbAdmin.next.unset" = "Start MariaDB for this target and set the account password with db-admin set-password --target <target>.";
+"dbAdmin.block.databaseUnresponsive" = "The running database could not be reached or its ownership verified.";
+"dbAdmin.next.databaseUnresponsive" = "Check the MariaDB log for this instance, wait and retry.";
+"dbAdmin.password-format" = "Use 8–128 characters without control characters or line breaks.";
+"dbAdmin.socket-admin-required" = "Check that the local OS account can administer this MariaDB through its socket and grant schema privileges. Then retry password setup.";
+"dbAdmin.login-steps" = "Open phpMyAdmin and enter this username and the password you set for this instance.";
+"cli.db-admin.configured" = "Password configured";
+"cli.db-admin.unset" = "Password not configured";
+"cli.db-admin.prompt" = "New password: ";
+"cli.db-admin.confirm" = "Confirm password: ";
+"cli.db-admin.input-failed" = "Could not read the password. Use a terminal or --password-stdin.";
+"cli.db-admin.mismatch" = "The two passwords differ.";
+
+"dbAdmin.observe-pin-volume" = "The socket is on a different volume from the temporary directory. Choose Check status to verify it.";
+"dbAdmin.observe-web" = "Check Status to verify the running phpMyAdmin instance.";
+"dbAdmin.identity" = "The MariaDB process, socket or data directory could not be verified.";
+"dbAdmin.starting" = "MariaDB is starting. Check again when it is ready.";
+"dbAdmin.start-site-first" = "Start a site once to enable standalone database startup.";
+"dbAdmin.maintenance" = "Database maintenance is in progress.";
+"dbAdmin.hold" = "DB administration hold";
+"dbAdmin.site" = "Site services";
+"dbAdmin.release" = "In use by %1$@. Close phpMyAdmin, then stop MariaDB if DB administration holds it, and retry.";
+"dbAdmin.in-use" = "MariaDB is in use by %1$@. Close phpMyAdmin or stop the listed sites, then retry.";
+"dbAdmin.kept" = "MariaDB is still running for %1$@.";
+"dbAdmin.previous-closed" = "The previous phpMyAdmin session for %1$@ was closed.";
+
+"dbAdmin.users" = "Used by: %1$@";
+"dbAdmin.freeze-failed" = "Could not acquire the MariaDB read lock required to save before quitting.";
+"dbAdmin.freeze-lost" = "The MariaDB read lock was lost during the save. Retry saving before quitting.";
+"database.foreign-definer" = "Cannot save definitions for %1$@: %2$@. In phpMyAdmin change the definer to the site database user %3$@@localhost, then retry.";
+"database.definitions-changed" = "Object definitions changed during the dump (%1$@). Retry after writes have stopped.";
+"dbAdmin.unresolved-saves" = "Could not confirm a save for these schemas. Their save markers were retained: %1$@.";
+"stack.foreign-service-record" = "Cannot confirm that %1$@ belongs to this local environment. The record may come from a different environment.";
+"dbAdmin.usage-unverified" = "Cannot verify which services are using the database.";
+
+
+
+"dbAdmin.no-web-for-target" = "phpMyAdmin is not open for this target.";
+"siteBackup.file" = "Unsupported type, path, size or permissions for %1$@. Check the file and archive limits.";
+"siteBackup.invalid" = "This is not a Local Web Stack full backup or the file is damaged.";
+"siteBackup.changed" = "Contents changed (%1$@). Stop writers and verify again.";
+"siteBackup.destination" = "Destination %1$@ is unavailable. Choose an unused location.";
+"siteBackup.vault" = "Invalid vault %1$@. Choose a private directory outside served content and database storage.";
+"siteBackup.delete-retained" = "Deletion stopped. Data that could not be moved back remains at %1$@.";
+"siteBackup.protected" = "Generation protected for %1$@. Review its pin and site freeze.";
+"siteBackup.maintenance" = "Cannot establish maintenance for %1$@. Check publication, database administration and outstanding operations.";
+"siteBackup.shared-pool" = "PHP %1$@ also serves another site. Stop the target site before retrying.";
+"siteBackup.unsupported" = "Unsupported site kind or configuration for %1$@. Use its dedicated backup workflow.";
+"siteBackup.journal" = "Full restore interrupted for %1$@. With the same vault, run site-backup restore --site %1$@ --resume --confirm-shared-files or site-backup restore --site %1$@ --rollback --confirm-shared-files.";
+"siteBackup.identity" = "Registration, creation ID or configuration differs for %1$@. Consider importing as a new site.";
+"siteBackup.volume" = "Cannot switch %1$@ atomically. Use a destination on the staging volume.";
+"siteBackup.database" = "Could not verify schema %1$@, its version or its restoration. Check database compatibility and ownership.";
+"siteBackup.history" = "Cannot determine a unique DB head for %1$@. Review the existing history.";
+"siteBackup.wordpress" = "Cannot verify WordPress connection or URL for %1$@. Check the managed single-site configuration.";
+"siteBackup.php" = "PHP %1$@ is unavailable. Provide this PHP series.";
+"siteBackup.site" = "Site %1$@ was not found. Check the registered ID.";
+"siteBackup.generation" = "Specify the generation UUID with --generation.";
+"siteBackup.shared-files" = "Shared folder %1$@ will change. Stop this site on other Macs, finish syncing and pass --confirm-shared-files. The next DB save publishes the restored content. Alternatively import into a separate environment.";
+"siteBackup.shared-vault" = "This selected shared vault contains plaintext. Synchronization order on other Macs is not guaranteed.";
+"siteBackup.export-shared" = "Plaintext export to a shared or synchronized destination. Sensitive content types include %1$@.";
+"siteBackup.export" = "Plaintext export outside known shared or synchronized locations. Sensitive content types include %1$@.";
+"siteBackup.import-plan" = "After verification and placement, add one registration for %1$@ to the indicated sites.json. Use --confirm to apply.";
+"cli.backup-usage" = "localweb site-backup --help | help\n  site-backup list [--site S]\n  site-backup create --site S [--output FILE]\n  site-backup verify|check (--generation G | --from FILE)\n  site-backup pin|unpin|freeze|unfreeze|delete --generation G\n  site-backup export --generation G --output FILE\n  site-backup import --from FILE [--site S] [--path P] [--schema DB] [--dry-run | --confirm]\n  site-backup restore --site S (--generation G | --resume | --rollback) --confirm-shared-files\n    [--vault DIR [--allow-shared-vault]] [--json]\n    Of the common options, import accepts only --json. The default vault is <local root>/backups/full.\n    --output requires a file path including the file name. Directories and existing files are refused. No extension is added.\n    Relative paths start in the current directory. create keeps the generation in the vault even with --output.\n    import adds a new site only. Restore an existing site from a vault generation.";
+"cli.backup-output" = "Only create and export accept --output.";
+"cli.backup-restore-from" = "restore --from is unsupported. Use site-backup import --from FILE for a new site or site-backup restore --site S --generation G --confirm-shared-files for an existing site.";
+"cli.backup-conflict" = "Cannot use %1$@ together with %2$@.";
+"siteBackup.imported" = "Imported %1$@ as a new site.";
+"siteBackup.format-version" = "Unsupported backup format version %1$@.";
+"siteBackup.output-exists" = "The destination %1$@ already exists. Overwriting is disabled.";
+"siteBackup.output-directory" = "The destination %1$@ is a directory. Include the file name.";
+"siteBackup.output-symlink" = "The output path %1$@ contains a symbolic link. Specify the real folder path.";
+"siteBackup.output-parent" = "The destination parent %1$@ is missing or is not a directory.";
+"siteBackup.output-protected" = "The destination %1$@ is protected. Choose a path outside the vault, local root, htdocs, db-dumps and shared config.";
+"siteBackup.permission" = "Permission denied or read-only file system (%1$@).";
+"siteBackup.space" = "No space left on the device (%1$@).";
+"siteBackup.input-missing" = "Input file %1$@ was not found.";
+"siteBackup.input-type" = "Input %1$@ is not a regular file or its path contains a link.";
+"siteBackup.export-failed" = "Generation %1$@ was created. Writing the file failed. %2$@\nCheck the generation with site-backup list in the same vault, then retry with\n%3$@";
+"siteBackup.count-limit" = "The item count limit was reached at %1$@. Reduce the number of items before retrying.";
+"siteBackup.member-path" = "The relative path %1$@ is invalid or too long. Rename the item before retrying.";
+"siteBackup.member-type" = "Item %1$@ is a link or a special file. A regular file or directory is required.";
+"siteBackup.size-limit" = "Item %1$@ exceeds the 16 GiB generation size limit. Reduce the backup size before retrying.";
+"siteBackup.htdocs" = "Stop the stack or switch from the entire htdocs folder to individual site publishing, then retry.";
+"database.options-private" = "The DB client options directory must be owned by the current user with mode 0700 (%1$@).";
+"siteBackup.network-url" = "Multisite requires the original URL (%1$@). Use the same port and path.";
+"siteBackup.network-config" = "The WordPress network configuration and tables could not be verified against the static settings (%1$@).";
+"siteBackup.import-standard" = "New-site import requires no code trust flag.";
+"siteBackup.import-unavailable" = "This generation cannot be imported as a new site.";
+"siteBackup.paths-added" = "Added files (%1$@), first 20: %2$@";
+"siteBackup.paths-missing" = "Missing files (%1$@), first 20: %2$@";
+"siteBackup.paths-changed" = "Changed files (%1$@), first 20: %2$@";
+"siteBackup.pending-plugin" = "The backup contains unapplied migrations for plugin %1$@.";
+"siteBackup.integration-check" = "Could not verify that mail delivery, webhooks and repository autofetch are disabled in the imported site.";
+"siteBackup.setting-differs" = "Setting %1$@ differs from its managed content. Restore and import will install the content managed by Local Web Stack.";
+"siteBackup.setting-placed" = "Setting %1$@ was installed with the content managed by Local Web Stack instead of the backup content.";
+"siteBackup.subdomain-children" = "Child sites in this subdomain network are not served by this stack.";
+"siteBackup.link-dependencies" = "Symlink dependencies (%1$@), first 20: %2$@. Targets are not included or followed.";
+"dbAdmin.account.unconfigured" = "Not configured";
+"dbAdmin.account.recorded" = "Setup recorded (unverified)";
+"dbAdmin.account.verified" = "Configured";
+"dbAdmin.account.unavailable" = "Account unavailable";
+"dbAdmin.account.unverified" = "Unverified";
+"dbAdmin.block.accountUnavailable" = "The administration account is missing, locked, or uses unsupported authentication on this database.";
+"dbAdmin.next.accountUnavailable" = "Check the account on the selected database, then set its password in DB Administration Settings or with db-admin set-password.";
+
+"model.private-file-ownership" = "The file or directory has unexpected ownership or permissions (%1$@).";
+"model.private-directory-ownership" = "The parent directory has unexpected ownership or permissions (%1$@).";
+"model.invalid-configuration-object" = "The settings file must contain a JSON object.";
+"siteRegistry.legacy-redmine-id" = "The ID %1$@ is reserved by a registration from an earlier version. Choose another site ID.";
+"siteRegistry.unsupported-id" = "The ID %1$@ is reserved by an unsupported site registration.";
+"siteBackup.legacy-generation" = "This version does not support this backup format.";
+"siteBackup.legacy-generation-label" = "Unsupported format";
+"dbAdmin.legacy-web" = "First close phpMyAdmin in the earlier version of Local Web Stack.";
+"dbAdmin.no-port" = "No automatic port is available for database administration.";
+"cli.help.htdocs" = "htdocs start serves the data folder’s htdocs directory on the site port. Use --php to select a PHP series.";
+"cli.help.db-service" = "db-status shows verification, users and permitted actions. db-start and db-stop control MariaDB.";
+"dbAdmin.invalid-target" = "Use stack as the database administration target.";
+"cli.kind-values" = "Choose static, php, or wordpress.";

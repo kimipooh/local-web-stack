@@ -72,6 +72,23 @@ indirect enum StoredMessage: Codable, Equatable, Sendable {
     }
 }
 
+func rethrowAfterCleanup(_ primary: Error, cleanup: () throws -> Void) throws -> Never {
+    do { try cleanup() }
+    catch { throw LocalWebError(.localized("operation.cleanup-also-failed", [StoredMessage(primary), StoredMessage(error)])) }
+    throw primary
+}
+
+extension Result where Failure == Error {
+    func finishing(with cleanup: () throws -> Void) throws -> Success {
+        switch self {
+        case .failure(let primary): try rethrowAfterCleanup(primary, cleanup: cleanup)
+        case .success(let value):
+            try cleanup()
+            return value
+        }
+    }
+}
+
 protocol MessageError: LocalizedError {
     var message: StoredMessage { get }
 }

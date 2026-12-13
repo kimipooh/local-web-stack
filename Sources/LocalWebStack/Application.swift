@@ -36,6 +36,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
+        NotificationCenter.default.addObserver(self, selector: #selector(sheetDidBecomeKey(_:)),
+                                               name: NSWindow.didBecomeKeyNotification, object: nil)
         let dashboard = DashboardView(model: model)
             .environment(\.locale, AppLocalization.locale)
             .task { [model] in await model.monitor() }
@@ -51,14 +53,32 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        model.dashboardBecameActive()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        model.dashboardBecameActive()
+    }
+
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         NSApp.terminate(nil)
         return false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        window?.makeKeyAndOrderFront(nil)
+        quitLog.info("applicationShouldTerminate received")
+        switch model.quitState.terminationRequest {
+        case .waitForReply:
+            // AppKit has one pending termination decision. The original completion replies to it.
+            return .terminateLater
+        case .terminate:
+            return .terminateNow
+        case .begin:
+            break
+        }
         model.requestQuit(completion: { allowed in
+            quitLog.info("AppKit termination reply: \(allowed, privacy: .public)")
             sender.reply(toApplicationShouldTerminate: allowed)
         }, showSaveReport: { text in
             let alert = NSAlert()
@@ -66,8 +86,38 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             alert.informativeText = text
             alert.addButton(withTitle: appText("dashboardPanels.close"))
             alert.runModal()
+        }, displayProgress: { [weak self] in
+            self?.window?.contentView?.layoutSubtreeIfNeeded()
+            self?.window?.displayIfNeeded()
+        }, waitForPreparationFrame: { [model] in
+            let deadline = ContinuousClock.now + .milliseconds(500)
+            while !model.quitPreparationDrawn, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+            if !model.quitPreparationDrawn { quitLog.error("DB save preparation frame was not observed") }
         }, choose: quitChoice)
+        if sender.isHidden { sender.unhide(nil) }
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
+        if let window { dismissSheets(on: window) }
+        window?.makeKeyAndOrderFront(nil)
         return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        quitLog.info("applicationWillTerminate received")
+    }
+
+    @objc private func sheetDidBecomeKey(_ notification: Notification) {
+        guard let sheet = notification.object as? NSWindow, sheet.isSheet else { return }
+        // Let AppKit deliver Quit to the delegate while a SwiftUI sheet is open.
+        sheet.preventsApplicationTerminationWhenModal = false
+    }
+
+    private func dismissSheets(on window: NSWindow) {
+        for sheet in window.sheets {
+            dismissSheets(on: sheet)
+            window.endSheet(sheet, returnCode: .cancel)
+        }
     }
 
     private func quitChoice(_ error: String) -> DashboardModel.QuitChoice {
@@ -94,6 +144,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     @objc private func showHelp() {
+        guard model.quitState == .idle else { return }
         window?.makeKeyAndOrderFront(nil)
         model.showingHelp = true
     }

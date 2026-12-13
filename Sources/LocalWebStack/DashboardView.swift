@@ -7,89 +7,19 @@ struct DashboardView: View {
     @ObservedObject var model: DashboardModel
     @State private var showsAllPHP: Bool
     @State private var softwareWindow: NSWindow?
+    @State private var upperContentHeight: CGFloat?
 
     init(model: DashboardModel, showsAllPHP: Bool = false) {
         self.model = model
         _showsAllPHP = State(initialValue: showsAllPHP)
     }
 
-    private var mode: StackMode { model.requestedMode ?? model.status?.mode ?? .site }
+    private var mode: StackMode { model.launchMode }
     private var php: String? { model.requestedPHP ?? model.status?.php ?? model.availablePHP.last?.series }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text("Local Web Stack").font(.title2.bold())
-                Spacer()
-                Button(appText("dashboardView.redetect-php"), action: model.reloadPHP).disabled(model.busy).fixedSize()
-                Button(appText("dashboardView.check-required-software"), action: showSoftware).disabled(model.busy).fixedSize()
-                Button(appText("application.help")) { model.showingHelp = true }.fixedSize()
-                Button(appText("dashboardView.diagnostics")) {
-                    model.panel = .diagnostics
-                    model.readDiagnostics()
-                }.disabled(model.busy)
-                Button(appText("dashboardView.settings"), action: model.openSettings).disabled(model.busy)
-            }
-            .padding(16)
-            Divider()
-            if let warning = model.environmentWarning {
-                Text(warning).foregroundStyle(.orange).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-                Divider()
-            }
-            services
-            Divider()
-            if let configuration = model.configuration {
-                ForEach(configuration.sites) { site in
-                    if let failure = site.saveFailure {
-                        Text("\(site.name) (\(site.id)) — \(failure)").foregroundStyle(.secondary)
-                    }
-                }
-                ForEach(configuration.recoveryProblems, id: \.self) { Text($0).textSelection(.enabled) }
-                ForEach(configuration.interruptedRestores, id: \.self) { id in
-                    HStack {
-                        Text(appText("dashboardView.interrupted-restore", String(describing: id)))
-                        Button(appText("dashboardView.resume-restore")) { model.resumeRestore(id) }.disabled(model.busy)
-                        Button(appText("dashboardView.archive-local-data")) { model.reviewArchive(id) }.disabled(model.busy)
-                    }
-                }
-                ForEach(configuration.interruptedDeletions, id: \.self) { id in
-                    HStack {
-                        Text(appText("dashboardView.interrupted-deletion", String(describing: id)))
-                        Button(appText("dashboardView.finish-deletion")) { model.reviewResume(id) }.disabled(model.busy)
-                    }
-                }
-                launchControls(configuration)
-                Divider()
-                HSplitView {
-                    siteList(configuration.sites).frame(minWidth: 380, idealWidth: 465)
-                    if let site = model.selectedSite {
-                        detail(site).id(site.id).frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        Text(Localization.selectSite).foregroundStyle(.secondary)
-                            .frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                }
-            } else {
-                VStack(spacing: 12) {
-                    Text(appText("dashboardView.set-data-folder-this-mac")).font(.headline)
-                    Text(LocalizedStringKey(appText("dashboardView.cli-use-init-shared-root-dir-specify"))).font(.callout)
-                    Button(appText("dashboardView.choose-data-folder"), action: chooseSharedRoot).disabled(model.busy)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            Divider()
-            HStack {
-                if let operation = model.operation {
-                    ProgressView().controlSize(.small)
-                    Text(operation)
-                } else if let message = model.message {
-                    Text(message).textSelection(.enabled)
-                } else if model.configuration?.sites.contains(where: \.usesDatabase) == true {
-                    Text(Localization.syncReminder)
-                }
-                Spacer()
-            }.foregroundStyle(.secondary).font(.callout)
-                .padding(.horizontal, 16).frame(minHeight: 36)
+        GeometryReader { geometry in
+            dashboard(width: geometry.size.width, height: geometry.size.height)
         }
         .frame(minWidth: 800, minHeight: 520)
         .sheet(item: branchSheet) { request in
@@ -100,8 +30,8 @@ struct DashboardView: View {
         }
         .sheet(item: $model.panel) { item in
             switch item {
-            case .settings:
-                SettingsView(model: model, chooseSharedRoot: chooseSharedRoot)
+            case .settings, .databaseAdminSettings:
+                SettingsView(model: model, chooseSharedRoot: chooseSharedRoot, focusDatabaseAdmin: item == .databaseAdminSettings)
             case .createSite:
                 if let shared = model.configuration?.sharedRoot {
                     SiteCreationPanel(model: model, htdocs: shared.appending(path: "htdocs"), close: { model.panel = nil })
@@ -167,12 +97,168 @@ struct DashboardView: View {
         })
     }
 
+    private func dashboard(width: CGFloat, height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            quitProgress
+            if let configuration = model.configuration {
+                GeometryReader { middle in
+                    let available = max(0, middle.size.height - 1)
+                    let upperLimit = max(0, available - height / 2)
+                    let upperHeight = min(upperContentHeight ?? upperLimit, upperLimit)
+                    VStack(spacing: 0) {
+                        upperScroll(compact: width <= 800).frame(height: upperHeight)
+                        Divider().frame(height: 1)
+                        HSplitView {
+                            siteList(configuration.sites).frame(minWidth: 380, idealWidth: 465)
+                            if let site = model.selectedSite {
+                                detail(site).id(site.id).frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                Text(Localization.selectSite).foregroundStyle(.secondary)
+                                    .frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
+                            }
+                        }.frame(height: available - upperHeight).clipped()
+                            .accessibilityIdentifier("dashboard-sites")
+                    }
+                }
+            } else {
+                upperScroll(compact: width <= 800)
+                Divider()
+                VStack(spacing: 12) {
+                    Text(appText("dashboardView.set-data-folder-this-mac")).font(.headline)
+                    Text(LocalizedStringKey(appText("dashboardView.cli-use-init-shared-root-dir-specify"))).font(.callout)
+                    Button(appText("dashboardView.choose-data-folder"), action: chooseSharedRoot).disabled(model.busy)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            Divider()
+            HStack {
+                if model.quitState == .idle, let operation = model.operation {
+                    ProgressView().controlSize(.small)
+                    Text(operation).lineLimit(1)
+                } else if let message = model.message {
+                    Label(message.components(separatedBy: .newlines).first ?? message,
+                          systemImage: model.messageNeedsAttention ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .symbolRenderingMode(.multicolor).lineLimit(1)
+                    Button(appText("databaseAdmin.details")) { model.log = .init(id: "result", text: message) }
+                        .fixedSize()
+                } else if model.configuration?.sites.contains(where: { $0.usesDatabase }) == true {
+                    Text(Localization.syncReminder).lineLimit(1)
+                }
+                Spacer()
+            }.foregroundStyle(.secondary).font(.callout)
+                .padding(.horizontal, 16).frame(minHeight: 36)
+        }
+    }
+
+    private func upperScroll(compact: Bool) -> some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                services(compact: compact)
+                if let configuration = model.configuration {
+                    Divider()
+                    controls(configuration)
+                }
+                Divider()
+                warnings
+            }
+            .onGeometryChange(for: CGFloat.self) { geometry in
+                geometry.size.height
+            } action: { height in
+                upperContentHeight = height
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Text("Local Web Stack").font(.title2.bold())
+            Spacer()
+            Button(appText("dashboardView.redetect-php"), action: model.reloadPHP).disabled(model.busy).fixedSize()
+            Button(appText("dashboardView.check-required-software"), action: showSoftware).disabled(model.busy).fixedSize()
+            Button(appText("application.help")) { model.showingHelp = true }
+                .disabled(model.quitState != .idle).fixedSize()
+            Button(appText("dashboardView.diagnostics")) {
+                model.panel = .diagnostics
+                model.readDiagnostics()
+            }.disabled(model.busy)
+            Button(appText("dashboardView.settings"), action: model.openSettings).disabled(model.busy)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 8)
+    }
+
+    @ViewBuilder
+    private var quitProgress: some View {
+        if let progress = model.quitProgressLabel {
+            HStack {
+                ProgressView().controlSize(.small)
+                Text(progress)
+                Spacer()
+            }
+            .font(.callout)
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .background {
+                if model.quitState == .preparing {
+                    QuitPreparationFrame(drawn: model.recordQuitPreparationFrame)
+                        .accessibilityHidden(true)
+                }
+            }
+            Divider()
+        }
+    }
+
+    @ViewBuilder
+    private var warnings: some View {
+        if let warning = model.environmentWarning {
+            Text(warning).foregroundStyle(.orange).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            Divider()
+        }
+        if let configuration = model.configuration {
+            ForEach(configuration.sites) { site in
+                if let failure = site.saveFailure {
+                    HStack {
+                        ScrollView { DatabaseAdminText("\(site.name) (\(site.id)) — \(failure)") }
+                            .frame(maxHeight: 72).foregroundStyle(.secondary)
+                        Button(appText("dashboardView.save-error-log")) {
+                            model.log = .init(id: "save", text: "\(site.name) (\(site.id))\n\(failure)")
+                        }
+                    }
+                }
+            }
+            ForEach(configuration.recoveryProblems, id: \.self) { Text($0).textSelection(.enabled) }
+            ForEach(configuration.interruptedRestores, id: \.self) { id in
+                HStack {
+                    Text(appText("dashboardView.interrupted-restore", String(describing: id)))
+                    Button(appText("dashboardView.resume-restore")) { model.resumeRestore(id) }.disabled(model.busy)
+                    Button(appText("dashboardView.archive-local-data")) { model.reviewArchive(id) }.disabled(model.busy)
+                }
+            }
+            ForEach(configuration.interruptedDeletions, id: \.self) { id in
+                HStack {
+                    Text(appText("dashboardView.interrupted-deletion", String(describing: id)))
+                    Button(appText("dashboardView.finish-deletion")) { model.reviewResume(id) }.disabled(model.busy)
+                }
+            }
+        }
+    }
+
+    private func controls(_ configuration: DashboardConfiguration) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            launchControls(configuration).frame(maxWidth: .infinity)
+            Divider()
+            DatabaseAdminPanel(model: model).frame(maxWidth: .infinity)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
     private func launchControls(_ configuration: DashboardConfiguration) -> some View {
-        let selectedSite = model.selectedSite
-        let running = model.status?.services.filter { $0.state == .running }.map { serviceName($0.service) }
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                Picker(appText("dashboardView.startup-mode"), selection: Binding(get: { mode }, set: { model.requestedMode = $0 })) {
+        let selectedSite = model.regularLaunchSite
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(appText("dashboardView.regular-stack-controls")).font(.subheadline.bold())
+                .accessibilityAddTraits(.isHeader)
+            WrappingRow(spacing: 6) {
+                Picker(appText("dashboardView.startup-mode"), selection: Binding(get: { mode }, set: model.selectLaunchMethod)) {
                     ForEach(StackMode.allCases, id: \.self) { mode in
                         Text(modeName(mode)).tag(mode)
                     }
@@ -189,26 +275,47 @@ struct DashboardView: View {
                         }
                     }.fixedSize()
                 }
-                Button(mode == .site && selectedSite?.published == true && model.apache?.state == .running
-                       ? appText("dashboardView.reapply-settings") : appText("dashboardView.start")) {
+            }.disabled(model.busy)
+            VStack(alignment: .leading, spacing: 4) {
+                Button {
                     if mode == .site {
                         if let selectedSite { model.start(selectedSite.id) }
                     } else {
                         model.startHtdocs(php: mode == .apachePHP ? php : nil)
                     }
-                }.disabled(mode == .site ? selectedSite.map { !model.canStart($0) } ?? true
+                } label: {
+                    Text(model.regularStartLabel).lineLimit(1)
+                }
+                .help(model.regularStartLabel)
+                .disabled(mode == .site ? selectedSite.map { !model.canStart($0) } ?? true
                            : mode == .apachePHP && !model.availablePHP.contains { $0.series == php })
-                Button(appText("dashboardView.stop"), action: model.stop)
-                Spacer()
+                Button(model.regularStopLabel, action: model.stop)
+                    .help(model.regularStopLabel)
+                    .fixedSize()
             }.disabled(model.busy)
-            Text(running.map { $0.isEmpty ? appText("dashboardView.no-services-running") : appText("dashboardView.running", String(describing: $0.joined(separator: Localization.listSeparator))) }
-                 ?? appText("dashboardView.checking-running-services"))
             if mode != .site {
-                Text(verbatim: appText("dashboardView.example-url-http-localhost", String(describing: String(configuration.sitePort)))).textSelection(.enabled)
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 4) {
+                    GridRow {
+                        Text(appText("dashboardView.document-root"))
+                        Text(verbatim: configuration.documentRoot.path)
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                            .help(configuration.documentRoot.path)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button(appText("dashboardView.open-folder")) { NSWorkspace.shared.open(configuration.documentRoot) }
+                            .fixedSize()
+                    }
+                    GridRow {
+                        Text(appText("dashboardView.access-url"))
+                        Text(verbatim: configuration.accessURL.absoluteString).textSelection(.enabled)
+                        Button(appText("dashboardView.open-browser")) { NSWorkspace.shared.open(configuration.accessURL) }
+                            .fixedSize().disabled(!model.canOpenHtdocs)
+                    }
+                }
                 Text(appText("dashboardView.open-folder-that-uses-database-choose-site"))
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .font(.callout).controlSize(.small)
+        .padding(.horizontal, 16).padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -220,56 +327,56 @@ struct DashboardView: View {
         }
     }
 
-    private var services: some View {
-        let core = ["apache", "mariadb"]
-        let phpServices = Array(Set(expectedServices + (model.status?.services.map(\.service) ?? []))
-            .subtracting(core)).sorted { $0.compare($1, options: .numeric) == .orderedAscending }
-        let crowded = phpServices.count > 3
-        let running = phpServices.filter { service in
-            (model.serviceTransitions[service] ?? model.status?.services.first { $0.service == service }?.state) == .running
-        }.count
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(appText("dashboardView.services")).font(.headline).accessibilityAddTraits(.isHeader)
-                if let error = model.statusError {
-                    Text(model.status == nil ? error : appText("dashboardView.showing-previous-result", String(describing: error)))
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-            }
-            HStack(spacing: 12) {
-                WrappingRow(spacing: 12) {
-                    ForEach(core + (crowded ? [] : phpServices), id: \.self) { service in
-                        ServiceTile(service: service, model: model)
-                    }
-                }
-                if crowded {
-                    Button {
-                        showsAllPHP.toggle()
-                    } label: {
-                        Label(appText("dashboardView.php-fpm-series-running", String(describing: phpServices.count), String(describing: running)),
-                              systemImage: showsAllPHP ? "chevron.down" : "chevron.right")
-                    }
-                    .fixedSize()
-                    .accessibilityValue(showsAllPHP ? appText("dashboardView.expanded") : appText("dashboardView.collapsed"))
-                }
-            }
-            if crowded && showsAllPHP {
-                ScrollView {
-                    WrappingRow(spacing: 12) {
-                        ForEach(phpServices, id: \.self) { service in
-                            ServiceTile(service: service, model: model)
+    private func services(compact: Bool) -> some View {
+        let groups = model.serviceGroups
+        let crowded = groups.php.count > (compact ? 2 : 3)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top, spacing: 8) {
+                serviceGroup("dashboardView.services-web", tiles: groups.web)
+                serviceGroup("dashboardView.services-database", tiles: groups.database)
+                VStack(alignment: .leading, spacing: 3) {
+                    serviceHeading("dashboardView.services-php")
+                    if crowded {
+                        Button {
+                            showsAllPHP.toggle()
+                        } label: {
+                            Label(appText("dashboardView.php-fpm-series-running",
+                                          String(groups.php.count), String(groups.php.filter(\.running).count)),
+                                  systemImage: showsAllPHP ? "chevron.down" : "chevron.right")
                         }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(height: 120)
+                        .accessibilityValue(showsAllPHP ? appText("dashboardView.expanded") : appText("dashboardView.collapsed"))
+                    }
+                    if !crowded || showsAllPHP { serviceTiles(groups.php) }
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            }
+            if let error = model.statusError {
+                Text(model.status == nil ? error : appText("dashboardView.showing-previous-result", error))
+                    .font(.callout).foregroundStyle(.secondary).lineLimit(1).help(error)
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
+        .padding(.horizontal, 16).padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(appText("dashboardView.services")))
     }
 
-    private var expectedServices: [String] {
-        let series = Set(model.configuration?.sites.compactMap(\.php) ?? []).union(model.availablePHP.map(\.series))
-        return series.sorted().map { "php-fpm-\($0)" }
+    private func serviceHeading(_ key: String) -> some View {
+        Text(appText(key)).font(.subheadline.bold()).accessibilityAddTraits(.isHeader)
+    }
+
+    private func serviceGroup(_ key: String, tiles: [DashboardServiceGroups.Tile]) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            serviceHeading(key)
+            serviceTiles(tiles)
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func serviceTiles(_ tiles: [DashboardServiceGroups.Tile]) -> some View {
+        ForEach(tiles) { tile in
+            ServiceTile(tile: tile, model: model)
+        }
     }
 
     private func siteList(_ sites: [DashboardSite]) -> some View {
@@ -277,16 +384,17 @@ struct DashboardView: View {
             HStack {
                 Text(appText("dashboardView.sites")).font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
+                Button(appText("dashboardView.reload-sites"), action: model.reloadSites).disabled(model.busy)
                 Button(appText("dashboardView.import-from-mamp")) {
                     model.resetMAMPImport()
                     model.panel = .importMAMP
                 }.disabled(model.busy)
                 Button(appText("dashboardView.add-site")) { model.panel = .createSite }.disabled(model.busy)
-            }.padding(.horizontal, 16).padding(.top, 12)
+            }.controlSize(.small).padding(.horizontal, 16).padding(.top, 12)
             List(sites, selection: Binding(get: { model.selected }, set: { id in
                 if id != model.selected { model.selectSite(id) }
             })) { site in
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text(site.name).font(.headline)
                         Spacer()
@@ -300,7 +408,7 @@ struct DashboardView: View {
                         Text(model.generationLabels(site).joined(separator: " ／ "))
                     }.font(.callout).foregroundStyle(.secondary)
                 }
-                .padding(.vertical, 6)
+                .padding(.vertical, 4)
                 .tag(site.id)
             }.listStyle(.inset)
         }
@@ -319,6 +427,9 @@ struct DashboardView: View {
                     Text(site.url.absoluteString).textSelection(.enabled).foregroundStyle(.secondary)
                 }
                 if let error = model.siteError(site) { Label(error, systemImage: "exclamationmark.triangle") }
+                if model.siteStatus(site)?.pageCheckPending == true {
+                    Text(appText("dashboardView.checking-page")).foregroundStyle(.secondary)
+                }
                 if let series = site.php {
                     phpPicker(site, series: series)
                         .disabled(mode != .site)
@@ -328,7 +439,8 @@ struct DashboardView: View {
                         Button(site.published && model.apache?.state == .running ? appText("dashboardView.reapply-settings") : appText("dashboardView.start")) {
                             model.start(site.id)
                         }.disabled(!model.canStart(site))
-                        Button(appText("dashboardView.stop-save")) { model.save(site.id) }
+                        Button(model.stopLabel(for: site)) { model.save(site.id) }
+                            .help(model.stopLabel(for: site))
                             .disabled(model.busy || (!site.published && !site.usesDatabase))
                     }
                     Button(appText("dashboardView.open-site")) { NSWorkspace.shared.open(site.url) }
@@ -508,11 +620,15 @@ private struct SoftwareWindowContent: View {
     let close: () -> Void
 
     var body: some View {
-        SoftwareCheckPanel(report: model.softwareReport, checking: model.checkingSoftware, close: close)
+        let selected = model.adminSoftware.map { status in
+            (model.databaseAdminPHP, status.phpOptions.first { $0.series == model.databaseAdminPHP })
+        }
+        SoftwareCheckPanel(report: model.softwareReport, databaseAdminPHP: selected,
+                           checking: model.checkingSoftware, close: close)
     }
 }
 
-private struct WrappingRow: Layout {
+struct WrappingRow: Layout {
     let spacing: CGFloat
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -546,86 +662,89 @@ private struct WrappingRow: Layout {
     }
 }
 
-private struct ServiceTile: View {
-    let service: String
-    @ObservedObject var model: DashboardModel
-    @State private var showDetails = false
-    private var status: ServiceStatus? { model.status?.services.first { $0.service == service } }
-    private var transition: ServiceState? { model.serviceTransitions[service] }
-    private var state: ServiceState? { transition ?? status?.state }
-    private var stateLabel: String {
-        ServicePresentation.label(state: status?.state, transition: transition, failed: model.statusError != nil)
-    }
-    private var version: String? {
-        guard service == "apache" || service == "mariadb" else { return nil }
-        return model.serviceVersions[service]?.label ?? appText("dashboardView.checking")
-    }
+private struct ServiceStateLabel: View {
+    let tile: DashboardServiceGroups.Tile
 
     var body: some View {
-        Button { showDetails = true } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(serviceName(service)).font(.headline)
-                Label(stateLabel, systemImage: icon)
-                    .foregroundStyle(state == .running ? Color.green : Color.secondary)
-                if let version { Text(appText("dashboardView.version", String(describing: version))).font(.callout).foregroundStyle(.secondary) }
-            }.fixedSize(horizontal: true, vertical: true)
-                .padding(8).frame(minWidth: 125, alignment: .leading)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-                .contentShape(RoundedRectangle(cornerRadius: 8))
+        Label {
+            Text(tile.state)
+        } icon: {
+            if tile.inProgress { ProgressView().controlSize(.small) }
+            else { Image(systemName: tile.icon) }
         }
-        .buttonStyle(.plain)
-        .disabled(status == nil && transition == nil)
-        .popover(isPresented: $showDetails) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text(serviceName(service)).font(.headline)
-                Text(stateLabel)
-                if let status { Text(appText("dashboardView.last-checked", AppLocalization.date(status.checkedAt))) }
-                Text(status?.error ?? appText("dashboardView.no-recent-errors")).textSelection(.enabled)
-                Button(appText("dashboardView.open-logs")) { showDetails = false; model.showLog(service) }.disabled(model.busy)
-            }.padding(16).frame(width: 305, alignment: .leading)
-        }
-    }
-
-    private var icon: String {
-        switch state {
-        case .running: return "checkmark.circle.fill"
-        case .stopped: return "stop.circle"
-        case .failed, .unresponsive: return "exclamationmark.triangle"
-        case .starting, .stopping, nil: return "clock"
-        }
+        .foregroundStyle(tile.running ? Color.green : Color.secondary)
     }
 }
 
-private struct SettingsView: View {
+private struct ServiceTile: View {
+    let tile: DashboardServiceGroups.Tile
+    @ObservedObject var model: DashboardModel
+    @State private var showDetails = false
+
+    var body: some View {
+        Button { showDetails = true } label: {
+            ViewThatFits(in: .horizontal) {
+                summaryLine.font(.caption2)
+                summaryLine.font(.system(size: 9))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(tile.title)
+                    ServiceStateLabel(tile: tile)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .font(.caption2)
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+            .contentShape(RoundedRectangle(cornerRadius: 4))
+        }
+        .buttonStyle(.plain)
+        .help([tile.title, tile.state, tile.error].compactMap { $0 }.joined(separator: " · "))
+        .accessibilityLabel(Text(verbatim: tile.accessibilityLabel))
+        .disabled(!tile.hasDetails)
+        .popover(isPresented: $showDetails) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(tile.title).font(.headline)
+                    Text(tile.state)
+                    if let version = tile.version { Text(appText("dashboardView.version", version)) }
+                    if let checkedAt = tile.checkedAt {
+                        Text(appText("dashboardView.last-checked", AppLocalization.date(checkedAt)))
+                    }
+                    Text(tile.error ?? appText("dashboardView.no-recent-errors")).textSelection(.enabled)
+                    Button(appText("dashboardView.open-logs")) { showDetails = false; model.showLog(tile.id) }
+                        .disabled(model.busy)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
+            }.frame(width: 330, height: 270)
+        }
+    }
+
+    private var summaryLine: some View {
+        HStack(spacing: 4) {
+            Text(tile.title)
+            ServiceStateLabel(tile: tile)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+
+}
+
+struct SettingsView: View {
     @ObservedObject var model: DashboardModel
     let chooseSharedRoot: () -> Void
+    let focusDatabaseAdmin: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var site = ""
     @State private var health = ""
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(appText("dashboardView.settings")).font(.headline)
-                LabeledContent(appText("dashboardView.data-folder"), value: model.configuration?.sharedRoot.path ?? appText("dashboardView.unset")).textSelection(.enabled)
-                Button(appText("dashboardView.choose-folder"), action: chooseSharedRoot).disabled(model.busy)
-                Text(LocalizedStringKey(appText("dashboardView.cli-use-init-shared-root-dir-specify"))).font(.callout)
-                localEnvironment
-                if model.configuration != nil {
-                    retentionSettings
-                    TextField(appText("dashboardView.site-port"), text: $site)
-                    TextField(appText("dashboardView.health-check-port"), text: $health)
-                    Button(appText("dashboardView.apply-ports")) {
-                        if let site = UInt16(site), let health = UInt16(health) { model.setPorts(site: site, health: health) }
-                    }.disabled(model.busy || UInt16(site) == nil || UInt16(health) == nil)
-                }
-                if let operation = model.operation { ProgressView(operation) }
-                if let error = model.alertText {
-                    Text(error).foregroundStyle(.red).textSelection(.enabled)
-                }
-                HStack { Spacer(); Button(appText("dashboardPanels.close")) { dismiss() }.keyboardShortcut(.cancelAction) }
+        ScrollViewReader { proxy in
+            ScrollView {
+                settingsContent
             }
-            .padding(20)
+            .onAppear {
+                if focusDatabaseAdmin { proxy.scrollTo("db-admin", anchor: .top) }
+            }
         }
         .frame(width: 560, height: 510)
         .onAppear {
@@ -633,6 +752,40 @@ private struct SettingsView: View {
             site = model.configuration.map { String($0.sitePort) } ?? "18080"
             health = model.configuration.map { String($0.healthPort) } ?? "18079"
         }
+    }
+
+    private var settingsContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(appText("dashboardView.settings")).font(.headline)
+            LabeledContent(appText("dashboardView.data-folder"), value: model.configuration?.sharedRoot.path ?? appText("dashboardView.unset")).textSelection(.enabled)
+            Button(appText("dashboardView.choose-folder"), action: chooseSharedRoot).disabled(model.busy)
+            Text(LocalizedStringKey(appText("dashboardView.cli-use-init-shared-root-dir-specify"))).font(.callout)
+            localEnvironment
+            if model.configuration != nil {
+                HStack {
+                    LabeledContent(appText("dashboardView.site-port")) {
+                        TextField(appText("dashboardView.site-port"), text: $site).labelsHidden().frame(width: 60)
+                    }
+                    LabeledContent(appText("dashboardView.health-check-port")) {
+                        TextField(appText("dashboardView.health-check-port"), text: $health).labelsHidden().frame(width: 60)
+                    }
+                    Spacer()
+                    Button(appText("dashboardView.apply-ports")) {
+                        if let site = UInt16(site), let health = UInt16(health) { model.setPorts(site: site, health: health) }
+                    }.disabled(model.busy || UInt16(site) == nil || UInt16(health) == nil)
+                }
+                Divider()
+                DatabaseAdminSettings(model: model).id(model.databaseAdminSelection).id("db-admin")
+                Divider()
+                retentionSettings
+            }
+            if let operation = model.operation { ProgressView(operation) }
+            if let error = model.alertText {
+                Text(error).foregroundStyle(.red).textSelection(.enabled)
+            }
+            HStack { Spacer(); Button(appText("dashboardPanels.close")) { dismiss() }.keyboardShortcut(.cancelAction) }
+        }
+        .padding(20)
     }
 
     @State private var confirmPruning = false
@@ -715,6 +868,8 @@ private func serviceName(_ service: String) -> String {
     switch service {
     case "apache": return "Apache"
     case "mariadb": return "MariaDB"
+    case "save": return appText("dashboardView.save-error-log")
+    case "result": return appText("dashboardView.result-log")
     default: return "PHP-FPM " + service.replacingOccurrences(of: "php-fpm-", with: "")
     }
 }
@@ -766,7 +921,7 @@ private struct RetentionSiteView: View {
     }
 }
 
-private struct BranchGenerationPanel: View {
+struct BranchGenerationPanel: View {
     @ObservedObject var model: DashboardModel
     let id: UUID
 
@@ -789,6 +944,28 @@ private struct BranchGenerationPanel: View {
                     }
                 }
             }
+        }
+    }
+}
+
+
+private struct QuitPreparationFrame: NSViewRepresentable {
+    let drawn: () -> Void
+
+    func makeNSView(context: Context) -> FrameView { FrameView() }
+
+    func updateNSView(_ view: FrameView, context: Context) {
+        view.drawn = drawn
+        view.needsDisplay = true
+    }
+
+    final class FrameView: NSView {
+        var drawn: (() -> Void)?
+
+        override func draw(_ dirtyRect: NSRect) {
+            super.draw(dirtyRect)
+            guard window?.isVisible == true, !bounds.isEmpty else { return }
+            drawn?()
         }
     }
 }

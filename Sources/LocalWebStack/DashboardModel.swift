@@ -1,6 +1,9 @@
 import AppKit
 import LocalWebCore
+import OSLog
 import SwiftUI
+
+let quitLog = Logger(subsystem: "org.localwebstack.app", category: "quit")
 
 @MainActor
 final class DashboardModel: ObservableObject {
@@ -17,6 +20,178 @@ final class DashboardModel: ObservableObject {
     @Published private(set) var installations: [PHPInstallation] = []
     @Published private(set) var serviceVersions: [String: BinaryVersion] = [:]
     @Published private(set) var softwareReport: SoftwareCheck?
+    let databaseAdminSelection = DatabaseAdminTargetIdentity.stack
+    @Published private var adminWebBlockKey: String?
+    var legacyDatabaseAdminNotice: String? {
+        adminWebBlockKey.map { Localization.text($0, arguments: []) }
+    }
+    @Published private var adminStatuses: [DatabaseAdminTargetIdentity: DatabaseAdminStatus] = [:]
+    @Published private var adminMessages: [DatabaseAdminTargetIdentity: DatabaseAdminNotice] = [:]
+    @Published private var adminObservationErrors: [DatabaseAdminTargetIdentity: String] = [:]
+    @Published private var adminConnections: [DatabaseAdminTargetIdentity: DatabaseAdminConnection] = [:]
+    @Published private(set) var adminSoftware: DatabaseAdminStatus?
+    @Published private(set) var databaseAdminInstance: DatabaseAdminTargetIdentity?
+    private var accountRecords: Set<DatabaseAdminTargetIdentity>?
+    private var adminCheckedAt: [DatabaseAdminTargetIdentity: Date] = [:]
+    @Published private var adminObservations: [DatabaseAdminTargetIdentity: DatabaseObservation] = [:]
+
+    private struct DatabaseObservation {
+        let state: ServiceState?
+        let date: Date
+    }
+
+    var databaseAdminTarget: String { databaseAdminSelection.id }
+    var databaseAdminStatus: DatabaseAdminStatus? { adminStatuses[databaseAdminSelection] }
+    private enum DatabaseAdminNotice {
+        case message(String)
+        case blocked(DatabaseAdminBlock)
+
+        init(error: String, retry: String? = nil) {
+            // Core exposes block errors as localized descriptions. Match only its complete
+            // messages so an error with additional diagnostic detail is always preserved.
+            if let block = DatabaseAdminBlock.allCases.first(where: { error == $0.reason || error == $0.reason + " " + $0.nextAction }) {
+                self = .blocked(block)
+            } else {
+                self = .message([error, retry].compactMap { $0 }.joined(separator: " "))
+            }
+        }
+    }
+
+    var databaseAdminMessage: String? {
+        switch adminMessages[databaseAdminSelection] {
+        case .message(let text):
+            if let reason = databaseAdminStatus?.permissions?.reason,
+               text == reason || text == reason + " " + appText("databaseAdmin.setup-retry") { return nil }
+            return text
+        case .blocked(let block):
+            guard databaseAdminStatus?.blocked != block else { return nil }
+            let guidance = DatabaseAdminPresentation.guidance(block: block, hasPHP: databaseAdminStatus.map { !$0.phpOptions.isEmpty })
+            return guidance.reason + " " + guidance.next
+        case nil: return nil
+        }
+    }
+    var databaseAdminConnection: DatabaseAdminConnection? {
+        adminConnections[databaseAdminSelection]
+    }
+    var databaseAdminConfigured: Bool? {
+        switch databaseAdminAccountState {
+        case .verified: true
+        case .unconfigured, .unavailable: false
+        default: nil
+        }
+    }
+    var databaseAdminAccountState: DatabaseAdminAccountState? {
+        if let state = databaseAdminConnection?.accountState { return state }
+        if let status = databaseAdminStatus {
+            return status.connection.accountState ?? (status.connection.configured && status.databaseRunning ? .verified : .unconfigured)
+        }
+        if accountRecords?.contains(databaseAdminSelection) == true { return .recorded }
+        if adminObservationErrors[databaseAdminSelection] != nil || databaseAdminLastChecked != nil { return .unverified }
+        return accountRecords == nil ? nil : .unconfigured
+    }
+    @Published private(set) var databaseAdminPHP: String?
+    private var dashboardObservesDatabase = false
+    private var automaticDatabaseCheck = false
+    private var databaseObservationShowsChecking = false
+    private var databaseObservationRetryPending = false
+    private var databaseObservationOnActivation = false
+    private var databaseObservationAfterOperation = false
+    private var adminWebObservation: (target: DatabaseAdminTargetIdentity?, date: Date)?
+    var databaseAdminInteractionLocked: Bool {
+        busy || quitState != .idle || databaseAdminWorking || (databaseAdminChecking && !automaticDatabaseCheck)
+    }
+    var databaseAdminUnavailable: Bool {
+        databaseAdminWorking || (databaseAdminChecking && databasePanelChecking) || quitState != .idle
+    }
+
+    var databaseAdminState: ServiceState? {
+        if let verified = databaseAdminStatus?.permissions?.state {
+            switch verified {
+            case .running: return .running
+            case .stopped: return .stopped
+            case .unverified: return .unresponsive
+            }
+        }
+        return adminObservations[databaseAdminSelection]?.state
+    }
+    var databaseAdminLastChecked: Date? {
+        return adminCheckedAt[databaseAdminSelection]
+    }
+    var databasePanelChecking: Bool {
+        return (databaseAdminChecking && databaseObservationShowsChecking)
+            || (databaseAdminStatus == nil && databaseAdminLastChecked == nil)
+    }
+
+    var databaseVerificationLabel: String {
+        if databasePanelChecking { return appText("dashboardView.checking") }
+        switch databaseAdminStatus?.permissions?.state {
+        case .running: return appText("databaseAdmin.verified-running")
+        case .stopped: return appText("presentation.stopped")
+        case .unverified, nil: return appText("dashboardView.unverified")
+        }
+    }
+
+    private var databaseStatusNeeded: String {
+        return appText(databasePanelChecking ? "dashboardView.checking" : "databaseAdmin.check-first")
+    }
+
+    var databaseAdminPasswordBlock: String? {
+        if let permissions = databaseAdminStatus?.permissions { return permissions.connectionBlock }
+        return databaseStatusNeeded
+    }
+    var databaseAdminOpenBlock: String? {
+        if let legacyDatabaseAdminNotice { return legacyDatabaseAdminNotice }
+        if let status = databaseAdminStatus, status.permissions != nil { return status.phpMyAdminBlock }
+        return databaseStatusNeeded
+    }
+
+    var databaseStartBlock: String? {
+        guard let permission = databaseAdminStatus?.permissions else {
+            return databaseStatusNeeded
+        }
+        return permission.startBlock
+    }
+
+    var databaseStopBlock: String? {
+        guard let permission = databaseAdminStatus?.permissions else {
+            return databaseStatusNeeded
+        }
+        return permission.stopBlock
+    }
+
+    var databaseCloseBlock: String? {
+        if let legacyDatabaseAdminNotice { return legacyDatabaseAdminNotice }
+        guard let status = databaseAdminStatus else { return databaseStatusNeeded }
+        return status.closePHPMyAdminBlock
+    }
+
+    func databaseActionExplanation(_ reason: String) -> String {
+        if let guidance = databaseAdminGuidance, reason == guidance.reason, !guidance.next.isEmpty {
+            return reason + " " + guidance.next
+        }
+        if reason == DatabaseAdminBlock.unset.reason {
+            return reason + " " + appText("databaseAdmin.setup-guidance")
+        }
+        return reason
+    }
+
+    var databaseActionReasons: [String] {
+        if databasePanelChecking { return [appText("dashboardView.checking")] }
+        if databaseAdminWorking { return [appText("databaseAdmin.working")] }
+        var explanations = databaseAdminStatus == nil ? [adminObservationErrors[databaseAdminSelection] ?? databaseAdminMessage].compactMap { $0 } : []
+        for reason in [databaseStartBlock, databaseStopBlock, databaseAdminOpenBlock, databaseCloseBlock].compactMap({ $0 }) {
+            let explanation = databaseActionExplanation(reason)
+            if !explanations.contains(explanation) { explanations.append(explanation) }
+        }
+        return explanations
+    }
+
+    @Published private(set) var databaseAdminWorking = false
+    @Published private(set) var databaseAdminChecking = false
+    private var databaseAdminAction: Task<Void, Never>?
+    private var databaseAdminRefresh: Task<Void, Never>?
+    private let readDatabaseObservation: @Sendable (LocalStack, DatabaseAdminTargetIdentity) throws -> DatabaseAdminStatus
+    private let readDatabaseAdminStatus: @Sendable (LocalStack, DatabaseAdminTargetIdentity) throws -> DatabaseAdminStatus
     @Published private(set) var checkingSoftware = false
     @Published var showingHelp = false
     @Published var panel: Panel?
@@ -26,8 +201,11 @@ final class DashboardModel: ObservableObject {
     @Published private(set) var savingSite: String?
     @Published private(set) var failedSaves: Set<String> = []
     @Published private(set) var quitState = QuitState.idle
+    @Published private var quitSaveName: String?
+    private(set) var quitPreparationDrawn = false
     @Published private(set) var diagnostics: [String] = []
-    @Published private(set) var serviceTransitions: [String: ServiceState] = [:]
+    @Published private(set) var serviceProgress: [String: DashboardServiceProgress] = [:]
+    private var progressRevision = 0
     @Published var selected: String? {
         didSet {
             if selected != oldValue {
@@ -41,7 +219,9 @@ final class DashboardModel: ObservableObject {
     @Published private var branchReceipts: [String: BranchReceipt] = [:]
     @Published var alertText: String?
     @Published var log: LogContent?
-    @Published var message: String?
+    @Published var message: String? { didSet { messageNeedsAttention = false } }
+    @Published private(set) var messageNeedsAttention = false
+    @Published private(set) var configurationRevision = UUID()
     @Published var adoptionReview: LocalAdoptionPlan?
     @Published var resumeReview: ResumeDeletionPlan?
     @Published var archiveReview: LocalArchivePlan?
@@ -52,6 +232,49 @@ final class DashboardModel: ObservableObject {
     @Published private(set) var mampImportError: String?
     @Published var showsMAMPImportWarning = false
     @Published var requestedMode: StackMode?
+    private struct LaunchChoice: Codable {
+        var mode: StackMode?
+    }
+
+    private var launchChoice = LaunchChoice()
+    private var launchChoiceFile: URL { stack.home.appending(path: "dashboard-launch.json") }
+    var launchMode: StackMode { requestedMode ?? status?.mode ?? .site }
+
+    var canOpenHtdocs: Bool {
+        guard !busy, statusError == nil, let status, status.mode != .site,
+              serviceProgress["apache"] == nil else { return false }
+        return apache?.state == .running && apache?.responding == true
+    }
+
+    var regularLaunchSite: DashboardSite? { launchMode == .site ? selectedSite : nil }
+
+    @Published private var stopSavesDatabase = false
+
+    var regularStopLabel: String {
+        LaunchPresentation.stop(savesDatabase: stopSavesDatabase)
+    }
+
+    func stopLabel(for site: DashboardSite) -> String {
+        LaunchPresentation.stop(savesDatabase: site.usesDatabase)
+    }
+
+    var regularStartLabel: String {
+        LaunchPresentation.regularStart(mode: launchMode, site: regularLaunchSite?.name,
+            reapplying: regularLaunchSite?.published == true && apache?.state == .running)
+    }
+
+    func selectLaunchMethod(_ mode: StackMode) {
+        guard requestedMode != mode else { return }
+        requestedMode = mode
+        launchChoice.mode = mode
+        saveLaunchChoice()
+    }
+
+    private func saveLaunchChoice() {
+        do { try JSONEncoder().encode(launchChoice).write(to: launchChoiceFile, options: .atomic) }
+        catch { alertText = error.localizedDescription }
+    }
+
     @Published var requestedPHP: String?
     private var task: Task<Void, Never>?
     private var statusTask: Task<Void, Never>?
@@ -62,7 +285,7 @@ final class DashboardModel: ObservableObject {
     private let readStatus: (@Sendable (LocalStack) async throws -> StackStatus)?
 
     enum Panel: String, Identifiable {
-        case settings, diagnostics, createSite, importMAMP
+        case settings, databaseAdminSettings, diagnostics, createSite, importMAMP
         var id: Self { self }
     }
 
@@ -101,47 +324,105 @@ final class DashboardModel: ObservableObject {
 
     init(stack: LocalStack, statusTimeout: Duration = .seconds(5),
          readStatus: (@Sendable (LocalStack) async throws -> StackStatus)? = nil,
-         environmentPreferences: LocalEnvironmentPreferences? = nil, environment: LocalEnvironment? = nil) {
+         environmentPreferences: LocalEnvironmentPreferences? = nil, environment: LocalEnvironment? = nil,
+         readDatabaseObservation: @escaping @Sendable (LocalStack, DatabaseAdminTargetIdentity) throws -> DatabaseAdminStatus = {
+             try $0.observeDatabaseAdmin(target: $1.id, expectedIdentity: $1)
+         },
+         readDatabaseAdminStatus: @escaping @Sendable (LocalStack, DatabaseAdminTargetIdentity) throws -> DatabaseAdminStatus = {
+             try $0.databaseAdminStatus(target: $1.id, expectedIdentity: $1)
+         }) {
         self.stack = stack
+        let displayPreferences = try? stack.databaseAdminDisplayPreferences()
+        accountRecords = displayPreferences?.identities
+        databaseAdminPHP = displayPreferences?.php
+        adminWebBlockKey = stack.adminWebBlockKey
         self.statusTimeout = statusTimeout
         self.readStatus = readStatus
+        self.readDatabaseObservation = readDatabaseObservation
+        self.readDatabaseAdminStatus = readDatabaseAdminStatus
         self.environmentPreferences = environmentPreferences
         environmentOverride = environment?.usesEnvironmentVariable ?? false
         environmentWarning = environment?.warning
         pendingEnvironmentChoice = environment?.pendingChoice
+        if FileManager.default.fileExists(atPath: launchChoiceFile.path) {
+            do {
+                launchChoice = try JSONDecoder().decode(LaunchChoice.self, from: Data(contentsOf: launchChoiceFile))
+                requestedMode = launchChoice.mode
+            } catch { alertText = error.localizedDescription }
+        }
     }
 
     var busy: Bool { operation != nil || quitState != .idle }
     var apache: ServiceStatus? { status?.services.first { $0.service == "apache" } }
     var availablePHP: [PHPInstallation] { installations.filter { $0.fpm != nil } }
 
+    var serviceGroups: DashboardServiceGroups {
+        let sites = configuration?.sites ?? []
+        var phpVersions: [String: String] = [:]
+        for installation in availablePHP {
+            phpVersions[installation.series] = installation.version
+        }
+        for site in sites {
+            if let series = site.php, let version = siteStatus(site)?.version, version.hasPrefix(series + ".") {
+                phpVersions[series] = version
+            }
+        }
+        return DashboardServiceGroups(statuses: status?.services ?? [], progress: serviceProgress,
+            statusFailed: statusError != nil, versions: serviceVersions, phpVersions: phpVersions,
+            expectedPHP: sites.compactMap(\.php) + availablePHP.map(\.series))
+    }
+
     func canRestore(_ generation: GenerationSummary, in info: SiteGenerations) -> Bool {
         !busy && !info.pending && !generation.pruned
     }
 
-    func openSettings() {
+    func openSettings() { openSettings(panel: .settings) }
+
+    func openDatabaseAdminSettings() { openSettings(panel: .databaseAdminSettings) }
+
+    private func openSettings(panel destination: Panel) {
         guard !busy, panel == nil, !showingHelp, !choosingSharedRoot, restore == nil, alertText == nil,
               adoptionReview == nil, resumeReview == nil, archiveReview == nil, deleteReview == nil,
               connectionInfo == nil, log == nil, branchRequest == nil else { return }
         retention = nil
-        panel = .settings
+        panel = destination
+    }
+
+    private func refreshServiceProgress() async {
+        guard configuration != nil else { return }
+        progressRevision += 1
+        let revision = progressRevision
+        let tracked = Set(serviceProgress.keys)
+        let databaseOnly = databaseAdminWorking && !busy
+        let progress = await Task.detached { [stack, status] in
+            stack.serviceProgress(previous: status?.services ?? [], tracked: tracked)
+        }.value
+        guard revision == progressRevision else { return }
+        if databaseOnly {
+            if progress["mariadb"] != serviceProgress["mariadb"] { serviceProgress["mariadb"] = progress["mariadb"] }
+        } else if progress != serviceProgress {
+            serviceProgress = progress
+        }
     }
 
     func monitor() async {
+        dashboardObservesDatabase = true
+        databaseObservationOnActivation = true
         reloadPHP()
         var nextCheck = ContinuousClock.now + .seconds(10)
         while !Task.isCancelled {
             do { try await Task.sleep(for: .milliseconds(400)) }
             catch { return }
-            if busy || !serviceTransitions.isEmpty {
-                let transitions = await Task.detached { [stack] in stack.serviceTransitions() }.value
-                if transitions != serviceTransitions { serviceTransitions = transitions }
-            }
+            if busy || databaseAdminWorking { await refreshServiceProgress() }
             if ContinuousClock.now >= nextCheck {
                 if configuration != nil { checkStatus() }
                 nextCheck = ContinuousClock.now + .seconds(10)
             }
         }
+    }
+
+    func reloadSites() {
+        update(appText("dashboardModel.reloading-sites")) { _, _ in }
     }
 
     func reloadPHP() {
@@ -226,12 +507,11 @@ final class DashboardModel: ObservableObject {
 
     func createSite(id: String, name: String?, path: String?, kind: SiteKind, php: String?,
                     database: Bool, existingFolder: Bool, wordpress: WordPressSetup?) {
-        update(appText("dashboardModel.creating-site")) { stack, model in
+        update(appText("dashboardModel.creating-site"), selectOnSuccess: { _ in id }) { stack, model in
             try await Self.background(stack) {
                 try $0.createSite(id: id, path: path, kind: kind, php: php, database: database,
                                   name: name, existingFolder: existingFolder, wordpress: wordpress)
             }
-            model.selected = id
             model.message = appText("dashboardModel.created-site", String(describing: id))
         }
     }
@@ -243,14 +523,17 @@ final class DashboardModel: ObservableObject {
         showsMAMPImportWarning = false
     }
 
-    func importMAMPSite(folder: URL, id: String, name: String?, php: String?) {
+    func importMAMPSite(folder: URL, id: String, name: String?, php: String?,
+                        perform: (@Sendable (LocalStack, (MAMPSiteImportStage) -> Void) throws -> MAMPSiteImportResult)? = nil) {
         guard !busy else { return }
         resetMAMPImport()
         mampImportStage = .preflight
-        update(MAMPSiteImportStage.preflight.label) { stack, model in
+        update(MAMPSiteImportStage.preflight.label,
+               selectOnSuccess: { $0.mampImportResult == nil ? nil : id }) { stack, model in
             let (stages, continuation) = AsyncStream.makeStream(of: MAMPSiteImportStage.self)
             let worker = Task.detached {
                 defer { continuation.finish() }
+                if let perform { return try perform(stack) { continuation.yield($0) } }
                 return try stack.importMAMPSite(folder: folder, id: id, name: name, php: php) {
                     continuation.yield($0)
                 }
@@ -261,8 +544,6 @@ final class DashboardModel: ObservableObject {
             }
             do {
                 model.mampImportResult = try await worker.value
-                model.selected = id
-                model.requestedMode = .site
             } catch {
                 let failure = MAMPImportFailure.wrapping(error, at: model.mampImportStage ?? .preflight)
                 model.mampImportError = await model.safeError(failure)
@@ -276,8 +557,7 @@ final class DashboardModel: ObservableObject {
         update(appText("dashboardModel.reviewing-deletion-plan")) { stack, model in
             model.deleteReview = try await Self.background(stack) {
                 let keep = try $0.siteDeletionPlan(id: id)
-                let trash = keep.canTrashFolder ? try $0.siteDeletionPlan(id: id, deleteFolder: true) : nil
-                return DeleteReview(keepFolder: keep, trashFolder: trash)
+                return DeleteReview(keepFolder: keep, trashFolder: keep.selectingFolderForTrash())
             }
         }
     }
@@ -362,7 +642,7 @@ final class DashboardModel: ObservableObject {
             startFromLatest(id, local: local, latest: latest, reviewedHistory: info.fingerprint)
             return
         }
-        update(appText("dashboardModel.starting-site")) { stack, model in
+        update(appText("dashboardModel.starting-site"), observeDatabaseAfter: true) { stack, model in
             try await Self.background(stack) { try $0.start(site: id) }
             model.requestedMode = .site
             model.branchErrors[id] = nil
@@ -370,19 +650,21 @@ final class DashboardModel: ObservableObject {
     }
 
     func startHtdocs(php: String?) {
-        update(appText("dashboardModel.starting-htdocs")) { stack, model in
-            try await Self.background(stack) { try $0.startHtdocs(php: php) }
+        update(appText("dashboardModel.starting-htdocs"), observeDatabaseAfter: true) { stack, model in
+            model.message = try await Self.background(stack) { try $0.startHtdocs(php: php) }
             model.requestedMode = php == nil ? .apache : .apachePHP
             model.requestedPHP = php
         }
     }
 
     func stop() {
-        update(appText("dashboardModel.stopping-and-saving")) { stack, model in
+        let progress = stopSavesDatabase ? "dashboardModel.stopping-and-saving" : "dashboardModel.stopping-services"
+        update(appText(progress), observeDatabaseAfter: true) { stack, model in
             model.message = nil
             let failedSites = model.failedSaves
             let report = try await Self.background(stack) { try $0.stopAndSave(retrying: failedSites) }
             model.message = report.text
+            model.messageNeedsAttention = report.requiresAttention
             model.failedSaves.removeAll()
         }
     }
@@ -392,8 +674,9 @@ final class DashboardModel: ObservableObject {
     }
 
     func save(_ id: String) {
-        update(appText("dashboardModel.stopping-saving-site")) { _, model in
-            try await model.saveSite(id, keepingServices: false)
+        let savesDatabase = configuration?.sites.first { $0.id == id }?.usesDatabase ?? true
+        update(appText(savesDatabase ? "dashboardModel.stopping-saving-site" : "dashboardModel.stopping-site")) { _, model in
+            try await model.saveSite(id, keepingServices: false, savesDatabase: savesDatabase)
         }
     }
 
@@ -403,13 +686,14 @@ final class DashboardModel: ObservableObject {
         }
     }
 
-    private func saveSite(_ id: String, keepingServices: Bool) async throws {
+    private func saveSite(_ id: String, keepingServices: Bool, savesDatabase: Bool = true) async throws {
         savingSite = id
         message = nil
         defer { savingSite = nil }
         do {
             let report = try await Self.background(stack) { try $0.saveForDashboard(site: id, keepingServices: keepingServices) }
-            message = report.text ?? appText("dashboardModel.there-are-no-new-local-changes-save")
+            message = report.text ?? (savesDatabase ? appText("dashboardModel.there-are-no-new-local-changes-save") : nil)
+            messageNeedsAttention = report.requiresAttention
             failedSaves.remove(id)
         } catch {
             failedSaves.insert(id)
@@ -425,7 +709,7 @@ final class DashboardModel: ObservableObject {
     }
 
     func startFromLatest(_ id: String, local: String, latest: GenerationSummary, reviewedHistory: String?) {
-        update(appText("dashboardModel.verifying-restoring-generation")) { stack, model in
+        update(appText("dashboardModel.verifying-restoring-generation"), observeDatabaseAfter: true) { stack, model in
             model.message = nil
             let backup = try await Self.background(stack) { try $0.startFromLatest(site: id, local: local, latest: latest.id, reviewedHistory: reviewedHistory) }
             model.requestedMode = .site
@@ -438,6 +722,7 @@ final class DashboardModel: ObservableObject {
 
     func selectSite(_ id: String?) {
         if selected != id { selected = id }
+        if selectedSite != nil { selectLaunchMethod(.site) }
         if let id { openBranchDialog(id) }
     }
 
@@ -506,7 +791,7 @@ final class DashboardModel: ObservableObject {
         branchRequest = nil
         branchErrors[request.site] = nil
         branchReceipts[request.site] = nil
-        update(appText("dashboardModel.verifying-restoring-generation")) { stack, model in
+        update(appText("dashboardModel.verifying-restoring-generation"), observeDatabaseAfter: request.startAfterAdoption) { stack, model in
             do {
                 let backup = try await Self.background(stack) {
                     try $0.restoreReviewedBranchForDashboard(site: request.site, generation: head.id,
@@ -609,41 +894,74 @@ final class DashboardModel: ObservableObject {
         )
     }
 
+    var quitProgressLabel: String? {
+        if quitState == .preparing, stopSavesDatabase {
+            return appText("dashboardModel.preparing-database-save")
+        }
+        if quitState == .saving, let quitSaveName {
+            return appText("dashboardModel.saving-site-before-quit", quitSaveName)
+        }
+        return quitState.progressLabel
+    }
+
     func requestQuit(completion: @escaping (Bool) -> Void, showSaveReport: @escaping (String) -> Void = { _ in },
+                     displayProgress: @escaping () -> Void = {},
+                     waitForPreparationFrame: @escaping () async -> Void = {},
                      choose: @escaping (String) -> QuitChoice) {
         guard quitState.request() else { return }
+        quitPreparationDrawn = false
+        quitLog.info("DB save preparation state published")
         branchRequest = nil
         invalidateStatusCheck()
+        databaseAdminRefresh?.cancel()
+        databaseAdminRefresh = nil
+        databaseAdminChecking = false
+        automaticDatabaseCheck = false
+        databaseObservationRetryPending = false
+        databaseObservationAfterOperation = false
+        databaseObservationOnActivation = false
         let pending = task
+        let admin = databaseAdminAction
+        stack.beginDatabaseAdminTermination()
         Task {
-            await pending?.value
+            displayProgress()
+            await admin?.value
+            await waitForPreparationFrame()
+            if let pending {
+                quitLog.info("Waiting for the dashboard operation")
+                await pending.value
+                quitLog.info("Dashboard operation completed")
+            }
             var save = true
             var retrying = failedSaves
             while true {
-                operation = save ? appText("dashboardModel.saving-sites-stopping-services-before-quitting") : appText("dashboardModel.stopping-services")
                 do {
-                    let saveChanges = save
-                    let sites = retrying
-                    let report = try await Self.background(stack) { try $0.shutDown(saveChanges: saveChanges, retrying: sites) }
-                    if let text = report.text { showSaveReport(text) }
-                    operation = nil
+                    let report = try await performShutdown(save: save, retrying: retrying, display: displayProgress)
+                    quitSaveName = nil
+                    if let text = report.text {
+                        quitState.showingSaveReport()
+                        showSaveReport(text)
+                    }
                     quitState.finish()
                     completion(true)
                     return
                 } catch {
                     if let failure = error as? ShutdownSaveFailure { retrying = failure.attemptedSites }
-                    await refreshConfiguration()
+                    quitSaveName = nil
                     quitState.fail()
-                    operation = nil
+                    await refreshConfiguration()
                     switch choose(await safeError(error)) {
                     case .retry:
-                        if save { quitState.retry() }
-                        else { quitState.discard() }
+                        if save {
+                            quitState.retry()
+                            displayProgress()
+                        } else { quitState.discard() }
                     case .discard:
                         quitState.confirmDiscard()
                         save = false
                         quitState.discard()
                     case .cancel:
+                        stack.cancelDatabaseAdminTermination()
                         quitState.cancel()
                         if configuration != nil { checkStatus() }
                         completion(false)
@@ -654,45 +972,105 @@ final class DashboardModel: ObservableObject {
         }
     }
 
+    func recordQuitPreparationFrame() {
+        guard quitState == .preparing, !quitPreparationDrawn else { return }
+        quitPreparationDrawn = true
+        quitLog.info("DB save preparation frame drawn")
+    }
+
+    private func performShutdown(save: Bool, retrying: Set<String>, display: () -> Void) async throws -> DatabaseSaveReport {
+        let (events, continuation) = AsyncStream<(LocalStack.ShutdownProgress, DispatchSemaphore)>.makeStream()
+        let worker = Task.detached(priority: .userInitiated) { [stack] in
+            defer { continuation.finish() }
+            return try stack.shutDown(saveChanges: save, retrying: retrying) { phase in
+                let rendered = DispatchSemaphore(value: 0)
+                continuation.yield((phase, rendered))
+                rendered.wait()
+            }
+        }
+        for await (phase, rendered) in events {
+            await showQuitProgress(phase, display: display)
+            rendered.signal()
+        }
+        return try await worker.value
+    }
+
+    private func showQuitProgress(_ phase: LocalStack.ShutdownProgress, display: () -> Void) async {
+        let previous = quitProgressLabel
+        quitState.show(phase)
+        if case .saving(let name) = phase { quitSaveName = name }
+        else { quitSaveName = nil }
+        if quitProgressLabel != previous {
+            // Allow SwiftUI to commit the updated footer before the worker continues.
+            try? await Task.sleep(for: .milliseconds(50))
+            display()
+        }
+    }
+
     enum QuitChoice { case retry, discard, cancel }
 
     private func execute(_ label: String, _ action: @escaping @Sendable (LocalStack) throws -> Void) {
         update(label) { stack, _ in try await Self.background(stack, action) }
     }
 
-    private func update(_ label: String, environmentSwitch: Bool = false,
+    private func update(_ label: String, environmentSwitch: Bool = false, observeDatabaseAfter: Bool = false,
+                        selectOnSuccess: ((DashboardModel) -> String?)? = nil,
                         _ action: @escaping (LocalStack, DashboardModel) async throws -> Void) {
         guard !busy else { return }
         if environmentSwitch { environmentError = nil }
+        if observeDatabaseAfter || !databaseObservationRetryPending { cancelDatabaseObservation() }
         invalidateStatusCheck()
         operation = label
         task = Task {
-            do { try await action(stack, self) }
+            var siteToSelect: String?
+            do {
+                try await action(stack, self)
+                siteToSelect = selectOnSuccess?(self)
+            }
             catch {
                 let message = await safeError(error)
                 if environmentSwitch { environmentError = message }
-                else { alertText = message }
+                else {
+                    alertText = message
+                    self.message = message
+                    messageNeedsAttention = true
+                }
             }
-            await refreshConfiguration()
+            // Capture even short operations and keep the result until status() returns.
+            await refreshServiceProgress()
+            await refreshConfiguration(selecting: siteToSelect)
             operation = nil
             task = nil
-            if configuration != nil { checkStatus() }
+            if observeDatabaseAfter && dashboardObservesDatabase { databaseObservationAfterOperation = true }
+            resumeRequestedDatabaseObservation()
+            if configuration != nil { checkStatus(retryDatabaseObservation: false) }
         }
     }
 
     @discardableResult
-    private func refreshConfiguration() async -> Bool {
+    private func refreshConfiguration(selecting id: String? = nil) async -> Bool {
         do {
-            configuration = try await Self.background(stack) { try $0.dashboard() }
+            let hadConfiguration = configuration != nil
+            let (dashboard, savesDatabase) = try await Self.background(stack) { [failedSaves] stack in
+                (try stack.dashboard(), stack.stopSavesDatabase(retrying: failedSaves))
+            }
+            stopSavesDatabase = savesDatabase
+            configuration = dashboard
+            configurationRevision = UUID()
             if configuration == nil {
                 status = nil
+                progressRevision += 1
+                serviceProgress = [:]
                 statusError = nil
             }
             if let request = branchRequest, branchDialog == nil {
                 branchRequest = nil
                 branchErrors[request.site] = appText("dashboardView.branch-recheck-required")
             }
-            if configuration?.sites.contains(where: { $0.id == selected }) != true {
+            if let id, dashboard?.sites.contains(where: { $0.id == id }) == true {
+                selected = id
+                if selectedSite != nil { selectLaunchMethod(.site) }
+            } else if (!hadConfiguration || selected != nil), configuration?.sites.contains(where: { $0.id == selected }) != true {
                 selected = configuration?.sites.first?.id
             }
             return true
@@ -701,25 +1079,33 @@ final class DashboardModel: ObservableObject {
                 branchRequest = nil
                 branchErrors[request.site] = appText("dashboardView.branch-recheck-required")
             }
-            message = await safeError(error)
+            let reason = await safeError(error)
+            message = reason
+            messageNeedsAttention = true
+            configurationRevision = UUID()
             statusError = appText("dashboardModel.cannot-load-dashboard-settings")
             return false
         }
     }
 
-    func checkStatus() {
+    func checkStatus(retryDatabaseObservation: Bool = true) {
         // dashboard() scans DB generations under the operation lock. Poll only runtime status.
         guard !busy else { return }
+        if retryDatabaseObservation && databaseObservationRetryPending { requestDatabaseObservation(showChecking: true) }
         if let statusTask {
             if statusTask.isCancelled { statusRefreshRequested = true }
             return
         }
-        statusTask = Task.detached { [weak self, stack, readStatus, installations] in
+        statusTask = Task.detached { [weak self, stack, readStatus, installations, failedSaves] in
             do {
                 let result: StackStatus
                 if let readStatus { result = try await readStatus(stack) }
                 else { result = try await stack.status(checkPages: true, detectedPHP: installations) }
-                await self?.finishStatusCheck(status: result, error: nil)
+                let instance = stack.databaseAdminRunningTarget()
+                let legacyWeb = stack.adminWebBlockKey
+                await self?.setDatabaseAdminRuntime(instance: instance, legacyWeb: legacyWeb)
+                let savesDatabase = stack.stopSavesDatabase(retrying: failedSaves)
+                await self?.finishStatusCheck(status: result, error: nil, savesDatabase: savesDatabase)
             } catch {
                 await self?.finishStatusCheck(status: nil, error: appText("dashboardModel.cannot-check-service-status"))
             }
@@ -739,19 +1125,25 @@ final class DashboardModel: ObservableObject {
         statusTimeoutTask = nil
     }
 
-    private func finishStatusCheck(status: StackStatus?, error: String?) {
+    private func finishStatusCheck(status: StackStatus?, error: String?, savesDatabase: Bool = false) {
         // Keep the worker registered until it exits, even if a filesystem read ignores cancellation.
         let invalidated = statusTask?.isCancelled == true
         let retry = statusRefreshRequested
         invalidateStatusCheck()
         statusTask = nil
         if invalidated {
-            if retry { checkStatus() }
+            if retry { checkStatus(retryDatabaseObservation: false) }
             return
         }
         if let status {
             sitesAwaitingStatus.removeAll()
             self.status = status
+            stopSavesDatabase = savesDatabase
+            progressRevision += 1
+            serviceProgress = [:]
+            if let database = status.services.first(where: { $0.service == "mariadb" }) {
+                observeDatabaseAdmin(.stack, state: database.state, at: database.checkedAt)
+            }
         }
         statusError = error
     }
@@ -768,6 +1160,281 @@ final class DashboardModel: ObservableObject {
 
     private static func background<T: Sendable>(_ stack: LocalStack,
                                                  _ action: @escaping @Sendable (LocalStack) throws -> T) async throws -> T {
-        try await Task.detached(priority: .userInitiated) { try action(stack) }.value
+        let language = Localization.languageOverride
+        return try await Task.detached(priority: .userInitiated) {
+            try Localization.$languageOverride.withValue(language) { try action(stack) }
+        }.value
     }
+}
+
+extension DashboardModel {
+    private func setDatabaseAdminRuntime(instance: DatabaseAdminTargetIdentity?, legacyWeb: String?) {
+        guard !Task.isCancelled else { return }
+        if adminWebBlockKey != legacyWeb { adminWebBlockKey = legacyWeb }
+        guard !busy, !databaseAdminWorking else { return }
+        adminWebObservation = (instance, Date())
+        if dashboardObservesDatabase, let status = databaseAdminStatus,
+           instance != databaseAdminInstance || databaseWebStatusDisagrees(status, with: instance) {
+            invalidateDatabaseStatus(databaseAdminSelection)
+        } else if !databaseAdminChecking {
+            databaseAdminInstance = instance
+        }
+    }
+
+    private func databaseWebStatusDisagrees(_ checked: DatabaseAdminStatus,
+                                            with instance: DatabaseAdminTargetIdentity?) -> Bool {
+        if let instance { return instance.id != checked.instanceTarget }
+        return checked.instanceRunning
+    }
+
+    private func observeDatabaseAdmin(_ target: DatabaseAdminTargetIdentity, state: ServiceState?, at date: Date = Date()) {
+        let previous = adminObservations[target]
+        let observation = DatabaseObservation(state: state, date: date)
+        adminObservations[target] = observation
+        if let status = adminStatuses[target], databaseStatusDisagrees(status, with: observation, after: previous) {
+            invalidateDatabaseStatus(target)
+        } else if state != .running, adminConnections[target]?.configured == true {
+            adminConnections[target] = nil
+        }
+    }
+
+    private func databaseStatusDisagrees(_ checked: DatabaseAdminStatus, with light: DatabaseObservation, after previous: DatabaseObservation?) -> Bool {
+        guard previous == nil || previous?.state != light.state else { return false }
+        return light.state == nil || (light.state == .running) != checked.databaseRunning ||
+            (light.state == .unresponsive) != (checked.blocked == .databaseUnresponsive)
+    }
+
+    private func invalidateDatabaseStatus(_ target: DatabaseAdminTargetIdentity) {
+        adminStatuses[target] = nil
+        adminConnections[target] = nil
+        if dashboardObservesDatabase {
+            adminCheckedAt[target] = nil
+            if target == databaseAdminSelection, !databaseObservationRetryPending {
+                requestDatabaseObservation(showChecking: true)
+            }
+        }
+    }
+
+    var databaseAdminGuidance: (reason: String, next: String)? {
+        DatabaseAdminPresentation.guidance(status: databaseAdminStatus)
+    }
+
+    func dashboardBecameActive() {
+        dashboardObservesDatabase = true
+        guard databaseAdminRefresh == nil else { return }
+        databaseObservationOnActivation = true
+        resumeRequestedDatabaseObservation()
+    }
+
+    private func resumeRequestedDatabaseObservation() {
+        guard !busy, !databaseAdminWorking, databaseAdminRefresh == nil,
+              !databaseObservationRetryPending, databaseObservationAfterOperation || databaseObservationOnActivation else { return }
+        let showChecking = databaseObservationAfterOperation
+        databaseObservationAfterOperation = false
+        databaseObservationOnActivation = false
+        requestDatabaseObservation(showChecking: showChecking)
+    }
+
+    private func requestDatabaseObservation(showChecking: Bool = false) {
+        guard dashboardObservesDatabase, !busy, !databaseAdminWorking,
+              databaseAdminRefresh == nil else { return }
+        databaseObservationOnActivation = false
+        refreshDatabaseAdmin(target: databaseAdminSelection, automatic: true,
+                             showChecking: showChecking || databaseObservationRetryPending)
+    }
+
+    private func cancelDatabaseObservation() {
+        guard automaticDatabaseCheck else { return }
+        databaseAdminRefresh?.cancel()
+        databaseAdminRefresh = nil
+        automaticDatabaseCheck = false
+        databaseObservationRetryPending = false
+        databaseAdminChecking = false
+    }
+
+    func refreshDatabaseAdmin() {
+        guard !databaseAdminInteractionLocked else { return }
+        cancelDatabaseObservation()
+        adminMessages[databaseAdminSelection] = nil
+        refreshDatabaseAdmin(target: databaseAdminSelection)
+    }
+
+    private func refreshDatabaseAdmin(target: DatabaseAdminTargetIdentity, automatic: Bool = false, showChecking: Bool = true) {
+        guard quitState == .idle else { return }
+        automaticDatabaseCheck = automatic
+        databaseObservationShowsChecking = showChecking
+        databaseObservationRetryPending = false
+        if automatic && showChecking { databaseObservationAfterOperation = false }
+        databaseAdminChecking = true
+        let read = automatic ? readDatabaseObservation : readDatabaseAdminStatus
+        let previous = adminObservations[target]
+        let previousWebTarget = databaseAdminInstance
+        let started = Date()
+        databaseAdminRefresh = Task {
+            var superseded = false
+            defer {
+                if !Task.isCancelled {
+                    databaseAdminRefresh = nil
+                    databaseAdminChecking = databaseObservationRetryPending
+                    automaticDatabaseCheck = databaseObservationRetryPending
+                    if superseded { requestDatabaseObservation(showChecking: true) }
+                    resumeRequestedDatabaseObservation()
+                }
+            }
+            do {
+                let (status, instance) = try await Self.background(stack) {
+                    (try read($0, target), $0.databaseAdminRunningTarget())
+                }
+                guard !Task.isCancelled else { return }
+                let databaseChanged = adminObservations[target].map {
+                    $0.date >= started && databaseStatusDisagrees(status, with: $0, after: previous)
+                } ?? false
+                let webChanged = adminWebObservation.map {
+                    $0.date >= started && $0.target != previousWebTarget &&
+                        ($0.target != instance || databaseWebStatusDisagrees(status, with: $0.target))
+                } ?? false
+                if databaseChanged || webChanged {
+                    invalidateDatabaseStatus(target)
+                    if !dashboardObservesDatabase { adminCheckedAt[target] = Date() }
+                    superseded = dashboardObservesDatabase
+                    return
+                }
+                adminObservationErrors[target] = nil
+                adminStatuses[target] = status
+                adminCheckedAt[target] = Date()
+                adminSoftware = status
+                databaseAdminInstance = instance
+                databaseAdminPHP = status.selectedPHP
+                if adminConnections[target] != nil { adminConnections[target] = status.connection }
+            } catch is DatabaseObservationBusy where automatic {
+                databaseObservationShowsChecking = true
+                databaseObservationRetryPending = true
+            } catch {
+                let detail = await safeError(error)
+                let (instance, recorded) = (try? await Self.background(stack) { stack in
+                    let recorded = (try? stack.databaseAdminDisplayPreferences().identities.contains(target)) == true
+                    return (stack.databaseAdminRunningTarget(), recorded)
+                }) ?? (nil, false)
+                guard !Task.isCancelled else { return }
+                databaseAdminInstance = instance
+                if recorded {
+                    if accountRecords == nil { accountRecords = [] }
+                    accountRecords?.insert(target)
+                } else {
+                    accountRecords?.remove(target)
+                }
+                adminStatuses[target] = nil
+                adminConnections[target] = nil
+                adminCheckedAt[target] = Date()
+                if automatic { adminObservationErrors[target] = detail; return }
+                adminObservationErrors[target] = nil
+                if case .message(let earlier) = adminMessages[target], earlier != detail {
+                    adminMessages[target] = .message(earlier + "\n" + detail)
+                } else {
+                    adminMessages[target] = .init(error: detail)
+                }
+            }
+        }
+    }
+
+    func controlDatabaseService(start: Bool) {
+        guard (start ? databaseStartBlock : databaseStopBlock) == nil else { return }
+        performDatabaseAdminAction { stack, target in
+            if start { try stack.startDatabaseService(target: target.id, expectedIdentity: target) }
+            else { try stack.stopDatabaseService(target: target.id, expectedIdentity: target) }
+            return .databaseChanged
+        }
+    }
+
+    func openDatabaseAdmin() {
+        performDatabaseAdminAction { stack, target in
+            let result = try stack.openDatabaseAdminResult(target: target.id, expectedIdentity: target)
+            return .open(result.url, result.startedDatabase)
+        }
+    }
+
+    func stopDatabaseAdmin() {
+        guard databaseCloseBlock == nil else { return }
+        performDatabaseAdminAction { stack, target in
+            try stack.stopDatabaseAdmin(expectedIdentity: target)
+            return .stopped
+        }
+    }
+
+    func showDatabaseAdminConnection() {
+        performDatabaseAdminAction(observeAfter: false) { stack, target in
+            .info(try stack.databaseAdminInfo(target: target.id, expectedIdentity: target))
+        }
+    }
+
+    func selectDatabaseAdminPHP(_ series: String) {
+        performDatabaseAdminAction(observeAfter: false) { stack, _ in
+            try stack.setDatabaseAdminPHP(series: series)
+            return .changedPHP(series)
+        }
+    }
+
+    func submitDatabaseAdminPassword(_ draft: inout DatabaseAdminPasswordDraft) {
+        guard !databaseAdminInteractionLocked, draft.validationError == nil else { return }
+        let password = draft.password
+        draft = .init()
+        performDatabaseAdminAction(failureGuidance: appText("databaseAdmin.setup-retry")) { stack, target in
+            try stack.setDatabaseAdminPassword(target: target.id, password: password, expectedIdentity: target)
+            return .passwordSet
+        }
+    }
+
+    private enum DatabaseAdminAction: Sendable {
+        case open(URL, Bool), databaseChanged, info(DatabaseAdminConnection), changedPHP(String), passwordSet, stopped
+    }
+
+    private func performDatabaseAdminAction(failureGuidance: String? = nil, observeAfter: Bool = true,
+                                            _ action: @escaping @Sendable (LocalStack, DatabaseAdminTargetIdentity) throws -> DatabaseAdminAction) {
+        guard !databaseAdminInteractionLocked else { return }
+        cancelDatabaseObservation()
+        let target = databaseAdminSelection
+        databaseAdminWorking = true
+        adminMessages[target] = nil
+        databaseAdminAction = Task {
+            defer {
+                databaseAdminWorking = false
+                if observeAfter { refreshDatabaseAdmin(target: target, automatic: true) }
+                resumeRequestedDatabaseObservation()
+            }
+            do {
+                let result = try await Self.background(stack) { try action($0, target) }
+                guard quitState == .idle else { return }
+                switch result {
+                case .databaseChanged:
+                    adminStatuses[target] = nil
+                    adminConnections[target] = nil
+                case .open(let url, let started):
+                    var notices = started ? [appText("databaseAdmin.auto-started")] : []
+                    if !NSWorkspace.shared.open(url) { notices.append(appText("databaseAdmin.browser-failed")) }
+                    if !notices.isEmpty { adminMessages[target] = .message(notices.joined(separator: " ")) }
+                case .info(let connection):
+                    adminConnections[target] = connection
+                case .passwordSet:
+                    if accountRecords == nil { accountRecords = [] }
+                    accountRecords?.insert(target)
+                    adminMessages[target] = .message(appText("databaseAdmin.password-saved"))
+                case .stopped:
+                    databaseAdminInstance = nil
+                    adminMessages[target] = .message(appText("databaseAdmin.web-closed"))
+                case .changedPHP(let series):
+                    databaseAdminPHP = series
+                    adminStatuses.removeAll() // Compatibility blocks refer to the previous series.
+                    databaseAdminInstance = nil
+                }
+            } catch {
+                let reason = await safeError(error)
+                adminStatuses[target] = nil
+                adminConnections[target] = nil
+                adminCheckedAt[target] = Date()
+                adminMessages[target] = .init(error: reason, retry: failureGuidance)
+            }
+            await refreshServiceProgress()
+        }
+    }
+
 }

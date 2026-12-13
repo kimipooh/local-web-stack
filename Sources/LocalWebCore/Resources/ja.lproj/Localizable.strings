@@ -33,6 +33,9 @@
 "database.local-database-or-account-same-name-already" = "同名のローカル DB またはアカウントがすでにあります（%1$@）";
 "database.mariadb-data-directory-contains-unrecognized-files" = "MariaDB データ領域に未識別のファイルがあります";
 "database.mariadb-dump-failed-exit-code" = "MariaDB のダンプに失敗しました（終了コード %1$@）";
+"database.mariadb-not-responding" = "MariaDB が応答しません。しばらく待って再試行してください。MariaDB のログは %1$@ で確認できます。";
+"database.startup-process-exited" = "MariaDB が起動中に終了しました。MariaDB のログ（%1$@）を確認し、起動を再試行してください。";
+"database.startup-timed-out" = "MariaDB の起動待ちが時間切れになりました。MariaDB のログ（%1$@）を確認し、しばらく待って起動を再試行してください。";
 "database.mariadb-stopped" = "MariaDB が停止しています";
 "database.none-no-database-existed-before-deletion" = "なし（削除前の DB なし）";
 "database.restart-mariadb-because-its-startup-data-directory" = "MariaDB の起動時のデータ領域を確認できないため、再起動が必要です。";
@@ -66,6 +69,10 @@
 "deletionRecovery.resume-from-interrupted-deletion" = "。「中断した削除」から再開できます";
 "deletionRecovery.site-creation-id-path-or-database-name" = "削除記録のサイト・作成 ID・パス・DB 名が一致しません";
 "deletionRecovery.site-folder-changed" = "サイトフォルダが変わりました";
+"deletionRecovery.trash-failed-registration-and-folder-restored" = "。サイトの登録は残っており、フォルダは元の場所にあります。エラーの原因を解消してから、サイトの削除をやり直せます。";
+"deletionRecovery.trash-retry-registration-removed" = "。サイトの登録は削除済みです";
+"deletionRecovery.trash-retry-folder-remains" = "。フォルダは元の場所に残っています";
+"deletionRecovery.trash-retry-options" = "。エラーの原因を解消してから「削除を完了」でやり直せます。フォルダを残す場合は「中断記録を破棄」を選んでください。";
 "discovery.active-developer-directory" = "開発ツールの選択先: %1$@";
 "discovery.apache-port" = "Apache ポート";
 "discovery.app" = "  アプリ: %1$@";
@@ -117,6 +124,7 @@
 "generations.there-are-unsaved-local-changes" = "未保存のローカル作業があります";
 "health.another-file-exists-at-socket-path" = "ソケットの場所に別のファイルがあります: %1$@";
 "health.cannot-check-port" = "ポート %1$@ を確認できません: %2$@";
+"health.listen-address-unavailable" = "この Mac に IP アドレス %1$@ がありません。ネットワークの接続や IP アドレスが変わった可能性があります。";
 "health.health-check-response-too-large" = "ヘルスチェック応答が大きすぎます";
 "health.health-check-timed-out" = "ヘルスチェックがタイムアウトしました";
 "health.port-use" = "ポート使用中: %1$@%2$@";
@@ -269,10 +277,12 @@
 "model.creation-id-does-not-match-or-origin" = "作成 ID が一致しないか、ローカル DB・状態・保留中ダンプの由来を確認できません。ローカルデータを退避してください。旧版由来で共有世代がない場合は、確認のうえ明示的に引き継ぐこともできます";
 "model.duplicate-database-name" = "DB 名が重複しています（%1$@）";
 "model.invalid-site-definition" = "サイト定義が不正です（%1$@）";
+"model.invalid-site-folder-path" = "サイト定義が不正です（%1$@）。パス「%2$@」には htdocs 内のフォルダまたはファイルを指定してください。";
 "model.saved-multisite-domain-localhost-does-not-match" = "マルチサイトの保存済みドメイン localhost:%1$@ と現在のサイト用ポート %2$@ が一致しません";
 "model.site-id-or-path-duplicated-or-one" = "サイト ID またはパスが重複・包含しています（%1$@）";
+"model.site-path-overlaps-another-site" = "サイト「%1$@」のパス「%2$@」が、サイト「%3$@」のパスと同じか、包含関係にあります。";
 "model.site-root-cannot-be-symbolic-link" = "サイトのルートにシンボリックリンクは使えません（%1$@）";
-"model.some-sites-are-published-use-stop-save" = "公開中のサイトがあります。htdocs を起動する前に、該当サイトで「停止して保存」を実行してください。対象サイトは %1$@ です。";
+"model.some-sites-are-published-use-stop-save" = "公開中のサイトがあります。htdocs を起動する前に、各サイトの詳細で、DB がない場合は「停止」、ある場合は「停止してDBを保存」を押してください。対象サイトは %1$@ です。";
 "model.trash" = "ゴミ箱";
 "operationPlan.plan-changed-reopen-plan" = "計画が変更されました。計画を開き直してください";
 "schemaComparison.cannot-retrieve-table-row-count-or-definition" = "テーブルの行数または定義を取得できません（%1$@）";
@@ -315,6 +325,17 @@
 "siteLifecycle.site-registration" = "サイト登録（%1$@）";
 "siteLifecycle.stop-publishing-htdocs-before-creating-wordpress-site" = "htdocs の公開を停止してから WordPress を作成してください";
 "siteLifecycle.stop-restart-htdocs-mode-remove-access-restrictions" = "削除したサイトのアクセス制限を解除するには、htdocs モードを停止して起動し直してください。";
+"siteLifecycle.wordpress-folder-kept" = "WordPress のフォルダは元の場所に残しました。";
+"siteLifecycle.wordpress-folder-missing" = "フォルダが存在しません";
+"siteLifecycle.wordpress-folder-not-directory" = "パスが実体のフォルダであることを確認できません";
+"siteLifecycle.wordpress-folder-not-trashed-reason" = "WordPress のフォルダはゴミ箱に移していません。%1$@。";
+"siteLifecycle.wordpress-folder-outside-htdocs" = "htdocs 内のフォルダを指定してください";
+"siteLifecycle.wordpress-folder-overlapping-deletion" = "サイト「%1$@」の中断した削除で使うフォルダと重なっています";
+"siteLifecycle.wordpress-folder-overlapping-site" = "サイト「%1$@」のフォルダと同じか、包含関係にあります";
+"siteLifecycle.wordpress-folder-select-checkbox" = "チェックするとゴミ箱に移します";
+"siteLifecycle.wordpress-folder-symbolic-link" = "パスにシンボリックリンクが含まれています";
+"siteLifecycle.wordpress-folder-trashed" = "WordPress のフォルダをゴミ箱に移しました。";
+"siteLifecycle.wordpress-folder-unverified" = "WordPress のフォルダと確認できません。直下に通常ファイルの wp-config.php または wp-load.php が必要です";
 "siteRegistry.cannot-find-requested-site-registration" = "対象のサイト登録が見つかりません（%1$@）";
 "siteRegistry.cannot-initialize-sites-json" = "sites.json を初期化できません";
 "siteRegistry.cannot-read-site-registry" = "サイト登録を読み取れません";
@@ -327,6 +348,7 @@
 "siteRegistry.site-registration-not-found" = "サイト登録が見つかりません（%1$@）";
 "siteRegistry.sites-json-missing-from-data-folder-already" = "使用済みの共有先に sites.json がありません。同期の到着または登録の復旧を待ってください（%1$@）";
 "softwareCheck.selected-apache-php-mode" = "「Apache＋PHP」で選択";
+"softwareCheck.installed-unknown-version" = "導入済み（バージョン不明）";
 "softwareCheck.unavailable" = "取得できません";
 "softwareCheck.used-by" = "%1$@ が使用";
 "softwareCheck.used-install-manage-apache-mariadb-php" = "Apache・MariaDB・PHP の導入と管理に使用";
@@ -419,6 +441,7 @@
 "stack.start-mariadb" = "MariaDB を起動してください";
 "stack.static-sites-don-t-support-php-or" = "静的サイトに PHP または DB は設定できません";
 "stack.stop-apache-before-migrating" = "先に Apache を停止してから移行してください";
+"stack.legacy-redmine-port" = "ポート %1$@ は以前の版の設定で使用されています。別のポートを選んでください。";
 "stack.stop-published-sites-before-changing-ports" = "公開中のサイトを停止してからポートを変更してください";
 "stack.stop-services-this-mac-before-switching-data" = "データ保存フォルダを切り替える前に、この Mac のサービスを停止してください";
 "stack.tables-or-row-counts-differ-check-schema" = "%1$@ のテーブルまたは行数が一致しません。SCHEMA.md を確認してください";
@@ -498,7 +521,6 @@
 "cli.interrupted-restore" = "中断した復元: %1$@";
 "cli.invalid-option" = "無効な指定または値の不足";
 "cli.keep-items" = "残すもの";
-"cli.kind-values" = "--kind には static、php、wordpress のいずれかを指定してください";
 "cli.logs-usage" = "logs <service> を指定してください";
 "cli.migrate-usage" = "migrate mamp-site | mamp-inspect | mamp-dump | mamp-compare | mamp-import を指定してください";
 "cli.migration-job" = "移行ジョブ: %1$@";
@@ -574,6 +596,7 @@
 "stack.stale-unchanged" = "%1$@（%2$@）には共有に新しい世代があります。ローカル DB に変更がないため保存は不要でした。";
 "stack.stale-protected" = "%1$@（%2$@）を共有には保存していません。%3$@ ローカルの退避先は %4$@ です。";
 
+"generations.shared-lock-unavailable" = "共有の保存先のロックを取得できません。同期または他の保存処理の終了後に再試行してください。";
 "generations.stale-upload" = "古い発行用一時ファイル（%1$@）があるため、整理はできません。";
 
 "retention.removed" = "%1$@ の整理で共有ダンプ %2$@ 件、ローカルバックアップ %3$@ 件を削除しました。";
@@ -581,3 +604,161 @@
 "retention.changed" = "整理中に履歴、設定または整理候補が変わりました。";
 "retention.record-failed" = "整理結果を記録できませんでした（%1$@）。";
 "retention.shared-off" = "全 Mac の更新確認前のため、共有ダンプの整理は無効です。";
+
+"operation.cleanup-also-failed" = "%1$@\n後片付けにも失敗しました。%2$@";
+
+
+
+
+
+"softwareCheck.apache-module-verified" = "Apache に含まれる（確認済み）";
+
+"dbAdmin.compatibility.requirementsUnavailable" = "要件を取得できない";
+"dbAdmin.compatibility.incompatible" = "要件を満たさない";
+"dbAdmin.compatibility.untested" = "未検証";
+"dbAdmin.compatibility.verified" = "動作確認済み";
+"dbAdmin.compatibility.startupError" = "起動時にエラー";
+"dbAdmin.server.shared" = "MariaDB";
+"dbAdmin.block.databaseStopped" = "対象 DB が稼働していません。";
+"dbAdmin.block.distributionMissing" = "phpMyAdmin が未導入です。";
+"dbAdmin.block.requirementsUnavailable" = "phpMyAdmin の版または PHP 要件を取得できません。";
+"dbAdmin.block.phpMissing" = "選択中の PHP が見つかりません。DB 管理には PHP-FPM が必要です。";
+"dbAdmin.block.incompatible" = "選択中の PHP は phpMyAdmin の要件を満たしません。";
+"dbAdmin.next.databaseStopped" = "選択した接続先の MariaDB を起動してください。";
+"dbAdmin.next.distributionMissing" = "Homebrew の phpMyAdmin を導入してください。";
+"dbAdmin.next.requirementsUnavailable" = "phpMyAdmin の配布ファイルを確認してください。";
+"dbAdmin.next.phpMissing" = "DB 管理用に利用可能な PHP 系列を選んでください。";
+"dbAdmin.next.incompatible" = "PHP の互換状態を確認し、要件を満たす系列を選んでください。";
+"dbAdmin.invalid-configuration" = "DB 管理用の %1$@ の設定を検証できません。";
+"dbAdmin.login-not-ready" = "phpMyAdmin のログイン画面が応答しません。ログを確認してください（%1$@）。";
+"dbAdmin.shutdown-unverified" = "DB 管理用の %1$@ が停止したことを確認できません。";
+"dbAdmin.php-inspection-failed" = "PHP-FPM の版または拡張を確認できません。";
+"dbAdmin.extension-missing" = "PHP 拡張 %1$@ がありません。";
+"dbAdmin.php-required" = "必要な PHP の版は %1$@ です。";
+"cli.db-admin.usage" = "localweb db-admin <status|info|set-password|php|open|stop> を使ってください。";
+"cli.db-admin.running" = "稼働中";
+"cli.db-admin.stopped" = "停止中";
+"cli.db-admin.unknown" = "版不明";
+"cli.db-admin.missing" = "未導入";
+"cli.db-admin.selected-php" = "DB 管理用 PHP %1$@";
+"cli.db-admin.accounts" = "ログイン用アカウント %1$@";
+"cli.db-admin.instance" = "DB 管理インスタンス %1$@（%2$@）";
+"dbAdmin.block.unset" = "この接続先の管理専用アカウントは未設定です。";
+"dbAdmin.next.unset" = "対象の MariaDB を起動し、db-admin set-password --target <接続先> でパスワードを設定してください。";
+"dbAdmin.block.databaseUnresponsive" = "稼働中の DB が応答しないか、対象の所有情報を確認できません。";
+"dbAdmin.next.databaseUnresponsive" = "対象の MariaDB ログを確認し、しばらく待って再試行してください。";
+"dbAdmin.password-format" = "制御文字と改行を含まない 8〜128 文字で設定してください。";
+"dbAdmin.socket-admin-required" = "OS ユーザーが対象 MariaDB のソケットでアカウント管理とスキーマ権限の付与を行えることを確認し、設定をやり直してください。";
+"dbAdmin.login-steps" = "phpMyAdmin を開き、このユーザー名と接続先に設定したパスワードでログインしてください。";
+"cli.db-admin.configured" = "設定済み";
+"cli.db-admin.unset" = "未設定";
+"cli.db-admin.prompt" = "新しいパスワード: ";
+"cli.db-admin.confirm" = "パスワードを再入力: ";
+"cli.db-admin.input-failed" = "パスワードを読み取れません。端末または --password-stdin を使用してください。";
+"cli.db-admin.mismatch" = "入力したパスワードが一致しません。";
+
+"dbAdmin.observe-pin-volume" = "このボリュームのソケットは一時領域に固定できません。「状態を確認」で照合してください。";
+"dbAdmin.observe-web" = "稼働中の phpMyAdmin を照合するには「状態を確認」を押してください。";
+"dbAdmin.identity" = "MariaDB のプロセス、ソケット、データ領域の照合ができません。";
+"dbAdmin.starting" = "MariaDB は起動中です。受付開始後にもう一度確認してください。";
+"dbAdmin.start-site-first" = "一度サイトから起動すると、DB 単独の起動が使えるようになります。";
+"dbAdmin.maintenance" = "データベースを保守中です。";
+"dbAdmin.hold" = "DB 管理の保持";
+"dbAdmin.site" = "サイト配信";
+"dbAdmin.release" = "%1$@ が使用中です。phpMyAdmin を終了し、DB 管理の保持があれば MariaDB を停止してから再試行してください。";
+"dbAdmin.in-use" = "%1$@ が MariaDB を使用中です。使用中の phpMyAdmin を終了するか、表示されたサイトを停止してから、もう一度操作してください。";
+"dbAdmin.kept" = "%1$@ が使用中のため MariaDB は稼働を続けています。";
+"dbAdmin.previous-closed" = "直前の接続先 %1$@ の phpMyAdmin は終了しました。";
+
+"dbAdmin.users" = "使用元：%1$@";
+"dbAdmin.freeze-failed" = "終了時の保存に必要な MariaDB の読み取りロックを取得できません。";
+"dbAdmin.freeze-lost" = "保存中に MariaDB の読み取りロックが失われました。保存を再試行してください。";
+"database.foreign-definer" = "%1$@ の定義を保存できません。%2$@。phpMyAdmin で定義者をサイトの DB 利用者 %3$@@localhost に変更し、保存を再試行してください。";
+"database.definitions-changed" = "ダンプ中にオブジェクトの定義（%1$@）が変更されました。更新が終わってから再試行してください。";
+"dbAdmin.unresolved-saves" = "次のスキーマの保存を確認できません。保存候補の印を保持しました。%1$@";
+"stack.foreign-service-record" = "%1$@ の起動元をこのローカル環境と照合できません。別の環境の記録の可能性があります。";
+"dbAdmin.usage-unverified" = "どのサービスが DB を使用中か確認できません。";
+
+
+
+"dbAdmin.no-web-for-target" = "この接続先では phpMyAdmin を開いていません。";
+"siteBackup.file" = "項目 %1$@ の種類・パス・容量・権限を扱えません。通常ファイルまたはディレクトリであることと上限を確認してください。";
+"siteBackup.invalid" = "Local Web Stack の完全バックアップではないか、ファイルが破損しています。";
+"siteBackup.changed" = "取得時の内容と一致しません（%1$@）。変更元を停止して再確認してください。";
+"siteBackup.destination" = "配置先 %1$@ を使用できません。競合しない新しい場所を指定してください。";
+"siteBackup.vault" = "保管庫 %1$@ を使用できません。公開領域・DB 領域外の私有ディレクトリを指定してください。";
+"siteBackup.delete-retained" = "削除を中止しました。元の場所に戻せなかったデータは %1$@ に残っています。";
+"siteBackup.protected" = "サイト %1$@ の世代は保持指定または整理凍結中です。保持状態を確認してください。";
+"siteBackup.maintenance" = "対象 %1$@ の保守区間を確認できません。対象のサービス・DB 管理・未完了操作を確認してください。";
+"siteBackup.shared-pool" = "PHP %1$@ の実行プールを他サイトと共用しています。対象サイトを停止してから再実行してください。";
+"siteBackup.unsupported" = "サイト %1$@ の種類または構成はこの形式の取得・復元には未対応です。専用の保存手段を確認してください。";
+"siteBackup.journal" = "サイト %1$@ の完全復元が中断しました。同じ保管庫で site-backup restore --site %1$@ --resume --confirm-shared-files または site-backup restore --site %1$@ --rollback --confirm-shared-files を実行してください。";
+"siteBackup.identity" = "サイト %1$@ の登録・creationId・構成が一致しません。別サイトへの import を確認してください。";
+"siteBackup.volume" = "配置先 %1$@ に原子的に切替できません。私有作業領域と同じボリュームを指定してください。";
+"siteBackup.database" = "スキーマ %1$@ の所有・版・復元検査に失敗しました。DB の状態と互換性を確認してください。";
+"siteBackup.history" = "サイト %1$@ の DB 保存履歴を一意に決定できません。既存の分岐を確認してください。";
+"siteBackup.wordpress" = "サイト %1$@ の WordPress 接続・URL を検証できません。管理された単一サイト設定を確認してください。";
+"siteBackup.php" = "PHP %1$@ がありません。この系列を用意してください。";
+"siteBackup.site" = "サイト %1$@ がありません。登録 ID を確認してください。";
+"siteBackup.generation" = "対象の UUID を --generation で指定してください。";
+"siteBackup.shared-files" = "共有フォルダ %1$@ を書き換えます。他の Mac の対象サイトを止めて同期完了後に --confirm-shared-files を指定してください。復元後の DB は次回保存で共有されます。別環境への import も選べます。";
+"siteBackup.shared-vault" = "指定された共有保管庫に平文で保存します。他の Mac への同期順序は保証されません。";
+"siteBackup.export-shared" = "共有・同期先への平文の持ち出しです。含まれる機密の種類は %1$@ です。";
+"siteBackup.export" = "平文の持ち出しです。指定先は既知の共有・同期先の外です。含まれる機密の種類は %1$@ です。";
+"siteBackup.import-plan" = "検証・配置後に指定の sites.json に %1$@ の登録を1行追加します。実行には --confirm が必要です。";
+"cli.backup-usage" = "localweb site-backup --help | help\n  site-backup list [--site S]\n  site-backup create --site S [--output FILE]\n  site-backup verify|check (--generation G | --from FILE)\n  site-backup pin|unpin|freeze|unfreeze|delete --generation G\n  site-backup export --generation G --output FILE\n  site-backup import --from FILE [--site S] [--path P] [--schema DB] [--dry-run | --confirm]\n  site-backup restore --site S (--generation G | --resume | --rollback) --confirm-shared-files\n    [--vault DIR [--allow-shared-vault]] [--json]\n    import は共通指定のうち --json のみ。保管庫の既定は <ローカルルート>/backups/full。\n    --output はファイル名を含むパスです。フォルダ・既存ファイルは指定できません。拡張子は追加しません。\n    相対パスは現在のディレクトリが基準です。create は --output 指定時も保管庫に世代を残します。\n    import は新規サイト専用です。既存サイトの復元には保管庫の世代を使います。";
+"cli.backup-output" = "--output を指定できるのは create と export だけです。";
+"cli.backup-restore-from" = "restore --from は未対応です。新規サイトには site-backup import --from FILE、既存サイトには site-backup restore --site S --generation G --confirm-shared-files を使ってください。";
+"cli.backup-conflict" = "%1$@ と %2$@ は同時に指定できません。";
+"siteBackup.imported" = "新規サイト %1$@ を登録しました。";
+"siteBackup.format-version" = "バックアップの形式バージョン %1$@ には対応していません。";
+"siteBackup.output-exists" = "出力先 %1$@ は既に存在します。上書きできません。";
+"siteBackup.output-directory" = "出力先 %1$@ はフォルダです。ファイル名まで指定してください。";
+"siteBackup.output-symlink" = "出力先 %1$@ のパスにシンボリックリンクが含まれています。実際のフォルダのパスを指定してください。";
+"siteBackup.output-parent" = "出力先の親フォルダ %1$@ が存在しないか、フォルダではありません。";
+"siteBackup.output-protected" = "出力先 %1$@ は保護領域内です。保管庫、ローカルルート、htdocs、db-dumps、共有 config の外を指定してください。";
+"siteBackup.permission" = "アクセス権がないか、読み取り専用です（%1$@）。";
+"siteBackup.space" = "ディスクの空き容量が不足しています（%1$@）。";
+"siteBackup.input-missing" = "入力ファイル %1$@ が見つかりません。";
+"siteBackup.input-type" = "入力 %1$@ は通常ファイルではないか、パスにリンクが含まれています。";
+"siteBackup.export-failed" = "世代 %1$@ を作成しました。ファイルの書き出しに失敗しました。%2$@\n同じ保管庫で site-backup list を実行して世代を確認し、次のコマンドで再試行してください。\n%3$@";
+"siteBackup.count-limit" = "項目 %1$@ で目録の件数上限に達しました。項目数を減らしてから再実行してください。";
+"siteBackup.member-path" = "項目 %1$@ の相対パスが無効か長すぎます。名前を確認してください。";
+"siteBackup.member-type" = "項目 %1$@ はリンクまたは特殊ファイルです。通常ファイルかディレクトリを用意してください。";
+"siteBackup.size-limit" = "項目 %1$@ で世代の容量上限（16 GiB）を超えました。取得する容量を減らしてから再実行してください。";
+"siteBackup.htdocs" = "スタックを停止するか、起動方法を htdocs 全体からサイト単位の配信に切り替えて再実行してください。";
+"database.options-private" = "DB 接続設定のディレクトリは実行ユーザーが所有し、権限が 0700 である必要があります（%1$@）。";
+"siteBackup.network-url" = "マルチサイトは元の URL（%1$@）と同じポート・パスでのみ取り込めます。";
+"siteBackup.network-config" = "WordPress ネットワークの設定・テーブルを静的な構成と照合できません（%1$@）。";
+"siteBackup.import-standard" = "新規サイトとしての取り込みは信頼指定なしで可能です。";
+"siteBackup.import-unavailable" = "この世代は新規サイトとして取り込めません。";
+"siteBackup.paths-added" = "追加ファイル %1$@ 件（先頭 20 件まで） %2$@";
+"siteBackup.paths-missing" = "欠落ファイル %1$@ 件（先頭 20 件まで） %2$@";
+"siteBackup.paths-changed" = "変更ファイル %1$@ 件（先頭 20 件まで） %2$@";
+"siteBackup.pending-plugin" = "プラグイン %1$@ に未適用のマイグレーションがあります。";
+"siteBackup.integration-check" = "取り込み先でメール配信・Webhook・リポジトリの自動取得の無効化を確認できません。";
+"siteBackup.setting-differs" = "設定 %1$@ は管理内容と異なります。復元・取り込みでは Local Web Stack が管理する内容で配置されます。";
+"siteBackup.setting-placed" = "設定 %1$@ はバックアップの内容ではなく、Local Web Stack が管理する内容で配置しました。";
+"siteBackup.subdomain-children" = "このサブドメイン型ネットワークの子サイトは、このスタックでは配信されません。";
+"siteBackup.link-dependencies" = "リンク先を収録・照合できないシンボリックリンク %1$@ 件（先頭 20 件まで） %2$@";
+"dbAdmin.account.unconfigured" = "未設定";
+"dbAdmin.account.recorded" = "設定記録あり（未確認）";
+"dbAdmin.account.verified" = "設定済み";
+"dbAdmin.account.unavailable" = "アカウントを利用できません";
+"dbAdmin.account.unverified" = "未確認";
+"dbAdmin.block.accountUnavailable" = "この接続先の管理専用アカウントが見つからないか、ロックされているか、認証方式が非対応です。";
+"dbAdmin.next.accountUnavailable" = "選択した接続先でアカウントの状態を確認し、「DB 管理の設定」または db-admin set-password でパスワードを設定してください。";
+
+"model.private-file-ownership" = "ファイルまたはフォルダの所有者かアクセス権が一致しません（%1$@）。";
+"model.private-directory-ownership" = "親フォルダの所有者かアクセス権が一致しません（%1$@）。";
+"model.invalid-configuration-object" = "設定ファイルには JSON オブジェクトが必要です。";
+"siteRegistry.legacy-redmine-id" = "%1$@ は以前の版の登録で使用されています。別のサイト ID を指定してください。";
+"siteRegistry.unsupported-id" = "%1$@ は対象外のサイト登録に予約されています。";
+"siteBackup.legacy-generation" = "この版では扱えない形式のバックアップです。";
+"siteBackup.legacy-generation-label" = "対象外（未対応の形式）";
+"dbAdmin.legacy-web" = "以前の版で開いた phpMyAdmin を先に終了してください。";
+"dbAdmin.no-port" = "DB 管理用に割り当てられるポートがありません。";
+"cli.help.htdocs" = "htdocs start はデータ保存フォルダの htdocs をサイト用ポートで配信します。PHP を使う場合は --php で系列を指定します。";
+"cli.help.db-service" = "db-status は照合状態・使用元・操作可否を表示します。db-start と db-stop は MariaDB を操作します。";
+"dbAdmin.invalid-target" = "DB 管理の対象には stack を指定してください。";
+"cli.kind-values" = "static、php、wordpress のいずれかを指定してください。";

@@ -22,9 +22,10 @@ class DatabaseAccessTests(unittest.TestCase):
                     binaries.add((source.name, binary))
                 if re.search(r"\.client\b|bin/mariadb-dump|spawn\(.*bin/mariadbd", line):
                     calls.add((source.name, method))
-                    if ".client" in line and method != "verifiedDatadir":
+                    if ".client" in line and method not in ("verifiedDatadir", "freezeManagedWritesForShutdown"):
                         self.assertIn("checkedClient(settings.client", line)
         self.assertEqual(calls, {
+            ("DatabaseAdmin.swift", "freezeManagedWritesForShutdown"),
             ("Database.swift", "verifiedDatadir"), ("Database.swift", "connect"),
             ("Database.swift", "dump"), ("Database.swift", "replace"),
             ("Database.swift", "deleteWithRecovery"), ("LocalStack.swift", "startDatabase"),
@@ -33,7 +34,7 @@ class DatabaseAccessTests(unittest.TestCase):
         self.assertEqual(binaries, {
             ("Model.swift", "mariadb"), ("Database.swift", "mariadb-dump"),
             ("Database.swift", "mariadb-install-db"), ("LocalStack.swift", "mariadbd"),
-            ("SoftwareCheck.swift", "mariadbd"), ("WordPressInstaller.swift", "wp"),
+            ("DatabaseAdminService.swift", "mariadbd"), ("SoftwareCheck.swift", "mariadbd"), ("WordPressInstaller.swift", "wp"),
         })
 
         core = ROOT / "Sources/LocalWebCore"
@@ -44,5 +45,13 @@ class DatabaseAccessTests(unittest.TestCase):
         self.assertIn("try checkedClient(utility,", database)
         self.assertRegex((core / "LocalStack.swift").read_text(),
                          r"(?s)func startDatabase\(.*?verifiedDatadir\(allowStopped: true\).*?try spawn\(")
+        freeze = (core / "DatabaseAdmin.swift").read_text().split("    func freezeManagedWritesForShutdown(", 1)[1]
+        freeze = freeze.split("\n    func ", 1)[0]
+        self.assertRegex(freeze, r"(?s)try context\.requireRunning\(\).*?withDatabaseSocketPin\(context\.target\.socket, process: generation\).*?client\.executableURL = context\.settings\.client")
+        for option in ('"--no-defaults"', '"--protocol=socket"', '"--socket=\\(pin.path)"', '"--skip-reconnect"'):
+            self.assertIn(option, freeze)
+        self.assertIn("MariaDBReadLock(client: client", freeze)
+        admin_context = (core / "DatabaseAdmin.swift").read_text().split("    private func databaseAdminContext(", 1)[1]
+        self.assertRegex(admin_context, r'(?s)observeDatabase\(files: layout, settings: settings, socket: layout\.socket\("mariadb"\).*?try pinned\.verifiedDatadir\(\)')
         wordpress = (core / "WordPressInstaller.swift").read_text().split("    func run(", 1)[1]
         self.assertLess(wordpress.index("verifiedDatadir("), wordpress.index("return command(php,"))

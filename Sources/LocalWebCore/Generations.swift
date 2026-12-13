@@ -596,7 +596,7 @@ struct GenerationStore {
         return false
     }
 
-    func publish(_ pending: Generation, state: GenerationState) throws {
+    func publish(_ pending: Generation, state: GenerationState, holdingSQLLock: Bool = false, beforePublish: () throws -> Void = {}) throws {
         let id = pending.id
         try requireCurrentRegistration()
         guard site.accepts(pending.creationId), matches(id, #"^[a-f0-9-]{36}\z"#),
@@ -648,13 +648,22 @@ struct GenerationStore {
         let fd = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError(.EIO) }
         defer { close(fd) }
-        if flock(fd, LOCK_EX) != 0 {
+        if holdingSQLLock {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                guard [EWOULDBLOCK, EINTR].contains(errno), ContinuousClock.now < deadline else {
+                    throw LocalWebError(StoredMessage("generations.shared-lock-unavailable"))
+                }
+                Thread.sleep(forTimeInterval: 0.025)
+            }
+        } else if flock(fd, LOCK_EX) != 0 {
             let failure = errno
             guard failure == ENOTSUP || failure == EOPNOTSUPP else { throw POSIXError(.EIO) }
         }
         try requireCurrentRegistration()
         // Copying and hashing may take time. Re-read the heads immediately before exposing the pair.
         guard try needsPublication(ignoringUploads: [upload.lastPathComponent, metadata.lastPathComponent]) else { return }
+        try beforePublish()
         if resumeArchive {
             try verifyPayload(final)
         } else {

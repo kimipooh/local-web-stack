@@ -71,21 +71,29 @@ struct SharedConfiguration {
     }
 }
 
+struct HtaccessProblem: Codable {
+    let path: String
+    let creationId: UUID?
+    let message: StoredMessage
+
+    func display(for site: Site) -> String? {
+        path == site.path && creationId == site.creationId ? message.display : nil
+    }
+}
+
 struct Publication {
     let sites: [Site]
     let problems: [String: String]
 
+    private(set) var htaccessProblems: [String: HtaccessProblem] = [:]
+
     var series: Set<String> { Set(sites.compactMap(\.php)) }
 
-    init(_ sites: [Site], settings: Settings, available: Set<String>, excluding: [String: String] = [:]) {
+    init(_ sites: [Site], settings: Settings, available: Set<String>) {
         var publishable: [Site] = []
         var problems: [String: String] = [:]
         for site in sites {
             if let reason = site.multisitePortIssue(in: settings) {
-                problems[site.id] = reason
-                continue
-            }
-            if let reason = excluding[site.id] {
                 problems[site.id] = reason
                 continue
             }
@@ -94,13 +102,19 @@ struct Publication {
                 continue
             }
             let folder = settings.htdocs.appending(path: site.path)
+            let message: StoredMessage
             do {
                 let findings = site.isSingleFile(in: settings) ? [] : try legacyDirectives(in: folder)
-                if findings.isEmpty { publishable.append(site) }
-                else { problems[site.id] = coreText("configuration.htaccess-contains-settings-that-php-fpm-doesn") }
+                if findings.isEmpty {
+                    publishable.append(site)
+                    continue
+                }
+                message = StoredMessage("configuration.htaccess-contains-settings-that-php-fpm-doesn")
             } catch {
-                problems[site.id] = coreText("configuration.cannot-check-site-directory-or-htaccess")
+                message = StoredMessage("configuration.cannot-check-site-directory-or-htaccess")
             }
+            htaccessProblems[site.id] = HtaccessProblem(path: site.path, creationId: site.creationId, message: message)
+            problems[site.id] = message.display
         }
         self.sites = publishable
         self.problems = problems
@@ -158,14 +172,14 @@ struct HtdocsPublication {
     let databasePaths: [String]
 }
 
-private func hostValidation(port: UInt16) -> String {
+func hostValidation(port: UInt16, hosts: String = "localhost|127[.]0[.]0[.]1") -> String {
     // Check the original request-target form and Apache's interpreted Host
     // during vhost URL translation, before .htaccess.
     """
         RewriteEngine On
         RewriteCond "%{THE_REQUEST}" "^[^[:space:]]+[[:space:]]+[a-z][a-z0-9+.-]*:" [NC,OR]
         RewriteCond "%{REQUEST_METHOD}" "^CONNECT$" [OR]
-        RewriteCond "%{HTTP_HOST}" "!^(localhost|127[.]0[.]0[.]1)(:\(port))?$" [NC]
+        RewriteCond "%{HTTP_HOST}" "!^(\(hosts))(:\(port))?$" [NC]
         RewriteRule "^" - [R=421,L]
         ErrorDocument 421 default
 

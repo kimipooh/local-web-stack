@@ -25,7 +25,7 @@
 "dashboardModel.cannot-check-service-status" = "Couldn’t check service status";
 "dashboardModel.cannot-load-dashboard-settings" = "Couldn’t load dashboard settings";
 "dashboardModel.checking-deletion-record" = "Checking deletion record";
-"dashboardModel.click-stop-when-you-can-take-sites" = "\nClick Stop when you can take the sites offline. Check that the standard data directory is the original one, then select the site to resume and click Start.";
+"dashboardModel.click-stop-when-you-can-take-sites" = "\nWhen you can take the sites offline, click Stop or Stop and Save Database under Start and Stop. Check that the standard data directory is the original one, then select the site to resume and click Start.";
 "dashboardModel.created-site" = "Created site (%1$@)";
 "dashboardModel.creating-site" = "Creating site";
 "dashboardModel.deleted-site" = "Deleted site (%1$@)";
@@ -48,6 +48,7 @@
 "dashboardModel.starting-site" = "Starting site";
 "dashboardModel.stopping-saving-site" = "Stopping and saving site";
 "dashboardModel.stopping-services" = "Stopping services";
+"dashboardModel.stopping-site" = "Stopping site";
 "dashboardModel.switching-php" = "Switching PHP";
 "dashboardModel.there-are-no-new-local-changes-save" = "There are no new local changes to save";
 "dashboardModel.verifying-restoring-generation" = "Verifying and restoring generation";
@@ -90,11 +91,14 @@
 "dashboardView.delete-site" = "Delete Site…";
 "dashboardView.diagnostics" = "Diagnostics";
 "dashboardView.diagnostics-2" = "Diagnostics";
-"dashboardView.example-url-http-localhost" = "Example URL: http://localhost:%1$@/";
+"dashboardView.document-root" = "Document Root";
+"dashboardView.access-url" = "Access URL";
+"dashboardView.open-folder" = "Open Folder";
+"dashboardView.open-browser" = "Open in Browser";
 "dashboardView.expanded" = "Expanded";
 "dashboardView.finish-deletion" = "Finish Deletion";
 "dashboardView.health-check-port" = "Health Check Port";
-"dashboardView.import-from-mamp" = "Import from MAMP…";
+"dashboardView.import-from-mamp" = "Import MAMP…";
 "dashboardView.interrupted-deletion" = "Interrupted deletion (%1$@)";
 "dashboardView.interrupted-deletion-2" = "Interrupted Deletion";
 "dashboardView.interrupted-restore" = "Interrupted restore (%1$@)";
@@ -141,9 +145,10 @@
 "dashboardView.startup-mode" = "Startup Mode";
 "dashboardView.static-site" = "Static site";
 "dashboardView.stop" = "Stop";
-"dashboardView.stop-save" = "Stop and Save";
+"dashboardView.stop-save" = "Stop and Save Database";
 "dashboardView.this-will-adopt-database" = "This will adopt the database %2$@ for %1$@. %3$@";
 "dashboardView.this-will-finish-deleting-creation-id" = "This will finish deleting %1$@. Creation ID: %2$@";
+"dashboardView.checking-page" = "Checking page response…";
 "dashboardView.unavailable" = "%1$@ (unavailable)";
 "dashboardView.unset" = "Unset";
 "dashboardView.unverified" = "Unverified";
@@ -202,6 +207,7 @@
 "sitePanels.items-delete" = "Items to Delete";
 "sitePanels.items-keep" = "Items to Keep";
 "sitePanels.move-folder-trash-as-well" = "Move the folder to Trash as well";
+"sitePanels.move-wordpress-folder-to-trash" = "Also move the WordPress folder to the Trash";
 "sitePanels.no-connection-settings-exist-this-mac-start" = "No connection settings exist on this Mac. Start the site to create them.";
 "sitePanels.password" = "Password";
 "sitePanels.path-relative-htdocs-defaults-site-id" = "Path relative to htdocs (defaults to site ID)";
@@ -270,3 +276,72 @@
 "dashboardView.branch-start-unavailable" = "The site could not be started after adoption. Check the current site settings and status.";
 "dashboardView.branch-retry" = "When synchronization is complete, click Recheck. If the history still needs a choice, choose a generation again.";
 "presentation.adopted-branch" = "Branched history (adopted, recorded on next save)";
+
+
+
+
+"dashboardModel.preparing-to-quit" = "Preparing to quit…";
+"dashboardModel.preparing-database-save" = "Preparing to save databases…";
+"dashboardModel.saving-before-quit" = "Saving databases…";
+"dashboardModel.saving-site-before-quit" = "Saving databases… (%1$@)";
+"dashboardView.regular-stack-controls" = "Start and Stop";
+"dashboardView.services-web" = "Web";
+"dashboardView.services-database" = "Database";
+"dashboardView.services-php" = "PHP";
+"dashboardView.services-scroll" = "Scroll to see more services";
+"dashboardView.start-site" = "Start “%1$@”";
+"dashboardView.reapply-site" = "Reapply Settings for “%1$@”";
+
+"databaseAdmin.title" = "DB Administration";
+"databaseAdmin.php" = "PHP for DB administration";
+"databaseAdmin.open" = "Open phpMyAdmin";
+"databaseAdmin.not-installed" = "Not installed";
+"databaseAdmin.version-unknown" = "Version unavailable";
+"databaseAdmin.running" = "Running";
+"databaseAdmin.missing-series" = "%1$@ (not found)";
+"databaseAdmin.unavailable" = "Compatibility unavailable";
+"databaseAdmin.start-site" = "Start a database-backed site, then try again.";
+"databaseAdmin.install-php" = "Install PHP with Homebrew, then click Redetect PHP.";
+"databaseAdmin.retry" = "Review the error, then choose another PHP series or resolve the issue and reopen.";
+"databaseAdmin.working" = "Working on DB administration…";
+"databaseAdmin.browser-failed" = "Could not open the browser.";
+"databaseAdmin.select-php" = "No PHP series selected";
+"databaseAdmin.check-status" = "Check status";
+"databaseAdmin.unchecked" = "Not checked";
+"databaseAdmin.configured" = "Configured";
+"databaseAdmin.unset" = "Not configured";
+"databaseAdmin.account" = "Administration account";
+"databaseAdmin.login-user-name" = "Login user name";
+"databaseAdmin.setup-guidance" = "Start MariaDB for the selected target, then set the account password in DB Administration Settings.";
+"databaseAdmin.settings" = "DB Administration Settings…";
+"databaseAdmin.unchecked-stopped" = "Not checked while the target MariaDB is stopped";
+"databaseAdmin.unchecked-unresponsive" = "Not checked because the target MariaDB could not be reached or verified";
+"databaseAdmin.new-password" = "New password";
+"databaseAdmin.confirm-password" = "Confirm new password";
+"databaseAdmin.mismatch" = "The passwords do not match.";
+"databaseAdmin.set-password" = "Set password";
+"databaseAdmin.change-password" = "Change password";
+"databaseAdmin.password-saved" = "Password set. Find the username in Connection Details, open phpMyAdmin, and enter that username and your new password. Previous login sessions are invalidated.";
+"databaseAdmin.setup-retry" = "After resolving the issue above, check the target and set its password again.";
+"databaseAdmin.stop" = "Close phpMyAdmin";
+
+"databaseAdmin.last-checked" = "Last checked: %1$@";
+"databaseAdmin.start-db" = "Start MariaDB";
+"databaseAdmin.stop-db" = "Stop MariaDB";
+"databaseAdmin.check-first" = "Choose Check status to verify which actions are available for this target.";
+"databaseAdmin.verified-running" = "Running (verified)";
+"databaseAdmin.auto-started" = "Started the selected MariaDB and the web services for phpMyAdmin.";
+"databaseAdmin.web-closed" = "Closed phpMyAdmin. MariaDB continues running.";
+"dashboardView.save-error-log" = "Save error details";
+"databaseAdmin.details" = "Details…";
+"databaseAdmin.start-db-guidance" = "Choose Start MariaDB to start only the selected database.";
+"databaseAdmin.login-failed-guidance" = "If sign-in fails, check the selected target and username shown here, then enter the password again. You can set the password again if needed.";
+
+"dashboardView.services-websites" = "Websites";
+"dashboardView.service-title" = "%1$@ (%2$@)";
+"dashboardView.result-log" = "Operation Result";
+"dashboardView.reload-sites" = "Reload Sites";
+"dashboardModel.reloading-sites" = "Reloading sites";
+"dashboardPanels.needed-for-db-admin" = "Needed for database administration";
+"databaseAdmin.none" = "None";
+"databaseAdmin.password-help" = "The password applies to this Mac. If you forget it, set a new one here.";

@@ -34,6 +34,8 @@ public struct SiteGenerations: Sendable {
 public struct DatabaseSaveReport: Sendable {
     var messages: [String] = []
     var uploads: [Bool] = []
+    public var requiresAttention: Bool { uploads.contains(false) || skippedSave }
+    var skippedSave = false
 
     public var text: String? {
         guard !messages.isEmpty else { return nil }
@@ -63,9 +65,17 @@ public struct DashboardSite: Sendable, Identifiable {
     public var saveFailure: String? { recordedSaveFailure ?? lastError.flatMap(SaveFailure.display) }
     public var canAdoptLocalData = false
     public var canArchiveLocalData = false
+    public var kind: SiteKind = .php
+}
+
+public struct DashboardServiceProgress: Equatable, Sendable {
+    public let state: ServiceState
+    public let error: String?
 }
 
 public struct DashboardConfiguration: Sendable {
+    public let documentRoot: URL
+    public let accessURL: URL
     public let sharedRoot: URL
     public let sitePort: UInt16
     public let healthPort: UInt16

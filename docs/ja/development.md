@@ -4,7 +4,7 @@
 
 ## ビルドと梱包
 
-Apple Silicon Mac でソースのルートを開きます。Swift 6 を含む Xcode または Command Line Tools と、Python 3.9 以降を用意します。確認済みの macOS 付属 Python は 3.9.6（`/usr/bin/python3`）です。既定の出力先は `~/Library/Caches/LocalWebStack/build/` です。ビルド先は同期対象外に置きます。以下は新しい一時ディレクトリを使う例です。
+Apple Silicon Mac でソースのルートを開きます。Swift 6 を含む Xcode または Command Line Tools と、Python 3.9 以降を用意します。既定の出力先は `~/Library/Caches/LocalWebStack/build/` です。ビルド先は同期対象外に置きます。以下は新しい一時ディレクトリを使う例です。
 
 ```sh
 export LOCALWEB_BUILD_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/localweb-build.XXXXXXXX")"

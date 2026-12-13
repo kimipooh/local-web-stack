@@ -12,6 +12,25 @@ struct DeletionFolderConflict: MessageError {
     let message: StoredMessage
 }
 
+enum WordPressTrashCheck: Codable, Equatable, Sendable {
+    case eligible, missing, notDirectory, outsideHtdocs, symbolicLink, changed, unverified
+    case overlappingSite(String), overlappingDeletion(String)
+
+    var reason: StoredMessage? {
+        switch self {
+        case .eligible: nil
+        case .missing: StoredMessage("siteLifecycle.wordpress-folder-missing")
+        case .notDirectory: StoredMessage("siteLifecycle.wordpress-folder-not-directory")
+        case .outsideHtdocs: StoredMessage("siteLifecycle.wordpress-folder-outside-htdocs")
+        case .symbolicLink: StoredMessage("siteLifecycle.wordpress-folder-symbolic-link")
+        case .changed: StoredMessage("deletionRecovery.site-folder-changed")
+        case .unverified: StoredMessage("siteLifecycle.wordpress-folder-unverified")
+        case let .overlappingSite(id): StoredMessage("siteLifecycle.wordpress-folder-overlapping-site", id)
+        case let .overlappingDeletion(id): StoredMessage("siteLifecycle.wordpress-folder-overlapping-deletion", id)
+        }
+    }
+}
+
 struct DeletionRecord: Codable {
     let transaction: UUID
     var creationId: UUID
@@ -23,6 +42,8 @@ struct DeletionRecord: Codable {
     let folderIdentity: FolderIdentity?
     let generationFolder: FolderIdentity?
     var trash: Bool
+    // Old journals can only replay an app-owned folder move.
+    var wordpressTrashReviewed: Bool?
     let database: String?
     let account: String?
     let stateHash: String?
@@ -174,6 +195,7 @@ extension LocalStack {
     }
 
     func requireNoDeletion(_ site: Site) throws {
+        try requireNoBackupRestore(site.id)
         let deletions = try deletionFiles()
         let restores = try restoreFiles()
         let problems = deletions.problemMessages + restores.problemMessages
@@ -191,6 +213,7 @@ extension LocalStack {
         guard records.count == 1, let record = records.first else { throw LocalWebError(StoredMessage("deletionRecovery.cannot-identify-deletion-record", String(describing: id))) }
         let settings = try settings()
         let current = try SiteRegistry(settings, allowSharedDatabase: true)
+        try current.requireSupportedID(id)
         let row = try current.sites.firstIndex { $0.id == id }.map { try current.registration(at: $0) }
         let blockers = try blockingDeletionRegistrations(record, current: current, settings: settings)
         let plan = try ResumeDeletionPlan(id: id, creationId: record.creationId, transaction: record.transaction,
@@ -214,6 +237,52 @@ extension LocalStack {
         guard let sensitive = try settings.htdocs.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames
         else { throw LocalWebError(StoredMessage("deletionRecovery.cannot-determine-how-site-folder-compares-file")) }
         return sensitive
+    }
+
+    func checkWordPressTrash(_ site: Site, in settings: Settings, sites: [Site],
+                             expectedIdentity: FolderIdentity?) throws -> WordPressTrashCheck {
+        let htdocs = settings.htdocs.standardizedFileURL
+        guard let components = site.folderPathComponents, !site.path.isEmpty else { return .outsideHtdocs }
+        let folder = htdocs.appending(path: site.path).standardizedFileURL
+        guard folder.path != htdocs.path, inside(folder, htdocs) else { return .outsideHtdocs }
+
+        var location = htdocs.deletingLastPathComponent()
+        for component in [htdocs.lastPathComponent] + components.map(String.init) {
+            location.append(path: component)
+            var info = stat()
+            guard lstat(location.path, &info) == 0 else { return errno == ENOENT ? .missing : .notDirectory }
+            if info.st_mode & S_IFMT == S_IFLNK { return .symbolicLink }
+            guard info.st_mode & S_IFMT == S_IFDIR else { return .notDirectory }
+        }
+        let resolvedRoot = canonical(htdocs)
+        let resolvedFolder = canonical(folder)
+        guard resolvedFolder.path != resolvedRoot.path, inside(resolvedFolder, resolvedRoot) else { return .outsideHtdocs }
+        guard let expectedIdentity, (try? FolderIdentity(folder)) == expectedIdentity else { return .changed }
+
+        let deletions = try deletionFiles()
+        guard deletions.problemMessages.isEmpty else { throw LocalWebError(.joined(deletions.problemMessages, separator: "\n")) }
+        let sensitive = try deletionVolumeIsCaseSensitive(settings)
+        func overlaps(_ path: String) -> Bool {
+            if deletionPathsOverlap(site.path, path, caseSensitive: sensitive) { return true }
+            let resolved = canonical(htdocs.appending(path: path))
+            return deletionPathsOverlap(resolvedFolder.path, resolved.path, caseSensitive: sensitive)
+                || (try? FolderIdentity(resolved)) == expectedIdentity
+        }
+        if let peer = sites.first(where: { $0.id != site.id && overlaps($0.path) }) {
+            return .overlappingSite(peer.id)
+        }
+        if let peer = deletions.entries.map(\.record).first(where: {
+            $0.siteID != site.id && (overlaps($0.path) || $0.folderIdentity == expectedIdentity)
+        }) {
+            return .overlappingDeletion(peer.siteID)
+        }
+
+        let isWordPressFolder = site.ownsFolder(identity: expectedIdentity) || ["wp-config.php", "wp-load.php"].contains { name in
+            var info = stat()
+            return lstat(folder.appending(path: name).path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+        }
+        guard isWordPressFolder else { return .unverified }
+        return (try? FolderIdentity(folder)) == expectedIdentity ? .eligible : .changed
     }
 
     public func resumeDeletionPlan(id: String) throws -> ResumeDeletionPlan {
@@ -248,19 +317,27 @@ extension LocalStack {
         }
     }
 
+    func requireDeletionServicesReady(_ site: Site) throws {
+        if site.database != nil { try requireDatabaseAdminReleased() }
+        else { _ = try deliveryPools() }
+    }
+
     func completeDeletion(_ saved: DeletionRecord, initial: Bool, trash: (URL) throws -> URL?) throws {
         var record = saved
         record.mayReviewAgain = false
         let settings = try settings()
         var site = try record.validatedSite(in: settings)
+        try requireDeletionServicesReady(site)
         let db = Database(settings: settings, layout: layout)
         let id = site.id
 
         func registry() throws -> SiteRegistry {
-            try SiteRegistry(settings, allowSharedDatabase: true)
+            let current = try SiteRegistry(settings, allowSharedDatabase: true)
+            try current.requireSupportedID(id)
+            return current
         }
         func registeredFolderOverlaps(_ current: SiteRegistry, excludingTarget: Bool) throws -> Bool {
-            let sites = excludingTarget ? current.sites.filter { $0.id != id } : current.sites
+            let sites = current.sites.filter { (!excludingTarget || $0.id != id) }
             guard !sites.isEmpty else { return false }
             // The target may not exist after trashing. Compare paths according to
             // the volume even when no inode can be inspected.
@@ -275,6 +352,8 @@ extension LocalStack {
                 throw DeletionFolderConflict(message: StoredMessage("deletionRecovery.folder-used-by-another-site", record.path))
             }
         }
+
+        _ = try registry()
 
         // Stop a replay before any further changes, including legacy row identification.
         if !initial, ![.state, .pending, .cleanup].contains(record.step) {
@@ -315,6 +394,14 @@ extension LocalStack {
         var started: [String] = []
         defer { if started.contains("mariadb") { try? stop("mariadb") } }
         var undo: [() throws -> Void] = []
+        var trashFailed = false
+
+        func deletionError(_ error: Error, detail: String) -> LocalWebError {
+            let reason = redacted(error.localizedDescription).trimmingCharacters(in: .whitespacesAndNewlines)
+            // The localized recovery detail supplies the sentence separator.
+            let reasonWithoutPeriod = reason.hasSuffix("。") || reason.hasSuffix(".") ? String(reason.dropLast()) : reason
+            return LocalWebError(reasonWithoutPeriod + detail)
+        }
 
         func move(_ source: URL, to target: URL) throws {
             guard entryIsMissing(target), !entryIsMissing(source) else { return }
@@ -342,8 +429,8 @@ extension LocalStack {
             }
         }
 
-        func replacement() throws -> Bool {
-            guard let current = try registry().sites.first(where: { $0.id == id }) else { return false }
+        func replacement(in currentRegistry: SiteRegistry? = nil) throws -> Bool {
+            guard let current = try (currentRegistry ?? registry()).sites.first(where: { $0.id == id }) else { return false }
             if current.creationId != record.creationId { return true }
             guard current.database == site.database, current.path == record.path else { throw CreationMismatch() }
             return false
@@ -561,9 +648,9 @@ extension LocalStack {
                         guard try !registeredFolderOverlaps(registry(), excludingTarget: true) else { throw LocalWebError(StoredMessage("deletionRecovery.registered-path-conflicts-another-registration")) }
                         #if DEBUG
                         let writer = SiteRegistry.Writer(beforeWrite: { try deletionCheckpoint?("before-rollback-write") })
-                        try writer.apply(.restore(deletionRow, at: saved.index), id: id, in: settings, allowSharedDatabase: true)
+                        try writer.apply(.restore(deletionRow, at: saved.index, undoing: record), id: id, in: settings, layout: layout, allowSharedDatabase: true)
                         #else
-                        try SiteRegistry.apply(.restore(deletionRow, at: saved.index), id: id, in: settings, allowSharedDatabase: true)
+                        try SiteRegistry.apply(.restore(deletionRow, at: saved.index, undoing: record), id: id, in: settings, layout: layout, allowSharedDatabase: true)
                         #endif
                     } catch {
                         let savedRow = layout.backups.appending(path: "deleted-registration-\(record.suffix)/deleted-registration.json")
@@ -574,10 +661,27 @@ extension LocalStack {
                 } }
             }
             try advance(.trash) {
-                try requireUnsharedFolder(registry())
-                guard record.trash, try !replacement(), site.ownsFolder(identity: record.folderIdentity),
-                      (try? FolderIdentity(folder)) == record.folderIdentity else { return }
-                if let target = try trash(folder), initial { undo.append {
+                let current = try registry()
+                try requireUnsharedFolder(current)
+                guard record.trash else { return }
+                if site.kind == .wordpress {
+                    guard record.wordpressTrashReviewed == true || site.ownsFolder(identity: record.folderIdentity) else { return }
+                    guard try !replacement(in: current) else { throw CreationMismatch() }
+                    let check = try checkWordPressTrash(site, in: settings, sites: current.sites, expectedIdentity: record.folderIdentity)
+                    // A replay may reach this step after the move already succeeded.
+                    if !initial, check == .missing { return }
+                    if let reason = check.reason { throw LocalWebError(reason) }
+                } else {
+                    guard try !replacement(), site.ownsFolder(identity: record.folderIdentity),
+                          (try? FolderIdentity(folder)) == record.folderIdentity else { return }
+                }
+                let trashedFolder: URL?
+                do { trashedFolder = try trash(folder) }
+                catch {
+                    trashFailed = true
+                    throw error
+                }
+                if let target = trashedFolder, initial { undo.append {
                     do {
                         let current = try registry()
                         if current.sites.contains(where: { $0.id == id }) {
@@ -616,7 +720,19 @@ extension LocalStack {
             #endif
             if error is DeletionFolderConflict { throw error }
             // Preserve the existing synchronous failure recovery. A fresh process only resumes forward.
-            guard initial else { throw error }
+            guard initial else {
+                guard site.kind == .wordpress, trashFailed else { throw error }
+                var detail = ""
+                if let current = try? registry(), !current.sites.contains(where: { $0.id == id }) {
+                    detail += coreText("deletionRecovery.trash-retry-registration-removed")
+                }
+                if let identity = record.folderIdentity, (try? FolderIdentity(folder)) == identity {
+                    detail += coreText("deletionRecovery.trash-retry-folder-remains")
+                }
+                guard !detail.isEmpty else { throw error }
+                detail += coreText("deletionRecovery.trash-retry-options")
+                throw deletionError(error, detail: detail)
+            }
             record.step = .backup
             try encode(record, to: journal)
             var problems: [String] = []
@@ -626,8 +742,16 @@ extension LocalStack {
             record.mayReviewAgain = problems.isEmpty
             if problems.isEmpty { record.registrationNotStarted = true }
             try encode(record, to: journal)
-            let detail = problems.isEmpty ? coreText("deletionRecovery.resume-from-interrupted-deletion") : coreText("deletionRecovery.restore-incomplete-choose-finish-deletion-resume", String(describing: problems.joined(separator: Localization.listSeparator)))
-            throw LocalWebError(redacted(error.localizedDescription) + detail)
+            let detail: String
+            if !problems.isEmpty {
+                detail = coreText("deletionRecovery.restore-incomplete-choose-finish-deletion-resume", problems.joined(separator: Localization.listSeparator))
+            } else if site.kind == .wordpress, trashFailed, (try? registry().requireRegistration(id, matching: deletionRow)) != nil,
+                      (try? FolderIdentity(folder)) == record.folderIdentity {
+                detail = coreText("deletionRecovery.trash-failed-registration-and-folder-restored")
+            } else {
+                detail = coreText("deletionRecovery.resume-from-interrupted-deletion")
+            }
+            throw deletionError(error, detail: detail)
         }
         try advance(.state) {
             if try ownsLocal() { try move(store.stateFile, to: work.appending(path: "state.json")) }
@@ -642,6 +766,10 @@ extension LocalStack {
         }
         try advance(.cleanup) {
             try archiveGenerations()
+            if let schema = site.database, site.creationId == record.creationId,
+               try databaseSaveRegistrations()[schema] == site.id + ":" + record.creationId.uuidString {
+                _ = try acknowledgeDatabaseSaves([site])
+            }
             try removeIfPresent(work)
         }
         try removeIfPresent(journal)

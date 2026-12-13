@@ -4,7 +4,7 @@
 
 ## Build and package
 
-Run from the source root on a Mac with Apple silicon. Use Xcode or Command Line Tools with Swift 6 and Python 3.9 or later. The macOS Python verified was 3.9.6 (`/usr/bin/python3`). The wrappers default to `~/Library/Caches/LocalWebStack/build/`. Use a build root outside synced storage. The commands below put it in a fresh temporary directory.
+Run from the source root on a Mac with Apple silicon. Use Xcode or Command Line Tools with Swift 6 and Python 3.9 or later. The wrappers default to `~/Library/Caches/LocalWebStack/build/`. Use a build root outside synced storage. The commands below put it in a fresh temporary directory.
 
 ```sh
 export LOCALWEB_BUILD_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/localweb-build.XXXXXXXX")"

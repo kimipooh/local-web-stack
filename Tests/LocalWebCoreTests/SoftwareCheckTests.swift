@@ -3,6 +3,30 @@ import XCTest
 @testable import LocalWebCore
 
 final class SoftwareCheckTests: XCTestCase {
+    func testDatabaseAdministrationSoftwareIsSeparateFromStackRequirements() throws {
+        let root = fs.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? removeIfPresent(root) }
+        let stack = LocalStack(home: root.appending(path: "local"))
+        let settings = Settings(sharedRoot: root.appending(path: "shared"), brewPrefix: root.appending(path: "brew"),
+                                sitePort: 48080, healthPort: 48079)
+        try directory(stack.layout.config)
+        try encode(settings, to: stack.layout.settings)
+        let php = DashboardSite(id: "demo-php", name: "Demo PHP", php: "8.5", usesDatabase: false,
+                                url: settings.htdocs, published: false, generations: nil, lastError: nil, kind: .php)
+        let normal = stack.checkSoftware(sites: [php], htdocsPHP: nil, php: []).report
+        XCTAssertEqual(normal.stackItems.filter(\.required).compactMap(\.formula), ["httpd", "php@8.5"])
+        XCTAssertEqual(normal.databaseAdministrationItems.compactMap(\.formula), ["phpmyadmin"])
+        XCTAssertTrue(normal.databaseAdministrationItems.allSatisfy { !$0.required })
+        XCTAssertTrue(normal.databaseAdministrationItems.allSatisfy { $0.installed == .missing })
+        let formulas = normal.items.compactMap(\.formula)
+        XCTAssertEqual(Set(formulas).count, formulas.count)
+        XCTAssertEqual(normal.items.filter { $0.command == "brew install php@8.5" }.count, 1)
+
+        let withoutSharedPHP = stack.checkSoftware(sites: [], htdocsPHP: nil, php: []).report
+        XCTAssertEqual(withoutSharedPHP.stackItems.filter(\.required).compactMap(\.formula), ["httpd"])
+        XCTAssertEqual(withoutSharedPHP.databaseAdministrationItems.compactMap(\.formula), ["phpmyadmin"])
+    }
+
     func testServiceVersionsUseConfiguredBinariesWhileStopped() throws {
         let root = fs.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? removeIfPresent(root) }
@@ -34,19 +58,47 @@ final class SoftwareCheckTests: XCTestCase {
         try directory(stack.layout.config)
         try encode(settings, to: stack.layout.settings)
         let empty = stack.checkSoftware(sites: [], htdocsPHP: nil, php: []).report
-        XCTAssertEqual(empty.items.map(\.required), [true, true, false])
-        XCTAssertEqual(empty.items.last?.command, "brew install mariadb@11.8")
+        XCTAssertEqual(empty.stackItems.map(\.required), [true, true, false])
+        XCTAssertEqual(empty.stackItems.last?.command, "brew install mariadb@11.8")
 
         let wordpress = DashboardSite(id: "wp", name: "wordpress", php: "8.3", usesDatabase: true,
                                       url: URL(string: "http://localhost:18080/wordpress/")!,
                                       published: false, generations: nil, lastError: nil)
-        let items = stack.checkSoftware(sites: [wordpress], htdocsPHP: "8.4", php: []).report.items
+        let items = stack.checkSoftware(sites: [wordpress], htdocsPHP: "8.4", php: []).report.stackItems
         XCTAssertEqual(items.map(\.required), [true, true, true, true, true])
         XCTAssertEqual(items[2].reasons, ["wordpress が DB を使用"])
         XCTAssertEqual(items[3].reasons, ["wordpress が使用"])
         XCTAssertEqual(items[4].reasons, ["「Apache＋PHP」で選択"])
         XCTAssertEqual(items[4].command, "brew install php@8.4")
         XCTAssertFalse(items.contains { $0.updateKnown })
+    }
+
+    func testHomebrewVersionOutputAndExecutionFailure() throws {
+        let root = canonical(fs.temporaryDirectory).appending(path: UUID().uuidString)
+        defer { try? removeIfPresent(root) }
+        let brew = root.appending(path: "bin/brew")
+        func version() -> BinaryVersion { .readHomebrew(brew) }
+        XCTAssertEqual(version(), .missing)
+        for value in ["7.0.19", "7.0.19-43-ge88a432", "7.0.19-dirty", "7.0.19-43-ge88a432-dirty"] {
+            try makeExecutable(brew, "echo 'Homebrew \(value)'\necho 'Homebrew/homebrew-core (git revision abc)'")
+            XCTAssertEqual(version(), .installed(value))
+        }
+        for output in ["Homebrew >=4.3.0 (shallow or no git repository)", "Homebrew 7.0.19-preview", "", "unknown"] {
+            try makeExecutable(brew, "echo '\(output)'")
+            XCTAssertEqual(version().label, "導入済み（バージョン不明）")
+        }
+        let development = BinaryVersion.installed("7.0.19-43-ge88a432")
+        for (candidate, command) in [("7.0.18", nil), ("7.0.19", nil), ("7.0.20", "brew update")] {
+            let item = SoftwareCheck.Item.assess(name: "Homebrew", formula: nil, reasons: [],
+                                                 installed: development, packageVersion: development.brewReleaseVersion,
+                                                 candidate: candidate)
+            XCTAssertTrue(item.updateKnown)
+            XCTAssertEqual(item.command, command)
+        }
+        try makeExecutable(brew, "echo 'Homebrew 7.0.19'; exit 1")
+        XCTAssertEqual(version(), .unavailable)
+        try makeExecutable(brew, "exec /bin/sleep 15")
+        XCTAssertEqual(version(), .unavailable)
     }
 
     func testHomebrewCandidatesAndMalformedMetadata() throws {

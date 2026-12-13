@@ -54,7 +54,14 @@ struct CLI {
             exit(1)
         }
         catch {
-            FileHandle.standardError.write(Data(("localweb: \(error.localizedDescription)\n").utf8))
+            var arguments = Array(CommandLine.arguments.dropFirst())
+            if arguments.first == "--home" { arguments = Array(arguments.dropFirst(2)) }
+            if arguments.first == "site-backup", arguments.contains("--json"),
+               let json = try? JSONEncoder().encode(["error": error.localizedDescription]) {
+                FileHandle.standardError.write(json + Data([10]))
+            } else {
+                FileHandle.standardError.write(Data(("localweb: \(error.localizedDescription)\n").utf8))
+            }
             exit(error is UsageError ? 2 : 1)
         }
     }
@@ -80,6 +87,10 @@ struct CLI {
             _ = try Options(rest)
             print(help)
             return
+        case "site-backup" where rest.first == "--help" || rest.first == "help":
+            _ = try Options(rest.dropFirst())
+            print(cliText("backup-usage"))
+            return
         case "php":
             guard rest.first == "list" else { throw UsageError(cliText("php-usage")) }
             _ = try Options(rest.dropFirst(), flags: ["--reload"])
@@ -98,12 +109,25 @@ struct CLI {
             FileHandle.standardError.write(Data(("localweb: \(warning)\n").utf8))
         }
         let stack = LocalStack(home: environment.current)
+        if name == "site-backup" {
+            let invoked = CommandLine.arguments[0]
+            let executable = invoked.contains("/") ? URL(fileURLWithPath: invoked).path : Bundle.main.executablePath ?? invoked
+            var command = shellArgument(executable)
+            if home != nil || environment.usesEnvironmentVariable {
+                command += " --home " + shellArgument(stack.home.path)
+            }
+            return try fullBackup(rest, stack: stack, retryCommand: command)
+        }
         if name == "doctor" {
             _ = try Options(rest)
             print(stack.diagnosticReport().joined(separator: "\n"))
             return
         }
 
+        if ["start", "htdocs", "save", "status", "db-admin"].contains(name),
+           let notice = stack.legacyDatabaseAdminNotice() {
+            FileHandle.standardError.write(Data((notice + "\n").utf8))
+        }
         var siteID: String?
         do {
             try await execute(name, rest, stack: stack, siteID: &siteID)
@@ -143,6 +167,8 @@ struct CLI {
                 throw UsageError(cliText("integer-ports"))
             }
             try stack.setPorts(site: site, health: health)
+        case "db-admin":
+            try databaseAdmin(rest, stack: stack)
         case "site":
             try site(rest, stack: stack, siteID: &siteID)
         case "start":
@@ -151,7 +177,7 @@ struct CLI {
         case "htdocs":
             guard rest.first == "start" else { throw UsageError(cliText("htdocs-usage")) }
             let options = try Options(rest.dropFirst(), values: ["--php"])
-            try stack.startHtdocs(php: options.values["--php"])
+            if let reason = try stack.startHtdocs(php: options.values["--php"]) { print(reason) }
         case "save":
             if rest.first == "--keep-running" {
                 guard let id = try optionalSite(rest.dropFirst()) else { throw UsageError(cliText("site-required")) }
@@ -218,7 +244,7 @@ struct CLI {
             }
         case "stop":
             _ = try Options(rest)
-            try stack.stop()
+            if let reason = try stack.stop() { print(reason) }
         case "status":
             let options = try Options(rest, flags: ["--json", "--check-pages"])
             let checkPages = options.flags.contains("--check-pages")
@@ -232,7 +258,9 @@ struct CLI {
                     if let message = service.error { text += "  \(message)" }
                     print(text)
                 }
-                for site in status.sites {
+                if checkPages { fflush(nil) }
+                let checked = await stack.completingPageChecks(in: status)
+                for site in checked.sites {
                     var text = "site \(site.id)  \(site.php.map { "PHP \($0)" } ?? "static")"
                     if let version = site.version { text += "  " + cliText("actual-php", version) }
                     if let message = site.error {
@@ -250,10 +278,59 @@ struct CLI {
         }
     }
 
+    private static func fullBackup(_ rest: ArraySlice<String>, stack: LocalStack, retryCommand: String) throws {
+        guard let action = rest.first else { throw UsageError(cliText("backup-usage")) }
+        var values: Set<String> = ["--vault"]
+        var flags: Set<String> = ["--json", "--allow-shared-vault"]
+        switch action {
+        case "list": values.insert("--site")
+        case "create": values.formUnion(["--site", "--output"])
+        case "verify", "check": values.formUnion(["--generation", "--from"])
+        case "pin", "unpin", "delete", "freeze", "unfreeze": values.insert("--generation")
+        case "export": values.formUnion(["--generation", "--output"])
+        case "import":
+            values = ["--from", "--site", "--path", "--schema"]
+            flags = ["--json", "--dry-run", "--confirm"]
+        case "restore":
+            values.formUnion(["--generation", "--site"])
+            flags.formUnion(["--resume", "--rollback", "--confirm-shared-files"])
+        default: throw UsageError(cliText("backup-usage"))
+        }
+        if !values.contains("--output"), rest.contains("--output") { throw UsageError(cliText("backup-output")) }
+        if action == "restore", rest.contains("--from") { throw UsageError(cliText("backup-restore-from")) }
+        let options = try Options(rest.dropFirst(), values: values, flags: flags, reportOption: false)
+        for (first, second) in [("--from", "--generation"), ("--confirm", "--dry-run"), ("--resume", "--rollback"),
+                                ("--generation", "--resume"), ("--generation", "--rollback")]
+            where rest.contains(first) && rest.contains(second) {
+            throw UsageError(cliText("backup-conflict", first, second))
+        }
+        func url(_ key: String) -> URL? {
+            options.values[key].map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL }
+        }
+        let generation = options.values["--generation"].flatMap(UUID.init(uuidString:))
+        guard generation != nil || options.values["--generation"] == nil else { throw UsageError(cliText("backup-usage")) }
+        let recovery = options.flags.contains("--resume") ? "resume" : options.flags.contains("--rollback") ? "rollback" : nil
+        if ["restore", "create"].contains(action) { _ = try options.require("--site") }
+        if action == "restore", (generation != nil) == (recovery != nil) { throw UsageError(cliText("backup-usage")) }
+        if action == "import" { _ = try options.require("--from") }
+        if ["verify", "check"].contains(action), (generation != nil) == (url("--from") != nil) {
+            throw UsageError(cliText("backup-usage"))
+        }
+        let result = try stack.siteBackup(action: action, site: options.values["--site"], generation: generation,
+            vault: url("--vault"), allowSharedVault: options.flags.contains("--allow-shared-vault"),
+            file: url("--from") ?? url("--output"), path: options.values["--path"], schema: options.values["--schema"],
+            confirm: options.flags.contains("--confirm"), confirmSharedFiles: options.flags.contains("--confirm-shared-files"),
+            recovery: recovery, retryCommand: retryCommand)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = options.flags.contains("--json") ? [.sortedKeys] : [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+        print(String(decoding: try encoder.encode(result), as: UTF8.self))
+    }
+
     // Status JSON retains the original service values and Japanese app diagnostics.
     static func statusJSON(stack: LocalStack, checkPages: Bool) async throws -> String {
         let status = try await Localization.$languageOverride.withValue("ja") {
-            try await stack.status(checkPages: checkPages)
+            let status = try await stack.status(checkPages: checkPages)
+            return await stack.completingPageChecks(in: status, waitUpTo: .milliseconds(850))
         }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -407,6 +484,120 @@ struct CLI {
         }
     }
 
+    private static func databaseAdmin(_ rest: ArraySlice<String>, stack: LocalStack) throws {
+        guard let action = rest.first else { throw UsageError(cliText("db-admin.usage")) }
+        let words = rest.dropFirst()
+        func options(_ keys: Set<String> = [], _ flags: Set<String> = []) throws -> Options {
+            try Options(words, values: keys, flags: flags, reportOption: false)
+        }
+        func printInfo(_ info: DatabaseAdminConnection) {
+            print("\(info.target.id) (\(info.target.name))")
+            print(info.socket.path)
+            print(cliText("db-admin.accounts", info.username))
+            print((info.accountState ?? (info.configured ? .verified : .unverified)).label)
+            print(info.instructions)
+        }
+        switch action {
+        case "db-start", "db-stop":
+            let target = try options(["--target"]).values["--target"] ?? "stack"
+            if action == "db-start" { try stack.startDatabaseService(target: target) }
+            else { try stack.stopDatabaseService(target: target) }
+        case "db-status":
+            let args = try options(["--target"], ["--json", "--observe"])
+            if args.flags.contains("--observe") {
+                do {
+                    let status = try stack.observeDatabaseAdmin(target: args.values["--target"] ?? "stack")
+                    if args.flags.contains("--json") {
+                        print(String(decoding: try JSONEncoder().encode(status), as: UTF8.self))
+                    } else {
+                        print(status.permissions?.state.rawValue ?? "unverified")
+                        if let permissions = status.permissions {
+                            print("users\t" + permissions.users.joined(separator: ", "))
+                            if let reason = permissions.reason { print(reason) }
+                            for (action, reason) in [("db-start", permissions.startBlock), ("db-stop", permissions.stopBlock),
+                                                     ("open", status.phpMyAdminBlock), ("stop", status.closePHPMyAdminBlock)] {
+                                print("\(action)\t\(reason ?? cliText("available"))")
+                            }
+                        }
+                        print("phpMyAdmin\t" + (status.instanceUnverifiedReason ?? (status.instanceRunning ? "running" : "stopped")))
+                    }
+                } catch is DatabaseObservationBusy {
+                    print(args.flags.contains("--json") ? #"{"state":"busy"}"# : "busy")
+                }
+                return
+            }
+            let permissions = try stack.databaseServiceStatus(target: args.values["--target"] ?? "stack")
+            if args.flags.contains("--json") { print(String(decoding: try JSONEncoder().encode(permissions), as: UTF8.self)) }
+            else {
+                print(permissions.state.rawValue)
+                if !permissions.users.isEmpty {
+                    print(Localization.text("dbAdmin.users", arguments: [permissions.users.joined(separator: ", ")]))
+                }
+                for (operation, block) in [("connect", permissions.connectionBlock), ("db-start", permissions.startBlock),
+                                           ("db-stop", permissions.stopBlock)] {
+                    print("\(operation)\t\(block ?? cliText("available"))")
+                }
+            }
+        case "status":
+            let args = try options(["--target"], ["--json"])
+            let status = try stack.databaseAdminStatus(target: args.values["--target"] ?? "stack")
+            if args.flags.contains("--json") {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                print(String(decoding: try encoder.encode(status), as: UTF8.self))
+                return
+            }
+            printInfo(status.connection)
+            if let detail = status.permissions?.reason { print(detail) }
+            for user in status.permissions?.users ?? [] { print(user) }
+            if status.blocked != .databaseUnresponsive {
+                print(cliText(status.databaseRunning ? "db-admin.running" : "db-admin.stopped"))
+            }
+            print("phpMyAdmin: " + (status.phpMyAdminVersion ?? cliText(status.phpMyAdminInstalled ? "db-admin.unknown" : "db-admin.missing")))
+            print(cliText("db-admin.selected-php", status.selectedPHP ?? "—"))
+            for php in status.phpOptions {
+                print([php.series, php.version, php.compatibility.label].joined(separator: "\t"))
+                for reason in php.reasons { print(reason) }
+                if let error = php.lastError { print(error) }
+            }
+            print(cliText("db-admin.instance", status.instanceTarget ?? "—",
+                          cliText(status.instanceRunning ? "db-admin.running" : "db-admin.stopped")))
+            if let url = status.instanceURL { print(url.absoluteString) }
+            if let blocked = status.blocked { print(blocked.reason, blocked.nextAction) }
+        case "info":
+            try printInfo(stack.databaseAdminInfo(target: options(["--target"]).values["--target"] ?? "stack"))
+        case "set-password":
+            let args = try options(["--target"], ["--password-stdin"])
+            let password: String
+            if args.flags.contains("--password-stdin") {
+                guard let line = readLine() else { throw UsageError(cliText("db-admin.input-failed")) }
+                password = line
+            } else {
+                func prompt(_ key: String) throws -> String {
+                    var buffer = [CChar](repeating: 0, count: 8192)
+                    defer { buffer.withUnsafeMutableBytes { _ = memset_s($0.baseAddress!, $0.count, 0, $0.count) } }
+                    guard readpassphrase(cliText(key), &buffer, buffer.count, RPP_REQUIRE_TTY) != nil,
+                          let value = buffer.withUnsafeBufferPointer({ String(validatingCString: $0.baseAddress!) }) else { throw UsageError(cliText("db-admin.input-failed")) }
+                    return value
+                }
+                password = try prompt("db-admin.prompt")
+                guard try prompt("db-admin.confirm").utf8.elementsEqual(password.utf8) else {
+                    throw UsageError(cliText("db-admin.mismatch"))
+                }
+            }
+            try stack.setDatabaseAdminPassword(target: args.values["--target"] ?? "stack", password: password)
+        case "php":
+            try stack.setDatabaseAdminPHP(series: options(["--series"]).require("--series"))
+        case "open":
+            print(try stack.openDatabaseAdmin(target: options(["--target"]).values["--target"] ?? "stack").absoluteString)
+        case "stop":
+            _ = try options()
+            try stack.stopDatabaseAdmin()
+        default:
+            throw UsageError(cliText("db-admin.usage"))
+        }
+    }
+
     static func optionalSite(_ args: ArraySlice<String>) throws -> String? {
         guard args.count <= 1, args.first?.hasPrefix("--") != true else {
             throw UsageError(cliText("one-site-id"))
@@ -443,9 +634,20 @@ struct CLI {
             \(cliText("help.resume-deletion"))
           site add --id <id> --path <\(cliText("help.relative-path"))> --kind <static|php|wordpress> [--php <\(cliText("help.series"))>] [--db] [--db-name <\(cliText("help.database-name"))>] [--name <\(cliText("help.display-name"))>] [--multisite-domain <localhost:port>]
           site set-php --id <id> --php <\(cliText("help.series"))>
+          \(cliText("backup-usage"))
+          db-admin status [--target stack] [--json]
+          db-admin db-status [--observe] [--json] [--target stack]
+          db-admin db-status|db-start|db-stop [--target stack]
+            \(cliText("help.db-service"))
+          db-admin php --series <series>
+          db-admin open [--target stack]
+          db-admin stop
+          db-admin info [--target stack]
+          db-admin set-password [--target stack] [--password-stdin]
           site check-htaccess --id <id>
           start [<site>] | save [<site>] | save --keep-running <site> | stop | status [--json] [--check-pages] | logs <service>
           htdocs start [--php <\(cliText("help.series"))>]
+            \(cliText("help.htdocs"))
           sync status [<site>]
           restore <site> --generation <id>
           migrate mamp-site --folder <\(cliText("help.mamp-folder"))> --id <id> [--path <path>] [--php <X.Y>] [--name <\(cliText("help.display-name"))>]

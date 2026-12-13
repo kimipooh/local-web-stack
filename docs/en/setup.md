@@ -10,7 +10,7 @@ Download the prebuilt app for Apple silicon Macs (arm64) as a ZIP from GitHub Re
 
 To build and package the app from source, see the [development guide](development.md).
 
-## Requirements for Local Web Stack 1.0.0
+## Requirements for Local Web Stack 1.2.0
 
 Use an Apple silicon Mac with macOS 13 or later and [Homebrew](https://brew.sh/). For a fresh setup, install Apache, MariaDB 11.8, and standard PHP with the commands below. Run `brew install wp-cli` for WordPress creation or MAMP import. Homebrew also installs standard `php` as a dependency of `wp-cli`.
 
@@ -48,13 +48,9 @@ PHP 8.6 receives active support through 2028-12-31 and critical security support
 
 The WordPress Core compatibility table marks PHP 8.5 as **Y** for WordPress 6.9, 7.0, and 7.1. PHP 8.5 was introduced with “beta support” in WordPress 6.9. The Core team retired that label in May 2026. As of 2026-11-28, the table does not list PHP 8.6. Check themes and plugins separately. [WordPress compatibility table](https://make.wordpress.org/core/handbook/references/php-compatibility-and-wordpress-versions/)
 
-## PHP 8.5 verification
-
-On 2026-11-28, Local Web Stack 0.9.2 served an empty PHP site over PHP-FPM 8.5.13 (`fpm-fcgi`). Standard WordPress creation failed on the test Mac at 128M. In an isolated run with only WP-CLI raised to 256M, Local Web Stack 0.9.2 created WordPress 7.1.5 (ja) and administrator login passed. A separate WP-CLI download test with `-d memory_limit=256M` confirmed the effect on extraction. The app test used an unchanged main `php.ini`.
-
 ## WordPress extraction memory
 
-WP-CLI can exhaust PHP CLI’s 128M `memory_limit` while extracting WordPress. On 2026-11-28, a standalone `core download` test for the Japanese locale with WP-CLI 2.12.0 reproduced the error on PHP 8.3.37 and 8.5.13. On PHP 8.6.0 at the same limit, the download and extraction passed. PHP 8.6 serving, site creation, and login were outside the scope of that test.
+WP-CLI can exhaust PHP CLI’s 128M `memory_limit` while extracting WordPress.
 
 Check the selected series’ main file and limit with additional ini scanning disabled, as the app does. The commands below use standard `php`. For another series, replace `php` after `--prefix` in both commands with its formula, such as `php@8.5`.
 
@@ -68,6 +64,14 @@ Before creating WordPress, set `memory_limit` to `256M` or higher in the main fi
 If creation has already failed, follow [Retry after a failed creation](wordpress.md#retry-after-a-failed-creation).
 
 <a name="data-folder-and-local-root"></a>
+
+## Database administration
+
+Install phpMyAdmin with `brew install phpmyadmin`. After installing PHP-FPM, choose Redetect PHP, then select the series under Details in DB Administration. [Database administration](sites.md#db-admin)
+
+phpMyAdmin 5.2.3 officially requires PHP 7.2.5 or later. Its release notes list fixes for some PHP 8.4 and 8.5 deprecation warnings. [Official requirements](https://docs.phpmyadmin.net/en/release_5_2_3/require.html) · [Release notes](https://www.phpmyadmin.net/news/2025/10/8/phpmyadmin-523-is-released/)
+
+When you quit from the app menu or press ⌘Q, the app shows **Preparing to quit…** at the top, or **Preparing to save databases…** if there are databases to save. When saving begins, it changes to **Saving databases…**, with the site name when available. If no database needs saving, the app proceeds to stop services.
 
 ## Data folder and local environment folder (local root)
 
@@ -132,7 +136,7 @@ localweb="/path/to/Local Web Stack.app/Contents/MacOS/localweb"
 
 ## Replace the app
 
-Use **Stop and Save** for serving sites, or **Stop** in htdocs mode, then quit. Extract the new ZIP and replace `Local Web Stack.app` in `/Applications/` or `~/Applications/`, then open the new copy. Keep the data folder and per-Mac local root in place. If you use `LOCALWEB_HOME`, launch with the same path.
+Choose **Stop** or **Stop and Save Database** under **Start and Stop**, then quit. Extract the new ZIP and replace `Local Web Stack.app` in `/Applications/` or `~/Applications/`, then open the new copy. Keep the data folder and per-Mac local root in place. If you use `LOCALWEB_HOME`, launch with the same path.
 
 ## Troubleshooting
 

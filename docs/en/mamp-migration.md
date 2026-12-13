@@ -17,10 +17,10 @@ Darwin Unix socket paths are limited to 103 UTF-8 bytes before the terminator. K
 
 ## Import in the app
 
-1. Open **Import from MAMP…** in the dashboard. Stop MySQL in MAMP if it is running and click **Check Again**.
+1. Open **Import MAMP…** in the dashboard. Stop MySQL in MAMP if it is running and click **Check Again**.
 2. Choose the site after checking its folder, database, and multisite status. If it is missing, use **Choose Another Folder…**.
 3. Enter the **Site ID**. Fill in **Display Name (optional)** if needed. Choose the **PHP Series**, then click **Import**. The name and destination folder default to the site ID.
-4. Click **Open Site** on the completion screen to check the imported site. Then click **Stop and Save** in the site details to publish its first database generation to the data folder.
+4. Click **Open Site** on the completion screen to check the imported site. Then click **Stop and Save Database** in the site details to publish its first database generation to the data folder.
 
 ![Initial MAMP import form with no site selected](../screenshots/mamp-import-en.png)
 

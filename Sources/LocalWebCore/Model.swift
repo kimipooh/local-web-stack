@@ -80,11 +80,12 @@ struct Layout: Sendable {
     func pid(_ service: String) -> URL { run.appending(path: "\(service).pid") }
 }
 
-struct Settings: Codable, Sendable {
+struct Settings: Codable, Equatable, Sendable {
     let sharedRoot: URL
     let brewPrefix: URL
     let sitePort: UInt16
     let healthPort: UInt16
+    var siteURL: URL { URL(string: "http://localhost:\(sitePort)/")! }
     var htdocs: URL { sharedRoot.appending(path: "htdocs") }
     var sites: URL { sharedRoot.appending(path: "sites.json") }
     var dumps: URL { sharedRoot.appending(path: "db-dumps") }
@@ -104,17 +105,41 @@ struct FolderIdentity: Codable, Equatable, Sendable {
     let inode: UInt64
     let birthSeconds: Int
     let birthNanoseconds: Int
+    let volumeUUID: UUID?
 
     init(_ url: URL) throws {
         var info = stat()
-        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              let volumeUUID = verifiedVolumeUUID(at: url, for: info) else {
             throw LocalWebError(StoredMessage("model.cannot-verify-folder-s-identity"))
         }
         device = info.st_dev
         inode = info.st_ino
         birthSeconds = info.st_birthtimespec.tv_sec
         birthNanoseconds = info.st_birthtimespec.tv_nsec
+        self.volumeUUID = volumeUUID
     }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.inode == rhs.inode, lhs.birthSeconds == rhs.birthSeconds,
+              lhs.birthNanoseconds == rhs.birthNanoseconds else { return false }
+        // Only decoded legacy records can lack a volume UUID. This compatibility
+        // match is not transitive across records from different volumes.
+        guard let lhsVolume = lhs.volumeUUID, let rhsVolume = rhs.volumeUUID else { return true }
+        return lhsVolume == rhsVolume
+    }
+}
+
+func verifiedVolumeUUID(at url: URL, for info: stat) -> UUID? {
+    // A fresh URL avoids cached resource values from an earlier mount.
+    let path = URL(fileURLWithPath: url.path)
+    guard let values = try? path.resourceValues(forKeys: [.volumeUUIDStringKey]),
+          let uuid = values.volumeUUIDString.flatMap(UUID.init(uuidString:)) else { return nil }
+    var current = stat()
+    guard lstat(path.path, &current) == 0, current.st_dev == info.st_dev, current.st_ino == info.st_ino,
+          current.st_birthtimespec.tv_sec == info.st_birthtimespec.tv_sec,
+          current.st_birthtimespec.tv_nsec == info.st_birthtimespec.tv_nsec else { return nil }
+    return uuid
 }
 
 // A rename never recursively deletes files added while cleanup is running.
@@ -145,7 +170,6 @@ struct Site: Codable, Equatable, Sendable {
 
     var creationId: UUID?
     var creationOrigin: String?
-
     var isLegacyCreation: Bool { creationId == nil || creationOrigin == "legacy" }
 
     func accepts(_ identity: UUID?) -> Bool {
@@ -182,12 +206,16 @@ struct Site: Codable, Equatable, Sendable {
         "/\(path)" + (isSingleFile(in: settings) ? "" : "/")
     }
 
-    func validate(in settings: Settings) throws {
+    var folderPathComponents: [Substring]? {
         let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        return components.allSatisfy { matches(String($0), #"^[A-Za-z0-9_-][A-Za-z0-9._-]*\z"#) } ? components : nil
+    }
+
+    func validate(in settings: Settings) throws {
+        guard let components = folderPathComponents else {
+            throw LocalWebError(StoredMessage("model.invalid-site-folder-path", id, path))
+        }
         guard matches(id, #"^[a-z][a-z0-9_-]{0,31}\z"#),
-              components.allSatisfy({
-                  matches(String($0), #"^[A-Za-z0-9_-][A-Za-z0-9._-]*\z"#)
-              }),
               (kind == .staticSite ? php == nil && database == nil : php.map(validSeries) == true),
               multisiteDomain == nil || (kind == .wordpress && database != nil && multisitePort != nil),
               !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -221,16 +249,18 @@ func validDatabase(_ value: String) -> Bool {
 
 func checkedSites(_ sites: [Site], in settings: Settings, allowSharedDatabase: Bool = false) throws -> [Site] {
     var ids = Set<String>()
-    var paths = Set<String>()
+    var paths: [(path: String, id: String)] = []
     var databases = Set<String>()
     for site in sites {
         try site.validate(in: settings)
         let path = site.path.lowercased()
-        guard ids.insert(site.id).inserted,
-              !paths.contains(where: { $0 == path || $0.hasPrefix(path + "/") || path.hasPrefix($0 + "/") }) else {
+        guard ids.insert(site.id).inserted else {
             throw LocalWebError(StoredMessage("model.site-id-or-path-duplicated-or-one", String(describing: site.id)))
         }
-        paths.insert(path)
+        if let peer = paths.first(where: { $0.path == path || $0.path.hasPrefix(path + "/") || path.hasPrefix($0.path + "/") }) {
+            throw LocalWebError(StoredMessage("model.site-path-overlaps-another-site", site.id, site.path, peer.id))
+        }
+        paths.append((path, site.id))
         if !allowSharedDatabase, let name = site.database, !databases.insert(name).inserted {
             throw LocalWebError(StoredMessage("model.duplicate-database-name", String(describing: site.id)))
         }
@@ -244,7 +274,7 @@ struct Accounts: Codable, Sendable {
     var sites: [String: String]
 }
 
-struct ProcessIdentity: Codable, Equatable, Sendable {
+struct ProcessIdentity: Codable, Hashable, Sendable {
     let pid: Int32
     let start: UInt64
     let executable: String
@@ -255,6 +285,8 @@ struct ServiceRecord: Codable, Sendable {
     var transition: ServiceState?
     var error: String?
     var dataDirectory: FolderIdentity?
+    var databaseAdminIntent: UUID?
+    var launchRoot: FolderIdentity?
     var errorMessage: StoredMessage?
 }
 
@@ -295,6 +327,13 @@ public struct SiteStatus: Codable, Sendable {
     public let version: String?
     public let error: String?
     public var requiresReview: Bool? = nil
+    public var pageCheckPending: Bool? = nil
+
+    func withPageResponse(_ response: PageResponse?) -> Self {
+        guard let response else { return self }
+        return Self(id: id, php: php, version: version, error: response.problem ?? error,
+                    requiresReview: requiresReview, pageCheckPending: response == .checking ? true : nil)
+    }
 }
 
 public enum StackMode: String, Codable, CaseIterable, Sendable {
@@ -311,7 +350,7 @@ public struct HtdocsStartBlocked: LocalizedError, Sendable {
 
 public struct StackStatus: Codable, Sendable {
     public let services: [ServiceStatus]
-    public let sites: [SiteStatus]
+    public internal(set) var sites: [SiteStatus]
     public let mode: StackMode
     public let php: String?
 }

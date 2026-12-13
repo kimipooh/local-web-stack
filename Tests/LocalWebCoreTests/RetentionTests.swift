@@ -106,7 +106,7 @@ final class RetentionTests: XCTestCase {
         XCTAssertEqual(try usage().archives, 10)
         try mac.confirmSharedPruning(true)
         let confirmation = try XCTUnwrap(mac.retentionOverview().confirmation)
-        XCTAssertEqual(confirmation.version, "1.0.0")
+        XCTAssertEqual(confirmation.version, LocalStack.version)
         XCTAssertFalse(confirmation.build.isEmpty)
         XCTAssertFalse(confirmation.host.isEmpty)
         try mac.prune(site: "demo")

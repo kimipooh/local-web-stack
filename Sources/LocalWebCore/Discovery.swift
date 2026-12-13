@@ -19,10 +19,20 @@ public enum Discovery {
     }
 
     static func php(in prefix: URL) -> [PHPInstallation] {
+        php(in: prefix, fpmCommand: { command($0, $1) })
+    }
+
+    static func php(in prefix: URL, fpmCommand: (URL, [String]) -> CommandResult) -> [PHPInstallation] {
+        php(in: prefix, fpmCommand: fpmCommand, checkForWriter: {})
+    }
+
+    static func php(in prefix: URL, fpmCommand: (URL, [String]) -> CommandResult,
+                    checkForWriter: () throws -> Void) rethrows -> [PHPInstallation] {
         let opt = prefix.appending(path: "opt")
         let names = (try? fs.contentsOfDirectory(atPath: opt.path)) ?? []
         var discovered: [String: PHPInstallation] = [:]
         for name in names.sorted() where name == "php" || matches(name, #"^php@[0-9]+\.[0-9]+\z"#) {
+            try checkForWriter()
             let base = opt.appending(path: name)
             let cli = base.appending(path: "bin/php")
             let fpm = base.appending(path: "sbin/php-fpm")
@@ -31,7 +41,7 @@ public enum Discovery {
                   let range = result.text.range(of: #"^[0-9]+\.[0-9]+"#, options: .regularExpression)
             else { continue }
             let series = String(result.text[range])
-            let fpmResult = command(fpm, ["-n", "-v"])
+            let fpmResult = fpmCommand(fpm, ["-n", "-v"])
             let usable = fpmResult.ok && fpmResult.text.split(separator: "\n").first?.hasPrefix("PHP \(result.text) ") == true
             if discovered[series] == nil || (discovered[series]?.fpm == nil && usable) {
                 discovered[series] = PHPInstallation(series: series, version: result.text, cli: cli, fpm: usable ? fpm : nil)
@@ -58,7 +68,7 @@ public enum Discovery {
             lines.append("Homebrew: \(brew) — \(system(brew, ["--version"]))")
             let cellar = prefix.appending(path: "Cellar")
             let formulas = (try? fs.contentsOfDirectory(atPath: cellar.path)) ?? []
-            let names = Set(["php", "php@8.2", "php@8.3", "php@8.4", "php@8.6", "httpd", "mariadb@11.8", "wp-cli", "mysql@8.4"]
+            let names = Set(["php", "phpmyadmin", "httpd", "mariadb@11.8", "wp-cli", "mysql@8.4"]
                 + formulas.filter { matches($0, #"^php@[0-9]+\.[0-9]+\z"#) })
             for name in names.sorted() {
                 let versions = ((try? fs.contentsOfDirectory(atPath: cellar.appending(path: name).path)) ?? [])

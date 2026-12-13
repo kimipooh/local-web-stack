@@ -29,3 +29,24 @@ DerivedData/
 *.p12
 *.pfx
 credentials.json
+
+# Local development notes and tools. Use literal dots for the public export check.
+[.]claude/
+[.]codex/
+/docs/stage*-design.md
+/docs/stage4-multisite.md
+/docs/stage6-*.md
+/task-*-report.md
+
+# Private release tooling and artifacts
+/releases/
+/config/sparkle-public-ed-key.txt
+/scripts/release.sh
+/scripts/sign-release.swift
+/Tests/ReleaseScriptsTests/test_shared_release.py
+
+# Local site data and full backup archives
+/htdocs/
+/sites.json
+/deleted-site-generations/
+*.lws

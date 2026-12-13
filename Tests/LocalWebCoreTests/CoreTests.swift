@@ -4,6 +4,34 @@ import XCTest
 @testable import LocalWebCore
 
 final class CoreTests: XCTestCase {
+    func testDatabaseSocketPinCannotReachReplacementListener() throws {
+        let root = try makeServiceTestDirectory()
+        defer { try? removeIfPresent(root) }
+        let socket = root.appending(path: "db.sock")
+        let endpoint = Endpoint.unix(socket.path)
+        func makeListener() throws -> Int32 {
+            let fd = try endpoint.openSocket()
+            guard try endpoint.address({ Darwin.bind(fd, $0, $1) }) == 0, listen(fd, 8) == 0 else {
+                close(fd)
+                throw POSIXError(.init(rawValue: errno) ?? .EIO)
+            }
+            return fd
+        }
+        let pin = root.appending(path: "pin")
+        let process = try XCTUnwrap(identity(getpid()))
+        let original = try makeListener()
+        do { try pinDatabaseSocket(socket, at: pin, process: process) }
+        catch { close(original); throw error }
+        close(original)
+        try removeIfPresent(socket)
+        let replacement = try makeListener()
+        defer { close(replacement) }
+        XCTAssertNoThrow(try requireDatabasePeer(socket, process: process))
+        XCTAssertThrowsError(try requireDatabasePeer(pin, process: process))
+        try Endpoint.unix(pin.path).checkUnused(removeStaleSocket: false)
+        XCTAssertFalse(entryIsMissing(pin))
+    }
+
     func testRepeatedCommandsReleaseTemporaryDescriptors() throws {
         func openUnlinkedFiles() throws -> Set<UInt64> {
             let descriptors = try fs.contentsOfDirectory(atPath: "/dev/fd").compactMap(Int32.init)
@@ -71,6 +99,97 @@ final class CoreTests: XCTestCase {
         }
     }
 
+    func testStatusDoesNotInspectUnpublishedHtaccess() async throws {
+        let root = canonical(fs.temporaryDirectory).appending(path: UUID().uuidString)
+        defer { try? removeIfPresent(root) }
+        let stack = LocalStack(home: root.appending(path: "local"))
+        let settings = Settings(sharedRoot: root.appending(path: "shared"), brewPrefix: root.appending(path: "brew"),
+                                sitePort: 47842, healthPort: 47843)
+        let site = Site(id: "demo", name: "Demo", path: "demo", kind: .staticSite, database: nil, php: nil)
+        let nested = settings.htdocs.appending(path: "demo/deep")
+        try directory(nested)
+        for folder in [stack.layout.config, stack.layout.run, stack.layout.logs, stack.layout.data,
+                       stack.layout.state, stack.layout.staging, stack.layout.backups] {
+            try directory(folder)
+        }
+        try encode(settings, to: stack.layout.settings)
+        try encode([site], to: settings.sites)
+        let htaccess = nested.appending(path: ".htaccess")
+        try fs.createSymbolicLink(at: htaccess, withDestinationURL: nested.appending(path: "missing"))
+        let status = try await stack.status(checkPages: true, detectedPHP: [])
+        XCTAssertEqual(status.services.map(\.state), [.stopped, .stopped])
+        XCTAssertNil(try XCTUnwrap(status.sites.first).error)
+        let rejected = Publication([site], settings: settings, available: [])
+        XCTAssertTrue(rejected.sites.isEmpty)
+        var active = PublishedSites()
+        active.recordHtaccess(rejected, checked: [site])
+        try encode(active, to: stack.publicationFile)
+        try fs.removeItem(at: htaccess)
+        let cached = try await stack.status(detectedPHP: [])
+        XCTAssertEqual(cached.sites.first?.error, rejected.problems[site.id])
+        let clean = Publication([site], settings: settings, available: [])
+        XCTAssertEqual(clean.sites, [site])
+        active.recordHtaccess(clean, checked: [site])
+        try encode(active, to: stack.publicationFile)
+        let refreshed = try await stack.status(detectedPHP: [])
+        XCTAssertNil(refreshed.sites.first?.error)
+        for directive in ["php_value", "php_flag", "php_admin_value", "php_admin_flag"] {
+            try save("\(directive) name value", to: htaccess)
+            XCTAssertTrue(Publication([site], settings: settings, available: []).sites.isEmpty)
+        }
+    }
+
+    func testPendingPageResponsesAreSerialAndPreserveServiceErrors() async {
+        actor Requests {
+            var visits: [String] = []
+            var concurrent = 0
+            var peak = 0
+            private var released = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+
+            func release() {
+                released = true
+                for waiter in waiters { waiter.resume() }
+                waiters.removeAll()
+            }
+
+            func probe(_ target: PageTarget) async -> PageResponse {
+                visits.append(target.path)
+                concurrent += 1
+                peak = max(peak, concurrent)
+                defer { concurrent -= 1 }
+                if !released { await withCheckedContinuation { waiters.append($0) } }
+                await Task.yield()
+                return Int(target.path).map(PageResponse.http) ?? .unavailable
+            }
+        }
+        let requests = Requests()
+        let monitor = PageResponseMonitor(probe: { await requests.probe($0) })
+        let paths = ["200", "302", "404", "503", "offline"]
+        let apache = ProcessIdentity(pid: 42, start: 1, executable: "/fixture")
+        let targets = paths.map { PageTarget(id: $0, creationId: nil, port: 47842, path: $0, php: nil, apache: apache) }
+        let first = await monitor.observe(targets)
+        XCTAssertTrue(first.values.allSatisfy { $0 == .checking })
+        _ = await monitor.observe(targets)
+        let early = await monitor.finished(waitUpTo: .milliseconds(25))
+        XCTAssertTrue(early.isEmpty)
+        await requests.release()
+        let completed = await monitor.finished()
+        XCTAssertEqual(completed["200"], .http(200))
+        XCTAssertNil(completed["302"]?.problem)
+        XCTAssertEqual(completed["404"]?.problem, coreText("stack.site-returned-http", "404"))
+        XCTAssertEqual(completed["503"]?.problem, coreText("stack.site-returned-http", "503"))
+        XCTAssertEqual(completed["offline"]?.problem, coreText("stack.cannot-check-site-s-http-response"))
+        let again = await monitor.observe(targets)
+        let peak = await requests.peak
+        let visits = await requests.visits
+        XCTAssertEqual(again, completed)
+        XCTAssertEqual(peak, 1)
+        XCTAssertEqual(visits, paths)
+        let site = SiteStatus(id: "demo", php: "8.3", version: nil, error: "FPM")
+        XCTAssertEqual(site.withPageResponse(.checking).error, "FPM")
+    }
+
     func testHTAccessReportsDirectiveWithoutItsValue() throws {
         let folder = fs.temporaryDirectory.appending(path: UUID().uuidString)
         try directory(folder, privateAccess: true)
@@ -80,6 +199,110 @@ final class CoreTests: XCTestCase {
         let findings = try legacyDirectives(in: folder)
         XCTAssertEqual(findings.count, 1)
         XCTAssertTrue(findings[0].hasSuffix(".htaccess:2: php_value"))
+    }
+
+    func testDBLessStartsWithoutMariaDBInstalled() throws {
+        guard let brew = Discovery.brewPrefix(),
+              let php = Discovery.php(in: brew).first(where: { $0.fpm != nil }),
+              fs.isExecutableFile(atPath: brew.appending(path: "opt/httpd/bin/httpd").path)
+        else { throw XCTSkip("Homebrew Apache and PHP-FPM are required") }
+        let root = try makeServiceTestDirectory()
+        defer { try? removeIfPresent(root) }
+        let stack = LocalStack(home: root.appending(path: "local"))
+        let prefix = root.appending(path: "brew")
+        try directory(prefix.appending(path: "opt"))
+        for name in ["httpd", php.cli.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent] {
+            try fs.createSymbolicLink(at: prefix.appending(path: "opt/\(name)"),
+                                      withDestinationURL: brew.appending(path: "opt/\(name)"))
+        }
+        let settings = Settings(sharedRoot: root.appending(path: "shared"), brewPrefix: prefix,
+                                sitePort: 47844, healthPort: 47845)
+        try stack.initialize(sharedRoot: settings.sharedRoot)
+        try stack.writeLocalSettings(settings)
+        defer { _ = try? stack.stop() }
+        XCTAssertTrue(entryIsMissing(settings.maria))
+        try stack.createSite(id: "plain", kind: .staticSite, database: false)
+        try stack.createSite(id: "script", kind: .php, php: php.series, database: false)
+
+        func check(phpExpected: Bool) throws {
+            XCTAssertNotNil(owned(readRecord("apache", stack.layout)))
+            XCTAssertEqual(owned(readRecord("php-fpm-\(php.series)", stack.layout)) != nil, phpExpected)
+            XCTAssertNil(readRecord("mariadb", stack.layout))
+            XCTAssertTrue(entryIsMissing(stack.layout.maria))
+            try stack.stop()
+        }
+        try stack.startHtdocs()
+        try check(phpExpected: false)
+        try stack.startHtdocs(php: php.series)
+        try check(phpExpected: true)
+        try stack.start(site: "plain")
+        try check(phpExpected: false)
+        try stack.start(site: "script")
+        try check(phpExpected: true)
+        try stack.start()
+        try check(phpExpected: true)
+    }
+
+    func testSlowPHPPageDoesNotDelayRunningServiceStatus() async throws {
+        let sitePort: UInt16 = 47842
+        let healthPort: UInt16 = 47843
+        try Endpoint.tcp(sitePort).checkUnused()
+        try Endpoint.tcp(healthPort).checkUnused()
+        guard let brew = Discovery.brewPrefix() else { throw XCTSkip("Homebrew required") }
+        let installations = Discovery.php(in: brew)
+        guard let php = installations.first(where: { $0.fpm != nil }) else { throw XCTSkip("PHP-FPM required") }
+        let root = try makeServiceTestDirectory()
+        let stack = LocalStack(home: root.appending(path: "local"))
+        let shared = root.appending(path: "shared")
+        defer { try? removeIfPresent(root) }
+        try stack.initialize(sharedRoot: shared)
+        try stack.setPorts(site: sitePort, health: healthPort)
+        defer { try? stack.stop() }
+        let settings = try stack.settings()
+        let site = Site(id: "slow", name: "Slow PHP", path: "slow", kind: .php, database: nil, php: php.series)
+        let folder = settings.htdocs.appending(path: "slow")
+        try directory(folder)
+        try encode([site], to: settings.sites)
+        let index = folder.appending(path: "index.php")
+        try save("""
+            <?php
+            if (file_exists(__DIR__ . '/code')) { http_response_code((int)file_get_contents(__DIR__ . '/code')); exit; }
+            if (file_exists(__DIR__ . '/warm')) { usleep(4500000); }
+            else { touch(__DIR__ . '/warm'); sleep(10); }
+            http_response_code(200);
+            """, to: index)
+        try stack.start(site: site.id)
+        for minimum in [Duration.seconds(10), .milliseconds(4500)] {
+            // A fresh client requests a new check even within the dashboard cache interval.
+            let client = LocalStack(home: stack.home)
+            let began = ContinuousClock.now
+            let first = try await client.status(checkPages: true, detectedPHP: installations)
+            XCTAssertLessThan(began.duration(to: .now), .seconds(5))
+            XCTAssertEqual(first.services.first { $0.service == "mariadb" }?.state, .stopped)
+            for name in ["apache", "php-fpm-\(php.series)"] {
+                XCTAssertEqual(first.services.first { $0.service == name }?.state, .running)
+            }
+            XCTAssertEqual(first.sites.first?.pageCheckPending, true)
+            XCTAssertNil(first.sites.first?.error)
+            let snapshot = await client.completingPageChecks(in: first, waitUpTo: .milliseconds(850))
+            XCTAssertEqual(snapshot.sites.first?.pageCheckPending, true)
+            let completed = await client.completingPageChecks(in: first)
+            XCTAssertGreaterThanOrEqual(began.duration(to: .now), minimum)
+            XCTAssertNil(completed.sites.first?.error)
+            XCTAssertNil(completed.sites.first?.pageCheckPending)
+        }
+        for code in [302, 404, 503] {
+            try save(String(code), to: folder.appending(path: "code"))
+            let client = LocalStack(home: stack.home)
+            let status = try await client.status(checkPages: true, detectedPHP: installations)
+            let completed = await client.completingPageChecks(in: status)
+            XCTAssertEqual(completed.sites.first?.error, code < 400 ? nil : coreText("stack.site-returned-http", String(code)))
+        }
+        try stack.stop("php-fpm-\(php.series)")
+        let stoppedFPM = try await stack.status(checkPages: true, detectedPHP: installations)
+        XCTAssertNotNil(stoppedFPM.sites.first?.error)
+        try stack.stop()
+        XCTAssertNil(httpStatus(sitePort, path: "/slow/"))
     }
 
     func testHtdocsApacheConfiguration() throws {
@@ -306,9 +529,8 @@ final class CoreTests: XCTestCase {
         let settings = Settings(sharedRoot: root.appending(path: "shared"),
                                 brewPrefix: brew, sitePort: 38080, healthPort: 38079)
         guard fs.isExecutableFile(atPath: settings.httpd.path),
-              fs.isExecutableFile(atPath: settings.maria.appending(path: "bin/mariadbd").path),
               let php = Discovery.php(in: brew).first(where: { $0.fpm != nil })?.series else {
-            throw XCTSkip("Homebrew Apache, PHP-FPM, and MariaDB are required to run the service integration test")
+            throw XCTSkip("Homebrew Apache and PHP-FPM are required to run the service integration test")
         }
         let layout = stack.layout
         for folder in [layout.config, layout.run, layout.logs, layout.data, layout.state, layout.staging,
@@ -324,6 +546,7 @@ final class CoreTests: XCTestCase {
         try directory(settings.htdocs.appending(path: published.path))
         try encode([site, published], to: settings.sites)
         try stack.start(site: published.id)
+        XCTAssertNil(readRecord("mariadb", layout))
         let store = GenerationStore(site: site, settings: settings, layout: layout)
         try directory(store.folder)
         try save("shared archive fixture", to: store.archive("saved"))

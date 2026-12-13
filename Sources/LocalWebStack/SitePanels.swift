@@ -7,7 +7,7 @@ struct SiteCreationPanel: View {
     let htdocs: URL
     let close: () -> Void
 
-    @State private var kind = SiteKind.wordpress
+    @State private var kind: SiteKind
     @State private var id = ""
     @State private var name = ""
     @State private var path = ""
@@ -19,6 +19,13 @@ struct SiteCreationPanel: View {
     @State private var username = ""
     @State private var email = ""
     @State private var password = ""
+
+    init(model: DashboardModel, htdocs: URL, kind: SiteKind = .wordpress, close: @escaping () -> Void) {
+        self.model = model
+        self.htdocs = htdocs
+        _kind = State(initialValue: kind)
+        self.close = close
+    }
 
     var body: some View {
         DashboardPanel(title: appText("sitePanels.add-site"), close: close) {
@@ -55,20 +62,24 @@ struct SiteCreationPanel: View {
                     SecureField(appText("sitePanels.admin-password"), text: $password)
                 }
             }
-            HStack {
-                Spacer()
-                Button(appText("sitePanels.create")) {
-                    let setup = kind == .wordpress ? WordPressSetup(username: username, email: email, password: password) : nil
-                    model.createSite(id: id, name: name.isEmpty ? nil : name,
-                                     path: existingFolder ? selectedPath : (path.isEmpty ? nil : path),
-                                     kind: kind, php: kind == .staticSite || php.isEmpty ? nil : php,
-                                     database: kind == .php && database, existingFolder: existingFolder, wordpress: setup)
-                    password = ""
-                    close()
-                }.keyboardShortcut(.defaultAction)
-                    .disabled(model.busy || id.isEmpty || (existingFolder && selectedPath.isEmpty) ||
-                              (kind == .wordpress && (username.isEmpty || email.isEmpty || password.isEmpty)))
-            }
+            creationButtons
+        }
+    }
+
+    private var creationButtons: some View {
+        HStack {
+            Spacer()
+            Button(appText("sitePanels.create")) {
+                let setup = kind == .wordpress ? WordPressSetup(username: username, email: email, password: password) : nil
+                model.createSite(id: id, name: name.isEmpty ? nil : name,
+                                 path: existingFolder ? selectedPath : (path.isEmpty ? nil : path),
+                                 kind: kind, php: kind == .staticSite || php.isEmpty ? nil : php,
+                                 database: kind == .php && database, existingFolder: existingFolder, wordpress: setup)
+                password = ""
+                close()
+            }.keyboardShortcut(.defaultAction)
+                .disabled(model.busy || id.isEmpty || (existingFolder && selectedPath.isEmpty) ||
+                          (kind == .wordpress && (username.isEmpty || email.isEmpty || password.isEmpty)))
         }
     }
 
@@ -101,13 +112,18 @@ struct SiteDeletionPanel: View {
     var body: some View {
         let plan = (trashFolder ? review.trashFolder : nil) ?? review.keepFolder
         DashboardPanel(title: appText("sitePanels.delete-site"), close: { model.deleteReview = nil }) {
-            if review.trashFolder != nil {
+            if review.keepFolder.isWordPress {
+                Toggle(appText("sitePanels.move-wordpress-folder-to-trash"), isOn: $trashFolder)
+                    .disabled(review.trashFolder == nil || plan.blocked != nil)
+            } else if review.trashFolder != nil {
                 Toggle(appText("sitePanels.move-folder-trash-as-well"), isOn: $trashFolder)
             }
             Text(appText("sitePanels.items-delete")).font(.headline)
             ForEach(plan.removes, id: \.self) { Text($0) }
-            Text(appText("sitePanels.items-keep")).font(.headline)
-            ForEach(plan.keeps, id: \.self) { Text($0) }
+            if !plan.keeps.isEmpty {
+                Text(appText("sitePanels.items-keep")).font(.headline)
+                ForEach(plan.keeps, id: \.self) { Text($0) }
+            }
             if let blocked = plan.blocked {
                 Label(blocked, systemImage: "exclamationmark.triangle")
             }

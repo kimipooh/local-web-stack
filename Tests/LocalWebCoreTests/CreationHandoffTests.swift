@@ -15,6 +15,192 @@ final class CreationHandoffTests: XCTestCase {
         try body(stack, stack.settings(), php)
     }
 
+    func testRunningLegacyDatabaseRegistersBeforeAdminWrites() throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.start(site: store.site.id)
+            let directory = try FolderIdentity(stack.layout.data)
+            try fs.removeItem(at: stack.databaseRegistrationFile)
+            try stack.setDatabaseAdminPassword(password: randomSecret())
+            try stack.requireRegisteredDatabase(settings)
+            XCTAssertTrue(try stack.hasManagedSaveCandidate(store.site))
+            try stack.stop()
+            try stack.start(site: store.site.id)
+            XCTAssertEqual(try FolderIdentity(stack.layout.data), directory)
+            XCTAssertTrue(try Database(settings: settings, layout: stack.layout).contains(store.site))
+        }
+    }
+
+    func testStartingAndStoppingStaticSitePreservesDatabaseSiteServices() throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.createSite(id: "plain", kind: .staticSite)
+            try stack.stop()
+            try stack.start(site: "plain")
+            XCTAssertNil(owned(readRecord("mariadb", stack.layout)))
+            XCTAssertNil(owned(readRecord("php-fpm-\(php)", stack.layout)))
+            try stack.start(site: store.site.id)
+            let database = try XCTUnwrap(owned(readRecord("mariadb", stack.layout)))
+            let pool = try XCTUnwrap(owned(readRecord("php-fpm-\(php)", stack.layout)))
+            _ = try stack.save(site: "plain")
+            try stack.start(site: "plain")
+            XCTAssertEqual(owned(readRecord("mariadb", stack.layout)), database)
+            XCTAssertEqual(owned(readRecord("php-fpm-\(php)", stack.layout)), pool)
+            XCTAssertTrue(try store.state().unsaved)
+        }
+    }
+
+    func testManagedDatabasePreservesStoppedSchemaUntilQuiescedQuit() throws {
+        try withServiceFixture { stack, settings, php in
+            defer { try? stack.stopDatabaseAdmin(); try? stack.stopDatabaseService(target: "stack") }
+            let active = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.createSite(id: "second", kind: .php, php: php, database: true)
+            let second = try XCTUnwrap(stack.readSites(settings).first { $0.id == "second" })
+            let store = GenerationStore(site: second, settings: settings, layout: stack.layout)
+            try stack.start(site: active.site.id)
+            let password = randomSecret()
+            try stack.setDatabaseAdminPassword(password: password)
+            let utility = try XCTUnwrap(Discovery.php(in: settings.brewPrefix).first { $0.series == php }?.cli)
+            func adminWrite(_ sql: String) throws -> Bool {
+                let input = try JSONEncoder().encode([stack.layout.socket("mariadb").path, password, sql])
+                return try command(utility, ["-n", "-r", """
+                    mysqli_report(MYSQLI_REPORT_OFF);
+                    [$sock,$pass,$sql] = json_decode(stream_get_contents(STDIN), true);
+                    $db = mysqli_connect("localhost","_lws_db_admin",$pass,"lw_second",0,$sock);
+                    if (!$db) exit(2);
+                    mysqli_query($db,"SET SESSION lock_wait_timeout=1");
+                    if (!mysqli_query($db,"SELECT 1")) exit(3);
+                    if (mysqli_query($db,$sql)) exit(0);
+                    exit(mysqli_errno($db) === 1205 ? 1 : 4);
+                    """], input: String(decoding: input, as: UTF8.self)).checkedWrite()
+            }
+            XCTAssertTrue(try adminWrite("CREATE TABLE admin_marker (n INT)"))
+            try stack.startDatabaseService(target: "stack")
+            let held = try Data(contentsOf: stack.databaseHoldFile)
+            try stack.startDatabaseService(target: "stack")
+            XCTAssertEqual(try Data(contentsOf: stack.databaseHoldFile), held)
+            XCTAssertThrowsError(try stack.stopDatabaseService(target: "stack"))
+            XCTAssertThrowsError(try stack.deleteSite(id: second.id))
+            try stack.stopAndSave()
+            let first = try XCTUnwrap(store.state().generation)
+            XCTAssertTrue(try adminWrite("INSERT INTO admin_marker VALUES (1840)"))
+            XCTAssertNotNil(try stack.startHtdocs())
+            XCTAssertNotNil(try stack.stop())
+            let running = try stack.databaseServiceStatus(target: "stack")
+            XCTAssertEqual(running.state, .running, running.reason ?? "")
+            XCTAssertNil(running.stopBlock, running.users.joined(separator: ", "))
+            let record = try XCTUnwrap(readRecord("mariadb", stack.layout))
+            let process = try XCTUnwrap(owned(record))
+            XCTAssertEqual(try stack.databaseHold()?.process, process)
+            XCTAssertEqual(try stack.databaseHold()?.directory, try DatabaseDirectoryRegistration(layout: stack.layout, settings: settings))
+            try requireServiceOrigin("mariadb", files: stack.layout, process: process)
+            try requireDatabasePeer(stack.layout.socket("mariadb"), process: process)
+            try stack.stopDatabaseService(target: "stack")
+            XCTAssertFalse(try stack.databaseSaveRegistrations().isEmpty)
+            try stack.startDatabaseService(target: "stack")
+            var attempted = false
+            var afterDump = false
+            var beforeStop = false
+            try stack.shutDown(saveChanges: true, afterDump: { _ in
+                if !afterDump {
+                    afterDump = true
+                    XCTAssertEqual(try? adminWrite("INSERT INTO admin_marker VALUES (99999)"), false)
+                }
+            }) { phase in
+                if case .saving = phase, !attempted {
+                    attempted = true
+                    XCTAssertFalse((try? adminWrite("INSERT INTO admin_marker VALUES (99999)")) ?? true)
+                } else if case .stopping = phase {
+                    beforeStop = true
+                    XCTAssertEqual(try? adminWrite("INSERT INTO admin_marker VALUES (99999)"), false)
+                }
+            }
+            XCTAssertTrue(attempted)
+            XCTAssertTrue(afterDump && beforeStop)
+            XCTAssertTrue(entryIsMissing(stack.layout.record("mariadb")))
+            let last = try XCTUnwrap(store.state().generation)
+            XCTAssertNotEqual(last, first)
+            let dump = command(URL(fileURLWithPath: "/usr/bin/gzip"), ["-dc", store.archive(last).path])
+            XCTAssertTrue(dump.ok && dump.text.contains("(1840)") && !dump.text.contains("(99999)"))
+            try stack.startDatabaseService(target: "stack")
+            try stack.shutDown(saveChanges: true)
+            XCTAssertEqual(try store.state().generation, last)
+        }
+    }
+
+    func testSharedLockContentionReleasesSQLLockAndPreservesCandidate() throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.start(site: store.site.id)
+            try stack.setDatabaseAdminPassword(password: randomSecret())
+            _ = try stack.saveKeepingServices(site: store.site.id)
+            let before = try store.scan().heads
+            let marks = try stack.databaseSaveRegistrations()
+            try writeMarker("changed", stack: stack, settings: settings)
+            let fd = open(store.folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            defer { close(fd) }
+            XCTAssertEqual(flock(fd, LOCK_EX), 0)
+            let released = DispatchGroup()
+            released.enter()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 15) {
+                _ = flock(fd, LOCK_UN)
+                released.leave()
+            }
+            defer { released.wait() }
+            XCTAssertThrowsError(try stack.shutDown(saveChanges: true))
+            XCTAssertEqual(try store.scan().heads, before)
+            XCTAssertEqual(try stack.databaseSaveRegistrations(), marks)
+            try writeMarker("lock released", stack: stack, settings: settings)
+        }
+    }
+
+    func testDeletionRetiresOnlyProvenCandidateAndAllowsNewOwnerToSave() throws {
+        try withServiceFixture { stack, settings, php in
+            let old = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.start(site: old.site.id)
+            try stack.setDatabaseAdminPassword(password: randomSecret())
+            try stack.stop()
+            try stack.trackWritableDatabases(["lw_unresolved": "other:"])
+            try stack.deleteSite(id: old.site.id, deleteFolder: true) { folder in
+                let archived = stack.layout.backups.appending(path: "test-deleted-site")
+                try fs.moveItem(at: folder, to: archived)
+                return archived
+            }
+            XCTAssertEqual(try stack.databaseSaveRegistrations(), ["lw_unresolved": "other:"])
+            try stack.createSite(id: old.site.id, kind: .php, php: php, database: true)
+            try stack.start(site: old.site.id)
+            try stack.setDatabaseAdminPassword(password: randomSecret())
+            try writeMarker("new", stack: stack, settings: settings)
+            XCTAssertNotNil(try stack.saveKeepingServices(site: old.site.id))
+        }
+    }
+
+    func testLostFreezeAfterDumpPreservesPreviousGenerationAndCandidate() throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.start(site: store.site.id)
+            try stack.setDatabaseAdminPassword(password: randomSecret())
+            _ = try stack.saveKeepingServices(site: store.site.id)
+            let head = try XCTUnwrap(store.state().generation)
+            let db = Database(settings: settings, layout: stack.layout)
+            let schema = try XCTUnwrap(store.site.database)
+            XCTAssertTrue(try db.databaseAdminQuery("CREATE TABLE \(schema).after_freeze_probe(n INT);").ok)
+            let marks = try stack.databaseSaveRegistrations()
+            var disconnected = false
+            XCTAssertThrowsError(try stack.shutDown(saveChanges: true, afterDump: { lock in
+                guard let lock, !disconnected else { return }
+                disconnected = true
+                lock.release()
+            })) { XCTAssertTrue($0 is ShutdownSaveFailure) }
+            XCTAssertTrue(disconnected)
+            XCTAssertEqual(try store.scan().heads, [head])
+            XCTAssertEqual(try stack.databaseSaveRegistrations(), marks)
+            try stack.shutDown(saveChanges: true)
+            XCTAssertNotEqual(try store.state().generation, head)
+        }
+    }
+
     func testStopAndSaveThenQuitReusesUnchangedGeneration() throws {
         try withServiceFixture { stack, settings, php in
             let store = try makeSaveSite(stack, settings: settings, php: php)
@@ -94,6 +280,23 @@ final class CreationHandoffTests: XCTestCase {
         }
     }
 
+    func testManagedChangesBlockAutomaticRestoreAndProtectExplicitRestore() throws {
+        try withRecoveryFixture { stack, _, store, old, latest in
+            let site = store.site
+            try store.write(GenerationState(generation: old))
+            try stack.trackWritableDatabases([try XCTUnwrap(site.database): site.id + ":" + (try XCTUnwrap(site.creationId)).uuidString])
+            XCTAssertThrowsError(try stack.start(site: site.id)) { error in
+                XCTAssertTrue(error.localizedDescription.contains(coreText("generations.there-are-unsaved-local-changes")))
+            }
+            XCTAssertTrue(try store.state().unsaved)
+            XCTAssertEqual(try store.state().generation, old)
+            let data = try stack.inode(stack.layout.data)
+            try stack.restore(site: site.id, generation: latest)
+            let protected = try XCTUnwrap(stack.retentionOverview().sites.first?.protectedBackups.first)
+            XCTAssertEqual(try stack.inode(stack.layout.backups.appending(path: protected)), data)
+        }
+    }
+
     func testExplicitRestoreOfVerifiedGenerationWithIncompleteSibling() throws {
         try withRecoveryFixture { stack, _, store, _, latest in
             try save("syncing", to: store.archive("incomplete"))
@@ -109,7 +312,8 @@ final class CreationHandoffTests: XCTestCase {
     func testExplicitRestoreProtectsUnsavedBackupBeyondRetentionLimit() throws {
         try withRecoveryFixture { stack, _, store, old, latest in
             let id = store.site.id
-            try stack.setRetentionLimits(site: id, shared: 7, backups: 1)
+            // Keep the ordinary backups until the manual prune under test.
+            try stack.setRetentionLimits(site: id, shared: 7, backups: 3)
             let original = try stack.inode(stack.layout.data)
             XCTAssertTrue(try store.state().unsaved)
             try stack.restore(site: id, generation: latest)
@@ -123,6 +327,7 @@ final class CreationHandoffTests: XCTestCase {
             for generation in [old, latest, old] {
                 try stack.restore(site: id, generation: generation)
             }
+            try stack.setRetentionLimits(site: id, shared: 7, backups: 1)
             let preview = try XCTUnwrap(stack.retentionOverview().sites.first)
             XCTAssertEqual(preview.backups, 4)
             XCTAssertEqual(preview.protectedBackups, [protected])
@@ -949,5 +1154,14 @@ final class CreationHandoffTests: XCTestCase {
         XCTAssertEqual(try current.scan().issues, [])
         XCTAssertEqual(try current.verified(XCTUnwrap(current.state().generation)).supersedes, [remoteHead])
         XCTAssertNoThrow(try current.verified(remoteHead))
+    }
+}
+
+private extension CommandResult {
+    func checkedWrite() throws -> Bool {
+        guard !timedOut && (code == 0 || code == 1) else {
+            throw LocalWebError("Write probe could not verify the database lock (exit \(code))")
+        }
+        return code == 0
     }
 }

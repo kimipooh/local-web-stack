@@ -14,6 +14,7 @@ let commandEnvironment = [
 struct CommandResult {
     let code: Int32
     let text: String
+    var timedOut = false
     var ok: Bool { code == 0 }
 }
 
@@ -29,7 +30,8 @@ func unlinkedFile() throws -> FileHandle {
 func command(_ url: URL, _ arguments: [String], input: String = "",
              environment: [String: String] = commandEnvironment, timeout: Double = 4,
              inputFile: URL? = nil, outputFile: URL? = nil, captureErrors: Bool = true,
-             discardOutput: Bool = false, workingDirectory: URL? = nil) -> CommandResult {
+             discardOutput: Bool = false, workingDirectory: URL? = nil, progressLog: URL? = nil,
+             cancelled: () -> Bool = { false }) -> CommandResult {
     do {
         let output = try unlinkedFile()
         defer { try? output.close() }
@@ -40,14 +42,18 @@ func command(_ url: URL, _ arguments: [String], input: String = "",
             try stdin.seek(toOffset: 0)
         }
         let stdout: FileHandle
-        if let outputFile {
+        if let progressLog {
+            let fd = open(progressLog.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else { return CommandResult(code: -1, text: "") }
+            stdout = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        } else if let outputFile {
             let fd = open(outputFile.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard fd >= 0 else { return CommandResult(code: -1, text: "") }
             stdout = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         } else {
             stdout = output
         }
-        defer { if outputFile != nil { try? stdout.close() } }
+        defer { if outputFile != nil || progressLog != nil { try? stdout.close() } }
         let process = Process()
         process.executableURL = url
         process.currentDirectoryURL = workingDirectory
@@ -55,7 +61,7 @@ func command(_ url: URL, _ arguments: [String], input: String = "",
         process.environment = environment
         process.standardInput = stdin
         process.standardOutput = stdout
-        process.standardError = captureErrors && !discardOutput ? output : FileHandle.nullDevice
+        process.standardError = captureErrors && !discardOutput ? (progressLog == nil ? output : stdout) : FileHandle.nullDevice
         do {
             try process.run()
         } catch {
@@ -64,10 +70,16 @@ func command(_ url: URL, _ arguments: [String], input: String = "",
         }
         let child = identity(process.processIdentifier)
         let deadline = ContinuousClock.now + .seconds(timeout)
-        while process.isRunning && ContinuousClock.now < deadline { Thread.sleep(forTimeInterval: 0.02) }
+        while process.isRunning && !cancelled() && ContinuousClock.now < deadline { Thread.sleep(forTimeInterval: 0.02) }
         guard !process.isRunning else {
-            if let child, signalOwned(child, SIGKILL) { process.waitUntilExit() }
-            return CommandResult(code: -1, text: coreText("execution.external-command-timed-out"))
+            let wasCancelled = cancelled()
+            if let child {
+                if wasCancelled, signalOwned(child, SIGTERM) {
+                    _ = eventually(seconds: 2) { !process.isRunning }
+                }
+                if process.isRunning, signalOwned(child, SIGKILL) { process.waitUntilExit() }
+            }
+            return CommandResult(code: -1, text: coreText("execution.external-command-timed-out"), timedOut: !wasCancelled)
         }
         try output.seek(toOffset: 0)
         let data = try output.read(upToCount: 262_144) ?? Data()
@@ -115,8 +127,43 @@ func checkRecordedProcess(_ process: ProcessIdentity) -> RecordedProcessState {
     }
 }
 
+// Used for shutdown. An exec on the same PID and start time cannot prove exit.
+func serviceProcessState(_ process: ProcessIdentity) -> RecordedProcessState {
+    guard process.pid > 1, process.start > 0 else { return .unknown }
+    if let current = identity(process.pid) {
+        if current.start != process.start { return .stopped }
+        return current == process ? .running : .unknown
+    }
+    var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, process.pid]
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.size
+    if sysctl(&mib, 4, &info, &size, nil, 0) == 0, size == MemoryLayout<kinfo_proc>.size,
+       info.kp_proc.p_pid == process.pid, info.kp_eproc.e_ucred.cr_uid == geteuid() {
+        let time = info.kp_proc.p_un.__p_starttime
+        if time.tv_sec > 0, time.tv_usec >= 0, time.tv_usec < 1_000_000 {
+            let start = UInt64(time.tv_sec) * 1_000_000 + UInt64(time.tv_usec)
+            if start != process.start || info.kp_proc.p_stat == SZOMB { return .stopped }
+        }
+    }
+    return kill(process.pid, 0) == -1 && errno == ESRCH ? .stopped : .unknown
+}
+
+// Only designated service children use this reaper. Service observers use kernel identity.
+private func reapServiceOnExit(_ pid: pid_t) {
+    let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
+    source.setEventHandler {
+        // The exit notification can arrive before the child is waitable.
+        while waitpid(pid, nil, 0) < 0 && errno == EINTR {}
+        source.cancel()
+        source.setEventHandler(handler: nil)
+    }
+    source.activate()
+}
+
+@discardableResult
 func spawn(_ service: String, executable: URL, arguments: [String], layout: Layout,
-           environment: [String: String], launcher: (URL, [String])? = nil, dataDirectory: FolderIdentity? = nil) throws {
+           environment: [String: String], launcher: (URL, [String])? = nil,
+           dataDirectory: FolderIdentity? = nil, databaseAdminIntent: UUID? = nil, reapOnExit: Bool = false) throws -> ProcessIdentity {
     let executable = canonical(executable)
     let program = launcher?.0 ?? executable
     let prefix = launcher.map { [$0.0.path] + $0.1 } ?? []
@@ -130,17 +177,70 @@ func spawn(_ service: String, executable: URL, arguments: [String], layout: Layo
     var gate: Int32 = -1
     let pid = lw_spawn(program.path, argv, envp, layout.root.path, output, &gate)
     guard pid > 1 else { throw LocalWebError(StoredMessage("execution.cannot-create-process")) }
-    defer { close(gate) }
+    var released = false
+    defer {
+        close(gate)
+        if !released {
+            while waitpid(pid, nil, 0) < 0 && errno == EINTR {}
+        }
+    }
     guard let child = identity(pid) else { throw LocalWebError(StoredMessage("execution.cannot-read-process-start-time")) }
     let expected = ProcessIdentity(pid: pid, start: child.start, executable: executable.path)
-    try encode(ServiceRecord(process: expected, transition: .starting, error: nil, dataDirectory: dataDirectory),
+    try encode(ServiceRecord(process: expected, transition: .starting, error: nil, dataDirectory: dataDirectory,
+                             databaseAdminIntent: databaseAdminIntent, launchRoot: FolderIdentity(layout.root)),
                to: layout.record(service))
     var token: UInt8 = 1
     guard write(gate, &token, 1) == 1 else { throw LocalWebError(StoredMessage("execution.cannot-start-process")) }
+    released = true
+    if reapOnExit { reapServiceOnExit(pid) }
+    return expected
 }
 
 func signalOwned(_ process: ProcessIdentity, _ signal: Int32) -> Bool {
     identity(process.pid) == process && kill(process.pid, signal) == 0
+}
+
+func requireServiceOrigin(_ service: String, files: Layout, process: ProcessIdentity, adminWeb: Bool = false, receipt: ServiceRecord? = nil) throws {
+    let reason = LocalWebError(StoredMessage("stack.foreign-service-record", service))
+    try requireRealDirectory(files.root)
+    try requireRealDirectory(files.run)
+    guard canonical(files.record(service)).path == files.record(service).standardizedFileURL.path,
+          let record = readRecord(service, files) ?? (entryIsMissing(files.record(service)) ? receipt : nil),
+          owned(record) == process else { throw reason }
+    if let root = record.launchRoot, root != (try FolderIdentity(files.root)) { throw reason }
+    let valid: Bool
+    switch service {
+    case "mariadb", "dbsave":
+        let config = service == "mariadb" ? files.maria : files.config.appending(path: "my-save.cnf")
+        guard lw_database_arguments_match(process.pid, "--defaults-file=\(config.path)") != 0 else { throw reason }
+        var data = files.data
+        if let directory = record.dataDirectory, try FolderIdentity(data) != directory {
+            let journals = try LocalStack(home: files.root).restoreFiles()
+            guard journals.problems.isEmpty, let candidate = journals.entries.map({ files.backups.appending(path: $0.record.candidate) })
+                .first(where: { (try? FolderIdentity($0)) == directory }) else { throw reason }
+            data = candidate
+        }
+        if record.dataDirectory == nil {
+            // Older records lack an inode. A matching argv and a file held open by this
+            // exact server establish its current data directory without executing SQL.
+            try requireRealDirectory(data)
+            let innodb = data.appending(path: "ibdata1")
+            var info = stat()
+            guard canonical(innodb).path == innodb.path, lstat(innodb.path, &info) == 0,
+                  info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+                  lw_process_has_open_file(process.pid, innodb.path) != 0 else { throw reason }
+        }
+        let lines = try String(contentsOf: config, encoding: .utf8).components(separatedBy: .newlines)
+        valid = try lines.filter { $0.hasPrefix("datadir=") } == ["datadir=" + configPath(data)]
+    case "apache":
+        valid = lw_configuration_arguments_match(process.pid, "-f", files.apache.path) != 0
+    default:
+        let config = adminWeb ? DatabaseAdminConfiguration(files: files).phpConfig : files.config.appending(path: "\(service).d/pool.conf")
+        // PHP-FPM replaces argv with this title after parsing its pool configuration.
+        valid = service.hasPrefix("php-fpm") && (lw_configuration_arguments_match(process.pid, "-y", config.path) != 0 ||
+            lw_master_title_matches(process.pid, "php-fpm: master process (\(config.path))") != 0)
+    }
+    guard valid else { throw reason }
 }
 
 func eventually(seconds: Double, _ body: () -> Bool) -> Bool {

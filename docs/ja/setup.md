@@ -10,7 +10,7 @@ Apple Silicon（arm64）向けのビルド済みアプリは、GitHub Releases �
 
 ソースからビルド・梱包する場合は、[開発ガイド](development.md)を参照してください。
 
-## Local Web Stack 1.0.0 の要件
+## Local Web Stack 1.2.0 の要件
 
 Apple Silicon Mac、macOS 13 以降、[Homebrew](https://brew.sh/ja/) が必要です。新規セットアップでは次のコマンドで Apache、MariaDB 11.8、標準の PHP を導入します。WordPress の新規作成と MAMP からの取り込みには、`brew install wp-cli` で WP-CLI も導入します。Homebrew は `wp-cli` の依存として標準の `php` も導入します。
 
@@ -48,13 +48,9 @@ PHP 8.6 は 2028-12-31 まで通常サポート、2030-12-31 まで重大なセ�
 
 WordPress Core の公式互換表では、WordPress 6.9、7.0、7.1 の PHP 8.5 欄はいずれも **Y** です。PHP 8.5 は WordPress 6.9 で「beta support」として導入され、Core チームは 2026 年 5 月にこの区分名を廃止しました。2026-11-28 の確認時点では PHP 8.6 の欄はありません。テーマとプラグインは個別に確認してください。[WordPress の互換表](https://make.wordpress.org/core/handbook/references/php-compatibility-and-wordpress-versions/)
 
-## PHP 8.5 の実測
-
-2026-11-28 に Local Web Stack 0.9.2 で、空の PHP サイトを PHP-FPM 8.5.13（`fpm-fcgi`）で配信できました。検証機では 128M で通常の WordPress 作成に失敗しました。分離環境で WP-CLI だけを 256M にすると、Local Web Stack 0.9.2 による WordPress 7.1.5（ja）の作成と管理画面へのログインが通りました。展開に対する効果は、別途 `-d memory_limit=256M` を指定した WP-CLI のダウンロード単独試験で確認しました。アプリの試験時は主 `php.ini` を変更していません。
-
 ## WordPress 展開時のメモリ不足
 
-WP-CLI が WordPress を展開する際、PHP CLI の `memory_limit` が 128M だと不足することがあります。2026-11-28 に WP-CLI 2.12.0 の日本語版 `core download` 単独試験を行い、PHP 8.3.37 と 8.5.13 で不足を再現しました。PHP 8.6.0 は同じ上限でダウンロードと展開に成功しました。この試験には PHP 8.6 での配信、サイト作成、ログインは含まれません。
+WP-CLI が WordPress を展開する際、PHP CLI の `memory_limit` が 128M だと不足することがあります。
 
 アプリと同じく追加 ini の読み込みを止めて、選択した系列の主ファイルと上限を確認します。以下は標準の `php` の例です。別系列では、両方のコマンドで `--prefix` の後の `php` を `php@8.5` などの対象 formula に置き換えます。
 
@@ -68,6 +64,14 @@ WordPress を作る前に、**Loaded Configuration File** に表示された主�
 作成に失敗した後は、[作成失敗後に再試行する](wordpress.md#作成失敗後に再試行する)の手順に従ってください。
 
 <a name="データ保存フォルダとローカル-root"></a>
+
+## DB 管理
+
+phpMyAdmin は `brew install phpmyadmin` で導入できます。PHP-FPM の導入後は「PHP を再検出」で候補を更新し、「DB 管理」の「詳細…」で系列を選びます。 [DB 管理](sites.md#db-admin)
+
+phpMyAdmin 5.2.3 の公式要件は PHP 7.2.5 以上です。5.2.3 のリリースノートには PHP 8.4／8.5 の一部の非推奨警告への対応が記載されています。 [公式要件](https://docs.phpmyadmin.net/en/release_5_2_3/require.html) · [リリースノート](https://www.phpmyadmin.net/news/2025/10/8/phpmyadmin-523-is-released/)
+
+⌘Q またはアプリメニューから終了すると、画面上部に「終了を準備中…」と表示されます。保存対象がある場合は「DB の保存を準備中…」と表示されます。保存が始まると「DB を保存中…」に変わり、分かる場合は対象サイト名も表示します。保存対象がなければサービス停止へ進みます。
 
 ## データ保存フォルダとローカル環境フォルダ（ローカル root）
 
@@ -134,7 +138,7 @@ localweb="/path/to/Local Web Stack.app/Contents/MacOS/localweb"
 
 ## アプリの入れ替え
 
-稼働中のサイトは「停止して保存」、htdocs モードでは「停止」を選び、アプリを終了します。新しい ZIP を展開し、`/Applications/` または `~/Applications/` の `Local Web Stack.app` を入れ替えてから開きます。データ保存フォルダと各 Mac のローカル root はそのまま使えます。`LOCALWEB_HOME` を使う場合は同じパスを指定します。
+「起動と停止」の「停止」または「停止してDBを保存」を押し、アプリを終了します。新しい ZIP を展開し、`/Applications/` または `~/Applications/` の `Local Web Stack.app` を入れ替えてから開きます。データ保存フォルダと各 Mac のローカル root はそのまま使えます。`LOCALWEB_HOME` を使う場合は同じパスを指定します。
 
 ## トラブルシューティング
 
