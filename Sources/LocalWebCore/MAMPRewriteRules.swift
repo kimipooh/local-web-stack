@@ -47,7 +47,7 @@ func adjustMAMPRewriteRules(at file: URL, home: String, url: URL, backup: URL, j
     return warnings
 }
 
-private func rewriteMAMPRules(_ text: String, from oldPath: String, to newPath: String)
+func rewriteMAMPRules(_ text: String, from oldPath: String, to newPath: String)
     -> (text: String, changes: [String], warnings: [String]) {
     let range = NSRange(text.startIndex..., in: text)
     let markers = try! NSRegularExpression(pattern: #"(?m)^[ \t]*#[ \t]+(BEGIN|END) WordPress[ \t]*$"#)

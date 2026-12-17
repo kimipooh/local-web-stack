@@ -226,7 +226,7 @@ class MigrationRegistrationTests(unittest.TestCase):
         expected = [new, new + "/post", inputs[2], f"[本文]({new})。", f"<a href='{new}'>", f"url('{new}')", *inputs[6:]]
         script = """
             Phar::loadPhar(realpath($argv[1]), 'wp-cli.phar');
-            require 'phar://wp-cli.phar/vendor/wp-cli/search-replace-command/src/WP_CLI/SearchReplacer.php';
+            require 'phar://wp-cli.phar/vendor/autoload.php';
             $values = json_decode(stream_get_contents(STDIN), true);
             $replacer = new WP_CLI\\SearchReplacer($argv[2], $argv[3], false, true, '', chr(1));
             echo $replacer->run(serialize($values));

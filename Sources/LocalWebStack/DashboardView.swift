@@ -39,6 +39,8 @@ struct DashboardView: View {
             case .importMAMP:
                 MAMPImportPanel(model: model, close: { model.panel = nil })
                     .interactiveDismissDisabled(model.mampImportStage != nil)
+            case .backup:
+                SiteBackupPanel(model: model).interactiveDismissDisabled()
             case .diagnostics:
                 DashboardPanel(title: appText("dashboardView.diagnostics-2"), close: { model.panel = nil }) {
                     if model.diagnostics.isEmpty, model.operation != nil { ProgressView(appText("dashboardView.running-diagnostics")) }
@@ -54,14 +56,18 @@ struct DashboardView: View {
         }
         .sheet(item: $model.resumeReview) { plan in
             DashboardPanel(title: appText("dashboardView.interrupted-deletion-2"), close: { model.resumeReview = nil }) {
+                if let saved = plan.fullBackup { SavedBackupView(saved: saved, pinned: plan.backupPinned) }
                 if let blocked = plan.blocked {
                     Text(blocked)
                 } else {
                     Text(appText("dashboardView.this-will-finish-deleting-creation-id", String(describing: plan.id), String(describing: plan.creationId)))
-                    Button(appText("dashboardView.finish-deletion")) { model.resumeDeletion(plan) }
+                    if plan.mayReviewAgain == true {
+                        Button(appText("dashboardView.review-deletion-again")) { model.reviewDeletion(plan.id) }
+                    }
+                    Button(appText("dashboardView.finish-deletion"), role: .destructive) { model.resumeDeletion(plan) }
                 }
                 Text(appText("dashboardView.discard-deletion-record-detail"))
-                Button(appText("dashboardView.discard-deletion-record")) { model.discardDeletionRecord(plan) }
+                Button(appText("dashboardView.discard-deletion-record"), role: .destructive) { model.discardDeletionRecord(plan) }
             }
         }
         .sheet(item: $model.archiveReview) { plan in
@@ -72,8 +78,9 @@ struct DashboardView: View {
                 Button(appText("dashboardView.archive")) { model.archive(plan) }
             }
         }
-        .sheet(item: $model.deleteReview) { review in
-            SiteDeletionPanel(review: review, model: model)
+        .sheet(isPresented: Binding(get: { model.deletionPresented }, set: { if !$0 { model.closeDeletion() } }),
+               onDismiss: model.deletionDidClose) {
+            SiteDeletionPanel(model: model).interactiveDismissDisabled()
         }
         .sheet(item: $model.connectionInfo) { info in
             SiteConnectionPanel(info: info, close: { model.connectionInfo = nil })
@@ -102,6 +109,16 @@ struct DashboardView: View {
             header
             Divider()
             quitProgress
+            if model.recoveryBlocked {
+                HStack {
+                    Label(appText(model.recoveries.isEmpty ? "backup.checkPending" : "backup.interrupted"),
+                          systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
+                    Text(appText("backup.blocked")).font(.callout)
+                    Spacer()
+                    Button(appText("backup.recovery")) { model.openBackup(.recovery) }.disabled(!model.canOpenBackup)
+                }.padding(.horizontal, 16).padding(.vertical, 6)
+                Divider()
+            }
             if let configuration = model.configuration {
                 GeometryReader { middle in
                     let available = max(0, middle.size.height - 1)
@@ -128,7 +145,14 @@ struct DashboardView: View {
                 VStack(spacing: 12) {
                     Text(appText("dashboardView.set-data-folder-this-mac")).font(.headline)
                     Text(LocalizedStringKey(appText("dashboardView.cli-use-init-shared-root-dir-specify"))).font(.callout)
-                    Button(appText("dashboardView.choose-data-folder"), action: chooseSharedRoot).disabled(model.busy)
+                    Button(appText("dashboardView.choose-data-folder"), action: chooseSharedRoot)
+                        .disabled(model.busy || model.recoveryBlocked)
+                    if model.statusError == nil {
+                        backupEntries.disabled(!model.canOpenBackup || model.recoveryBlocked)
+                    } else {
+                        Button(appText("dashboardView.reload-sites"), action: model.reloadSites).disabled(model.busy)
+                    }
+                    Button(appText("archives.manage"), action: model.openArchives).disabled(!model.canOpenBackup)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             Divider()
@@ -142,7 +166,8 @@ struct DashboardView: View {
                         .symbolRenderingMode(.multicolor).lineLimit(1)
                     Button(appText("databaseAdmin.details")) { model.log = .init(id: "result", text: message) }
                         .fixedSize()
-                } else if model.configuration?.sites.contains(where: { $0.usesDatabase }) == true {
+                } else if model.selectedSite?.startBlocker == nil,
+                          model.configuration?.sites.contains(where: { $0.usesDatabase }) == true {
                     Text(Localization.syncReminder).lineLimit(1)
                 }
                 Spacer()
@@ -209,6 +234,20 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var warnings: some View {
+        if let error = model.resolutionRecordError {
+            HStack {
+                Label(error, systemImage: "exclamationmark.triangle")
+                Button(appText("dashboardView.recheck-generations"), action: model.reloadSites).disabled(model.busy)
+            }.padding(.vertical, 4)
+        }
+        ForEach(model.resolutionRecords, id: \.record.operationID) { item in
+            HStack {
+                Label(appText("resolution.interrupted", item.record.siteID), systemImage: "exclamationmark.triangle")
+                    .lineLimit(2).truncationMode(.middle).help(item.record.siteID)
+                Button(DataPresentation.action(item.nextAction)) { model.openRecord(item) }
+                    .disabled(!model.canOpenBackup)
+            }.padding(.vertical, 4)
+        }
         if let warning = model.environmentWarning {
             Text(warning).foregroundStyle(.orange).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
@@ -228,16 +267,21 @@ struct DashboardView: View {
             }
             ForEach(configuration.recoveryProblems, id: \.self) { Text($0).textSelection(.enabled) }
             ForEach(configuration.interruptedRestores, id: \.self) { id in
-                HStack {
-                    Text(appText("dashboardView.interrupted-restore", String(describing: id)))
-                    Button(appText("dashboardView.resume-restore")) { model.resumeRestore(id) }.disabled(model.busy)
-                    Button(appText("dashboardView.archive-local-data")) { model.reviewArchive(id) }.disabled(model.busy)
+                if !model.blocksSite(id) {
+                    WrappingRow(spacing: 6) {
+                        Text(appText("dashboardView.interrupted-restore", String(describing: id)))
+                        Button(appText("dashboardView.resume-restore")) { model.resumeRestore(id) }.disabled(model.busy)
+                        if model.canManageSite(id) {
+                            Button(appText("dashboardView.archive-local-data")) { model.reviewArchive(id) }.disabled(model.busy)
+                        }
+                    }
                 }
             }
             ForEach(configuration.interruptedDeletions, id: \.self) { id in
                 HStack {
                     Text(appText("dashboardView.interrupted-deletion", String(describing: id)))
-                    Button(appText("dashboardView.finish-deletion")) { model.reviewResume(id) }.disabled(model.busy)
+                    Button(appText("dashboardView.finish-deletion")) { model.reviewResume(id) }
+                        .disabled(model.busy || !model.canReviewDeletion(id))
                 }
             }
         }
@@ -247,7 +291,7 @@ struct DashboardView: View {
         HStack(alignment: .top, spacing: 0) {
             launchControls(configuration).frame(maxWidth: .infinity)
             Divider()
-            DatabaseAdminPanel(model: model).frame(maxWidth: .infinity)
+            DatabaseAdminPanel(model: model).disabled(model.recoveryBlocked).frame(maxWidth: .infinity)
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -284,12 +328,24 @@ struct DashboardView: View {
                         model.startHtdocs(php: mode == .apachePHP ? php : nil)
                     }
                 } label: {
-                    Text(model.regularStartLabel).lineLimit(1)
+                    if let selectedSite, StartPresentation(selectedSite)?.mismatch == true, mode == .site {
+                        ViewThatFits(in: .horizontal) {
+                            Text(model.regularStartLabel).fixedSize()
+                            Text(appText("dashboardView.start") + " · " + selectedSite.id)
+                        }
+                    } else {
+                        Text(model.regularStartLabel).lineLimit(1).truncationMode(.middle)
+                    }
                 }
                 .help(model.regularStartLabel)
                 .disabled(mode == .site ? selectedSite.map { !model.canStart($0) } ?? true
-                           : mode == .apachePHP && !model.availablePHP.contains { $0.series == php })
+                           : model.recoveryBlocked || mode == .apachePHP && !model.availablePHP.contains { $0.series == php })
+                if mode == .site, selectedSite.flatMap(StartPresentation.init)?.mismatch != true,
+                   let text = model.startExplanation(selectedSite) {
+                    Text(text).fixedSize(horizontal: false, vertical: true)
+                }
                 Button(model.regularStopLabel, action: model.stop)
+                    .disabled(model.recoveryBlocked)
                     .help(model.regularStopLabel)
                     .fixedSize()
             }.disabled(model.busy)
@@ -379,6 +435,10 @@ struct DashboardView: View {
         }
     }
 
+    private var backupEntries: some View {
+        Button(appText("backup.open")) { model.openBackup(.vault(nil)) }
+    }
+
     private func siteList(_ sites: [DashboardSite]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -391,27 +451,41 @@ struct DashboardView: View {
                 }.disabled(model.busy)
                 Button(appText("dashboardView.add-site")) { model.panel = .createSite }.disabled(model.busy)
             }.controlSize(.small).padding(.horizontal, 16).padding(.top, 12)
-            List(sites, selection: Binding(get: { model.selected }, set: { id in
-                if id != model.selected { model.selectSite(id) }
-            })) { site in
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text(site.name).font(.headline)
-                        Spacer()
-                        Text(SitePresentation.publication(published: site.published, apache: model.apache?.state,
-                                                          error: model.siteError(site)))
-                    }
-                    Text(site.url.absoluteString).font(.callout).foregroundStyle(.secondary)
-                    HStack {
-                        Text(site.php == nil ? appText("dashboardView.static-site") : appText("dashboardView.actual-php", model.siteStatus(site)?.version ?? appText("dashboardView.unverified")))
-                        Spacer()
-                        Text(model.generationLabels(site).joined(separator: " ／ "))
-                    }.font(.callout).foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 4)
-                .tag(site.id)
-            }.listStyle(.inset)
+            if sites.isEmpty { Spacer() } else { registeredSites(sites) }
+            backupEntries.controlSize(.small).disabled(!model.canOpenBackup)
+                .padding(.horizontal, 16).padding(.vertical, 6)
         }
+    }
+
+    private func registeredSites(_ sites: [DashboardSite]) -> some View {
+        List(sites, selection: Binding(get: { model.selected }, set: { id in
+            if id != model.selected { model.selectSite(id) }
+        })) { site in
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(site.name.isEmpty ? site.id : site.name).font(.headline).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Text(SitePresentation.publication(published: site.published, apache: model.apache?.state,
+                                                      error: model.siteError(site)))
+                }
+                Text(site.url.absoluteString).font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    Text(site.php == nil ? appText("dashboardView.static-site") : appText("dashboardView.actual-php", model.siteStatus(site)?.version ?? appText("dashboardView.unverified")))
+                    Spacer()
+                    if let reason = StartPresentation(site) {
+                        Label(reason.label, systemImage: "exclamationmark.triangle")
+                    } else {
+                        Text(model.generationLabels(site).joined(separator: " ／ "))
+                    }
+                }.font(.callout).foregroundStyle(.secondary)
+                if let reason = StartPresentation(site), reason.blocker != .unsaved, !reason.mismatch,
+                   site.generations?.unsaved == true || model.isPublished(site) || site.saveFailure != nil {
+                    Text(model.generationLabels(site).joined(separator: " ／ ")).font(.callout)
+                }
+            }
+            .padding(.vertical, 4)
+            .tag(site.id)
+        }.listStyle(.inset).disabled(model.backupRunning)
     }
 
     private func detail(_ site: DashboardSite) -> some View {
@@ -419,53 +493,26 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline) {
-                        Text(site.name).font(.title2.bold())
+                        Text(site.name.isEmpty ? site.id : site.name).font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
                         Spacer()
                         Text(site.usesDatabase ? appText("dashboardView.uses-database") : appText("dashboardView.no-database"))
                             .font(.callout).foregroundStyle(.secondary).fixedSize()
                     }
                     Text(site.url.absoluteString).textSelection(.enabled).foregroundStyle(.secondary)
                 }
-                if let error = model.siteError(site) { Label(error, systemImage: "exclamationmark.triangle") }
+                if let reason = StartPresentation(site) {
+                    StartBlockerBanner(model: model, site: site, reason: reason)
+                } else if let error = model.siteError(site) { Label(error, systemImage: "exclamationmark.triangle") }
                 if model.siteStatus(site)?.pageCheckPending == true {
                     Text(appText("dashboardView.checking-page")).foregroundStyle(.secondary)
                 }
-                if let series = site.php {
-                    phpPicker(site, series: series)
-                        .disabled(mode != .site)
-                }
                 WrappingRow(spacing: 8) {
-                    if mode == .site {
-                        Button(site.published && model.apache?.state == .running ? appText("dashboardView.reapply-settings") : appText("dashboardView.start")) {
-                            model.start(site.id)
-                        }.disabled(!model.canStart(site))
-                        Button(model.stopLabel(for: site)) { model.save(site.id) }
-                            .help(model.stopLabel(for: site))
-                            .disabled(model.busy || (!site.published && !site.usesDatabase))
+                    Button(appText("backup.thisSite")) { model.openBackup(.vault(site.id)) }
+                    if model.canManageSite(site.id) {
+                        Button(appText("backup.duplicate")) { model.openBackup(.duplicate(site.id)) }
                     }
-                    Button(appText("dashboardView.open-site")) { NSWorkspace.shared.open(site.url) }
-                        .disabled(!site.published || model.apache?.state != .running || model.busy)
-                    Menu(appText("dashboardView.logs-2")) {
-                        Button("Apache") { model.showLog("apache") }
-                        if let series = site.php {
-                            Button("PHP-FPM \(series)") { model.showLog("php-fpm-\(series)") }
-                        }
-                        if site.usesDatabase { Button("MariaDB") { model.showLog("mariadb") } }
-                    }.disabled(model.busy)
-                }
-                branchDetails(site)
-                if site.usesDatabase {
-                    Button(appText("dashboardView.connection-details")) { model.showConnection(site.id) }.disabled(model.busy)
-                }
-                if let info = site.generations { generations(info, site: site) }
-                Divider()
-                if site.canAdoptLocalData {
-                    Button(appText("dashboardView.adopt-local-data-2")) { model.reviewAdoption(site.id) }.disabled(model.busy)
-                }
-                if site.canArchiveLocalData {
-                    Button(appText("dashboardView.archive-local-data")) { model.reviewArchive(site.id) }.disabled(model.busy)
-                }
-                Button(appText("dashboardView.delete-site")) { model.reviewDeletion(site.id) }.disabled(model.busy)
+                }.disabled(!model.canOpenBackup)
+                siteActions(site).disabled(model.blocksSite(site.id))
             }.padding(.horizontal, 18).padding(.vertical, 12).frame(maxWidth: .infinity, alignment: .leading)
         }
         .alert(appText("dashboardView.restore-selected-generation"), isPresented: Binding(
@@ -475,6 +522,56 @@ struct DashboardView: View {
             Button(appText("application.cancel"), role: .cancel) {}
         } message: { _ in
             Text(appText("dashboardView.site-will-stop-selected-generation-will-replace"))
+        }
+    }
+
+    @ViewBuilder
+    private func siteActions(_ site: DashboardSite) -> some View {
+        let reason = StartPresentation(site)
+        if let series = site.php, reason == nil || reason?.blocker == .serviceUnavailable || site.secondaryBlockers.contains(.serviceUnavailable) {
+            phpPicker(site, series: series)
+                .disabled(mode != .site)
+        }
+        WrappingRow(spacing: 8) {
+            if mode == .site {
+                Button(site.published && model.apache?.state == .running ? appText("dashboardView.reapply-settings") : appText("dashboardView.start")) {
+                    model.start(site.id)
+                }.disabled(!model.canStart(site))
+                if reason?.retryPending == true {
+                    Button(appText("resolution.retrySave")) { model.saveSnapshot(site.id) }.disabled(model.busy)
+                } else if reason?.allowsSave != false {
+                    Button(model.stopLabel(for: site)) { model.save(site.id) }
+                        .help(model.stopLabel(for: site))
+                        .disabled(model.busy || (!site.published && !site.usesDatabase))
+                }
+            }
+            Button(appText("dashboardView.open-site")) { NSWorkspace.shared.open(site.url) }
+                .disabled(!site.published || model.apache?.state != .running || model.busy)
+            Menu(appText("dashboardView.logs-2")) {
+                Button("Apache") { model.showLog("apache") }
+                if let series = site.php {
+                    Button("PHP-FPM \(series)") { model.showLog("php-fpm-\(series)") }
+                }
+                if site.usesDatabase { Button("MariaDB") { model.showLog("mariadb") } }
+            }.disabled(model.busy)
+        }
+        if mode == .site, reason?.mismatch != true, let text = model.startExplanation(site) { Text(text).font(.callout) }
+        if reason?.allowsBranch != false { branchDetails(site) }
+        if site.usesDatabase && reason == nil {
+            Button(appText("dashboardView.connection-details")) { model.showConnection(site.id) }.disabled(model.busy)
+        }
+        if let info = site.generations, reason == nil || reason?.allowsRestore == true || reason?.allowsSave == true {
+            generations(info, site: site)
+        }
+        if site.canAdoptLocalData && reason?.allowsAdoption != false {
+            Button(appText("dashboardView.adopt-local-data-2")) { model.reviewAdoption(site.id) }.disabled(model.busy)
+        }
+        if site.canArchiveLocalData && reason == nil {
+            Button(appText("dashboardView.archive-local-data")) { model.reviewArchive(site.id) }.disabled(model.busy)
+        }
+        if reason == nil {
+            Divider()
+            Button(appText("dashboardView.delete-site")) { model.reviewDeletion(site.id) }.disabled(model.busy)
         }
     }
 
@@ -518,15 +615,19 @@ struct DashboardView: View {
     }
 
     private func generations(_ info: SiteGenerations, site: DashboardSite) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let reason = StartPresentation(site)
+        return VStack(alignment: .leading, spacing: 8) {
             Divider()
-            HStack {
+            WrappingRow(spacing: 6) {
                 Text(appText("dashboardView.database-generations")).font(.headline)
-                Button(appText("dashboardView.save-database")) { model.saveSnapshot(site.id) }.disabled(model.busy).fixedSize()
-                Button(appText("dashboardView.recheck-generations"), action: model.recheckGenerations)
-                    .disabled(model.busy).fixedSize()
+                if reason?.allowsSave != false {
+                    Button(appText("dashboardView.save-database")) { model.saveSnapshot(site.id) }.disabled(model.busy)
+                }
+                if reason == nil {
+                    Button(appText("dashboardView.recheck-generations"), action: model.recheckGenerations).disabled(model.busy)
+                }
             }
-            Text(model.generationLabels(site).joined(separator: " ／ "))
+            if reason?.blocker != .unsaved { Text(model.generationLabels(site).joined(separator: " ／ ")) }
             if let current = info.entries.first(where: { $0.id == info.local }) {
                 Text(appText("dashboardView.saved-generation", String(describing: current.id)))
                     .font(.callout).textSelection(.enabled)
@@ -558,8 +659,8 @@ struct DashboardView: View {
             ForEach(Array(((info.branched ? [] : info.issues) + info.uploadWarnings).enumerated()), id: \.offset) { item in
                 Text(item.element).foregroundStyle(.secondary)
             }
-            if !info.issues.isEmpty { Text(appText("dashboardView.wait-for-sync-and-recheck")) }
-            if (info.branched && info.adoptedBranch == nil) || !info.issues.isEmpty || info.unsaved && info.newer {
+            if reason == nil && !info.issues.isEmpty { Text(appText("dashboardView.wait-for-sync-and-recheck")) }
+            if reason?.allowsSave != false && ((info.branched && info.adoptedBranch == nil) || !info.issues.isEmpty || info.unsaved && info.newer) {
                 Button(appText("dashboardView.save-local-changes")) { model.save(site.id) }
                     .disabled(model.busy || (!info.unsaved && !info.pending))
             }
@@ -573,7 +674,7 @@ struct DashboardView: View {
                     Spacer()
                     if generation.pruned {
                         Text(appText("retention.pruned")).foregroundStyle(.secondary)
-                    } else {
+                    } else if reason?.allowsRestore != false {
                         Button(appText("dashboardView.restore-2")) { model.restore = generation }
                             .disabled(!model.canRestore(generation, in: info))
                     }
@@ -582,18 +683,7 @@ struct DashboardView: View {
         }
     }
 
-    private func chooseSharedRoot() {
-        let picker = NSOpenPanel()
-        picker.title = appText("dashboardView.choose-data-folder-2")
-        picker.canChooseFiles = false
-        picker.canChooseDirectories = true
-        picker.directoryURL = model.configuration?.sharedRoot
-        model.choosingSharedRoot = true
-        picker.begin { result in
-            model.choosingSharedRoot = false
-            if result == .OK, let url = picker.url { model.setSharedRoot(url) }
-        }
-    }
+    private func chooseSharedRoot() { model.chooseDataFolder() }
 
     private func showSoftware() {
         model.checkSoftware(htdocsPHP: model.requestedPHP ?? model.status?.php ?? (mode == .apachePHP ? php : nil))
@@ -757,10 +847,11 @@ struct SettingsView: View {
     private var settingsContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(appText("dashboardView.settings")).font(.headline)
+            if model.recoveryBlocked { Text(appText("backup.blocked")).foregroundStyle(.orange) }
             LabeledContent(appText("dashboardView.data-folder"), value: model.configuration?.sharedRoot.path ?? appText("dashboardView.unset")).textSelection(.enabled)
-            Button(appText("dashboardView.choose-folder"), action: chooseSharedRoot).disabled(model.busy)
+            Button(appText("dashboardView.choose-folder"), action: chooseSharedRoot).disabled(model.busy || model.recoveryBlocked)
             Text(LocalizedStringKey(appText("dashboardView.cli-use-init-shared-root-dir-specify"))).font(.callout)
-            localEnvironment
+            localEnvironment.disabled(model.recoveryBlocked)
             if model.configuration != nil {
                 HStack {
                     LabeledContent(appText("dashboardView.site-port")) {
@@ -772,10 +863,11 @@ struct SettingsView: View {
                     Spacer()
                     Button(appText("dashboardView.apply-ports")) {
                         if let site = UInt16(site), let health = UInt16(health) { model.setPorts(site: site, health: health) }
-                    }.disabled(model.busy || UInt16(site) == nil || UInt16(health) == nil)
+                    }.disabled(model.busy || model.recoveryBlocked || UInt16(site) == nil || UInt16(health) == nil)
                 }
                 Divider()
                 DatabaseAdminSettings(model: model).id(model.databaseAdminSelection).id("db-admin")
+                    .disabled(model.recoveryBlocked)
                 Divider()
                 retentionSettings
             }

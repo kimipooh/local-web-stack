@@ -269,8 +269,8 @@ extension LocalStack {
     private var adminPreferencesFile: URL { layout.config.appending(path: "db-admin.json") }
     private var adminInstanceFile: URL { adminConfiguration.files.run.appending(path: "instance.json") }
 
-    func withDatabaseAdminLock<T>(_ body: () throws -> T) throws -> T {
-        try withLocalLock(at: layout.root.appending(path: ".db-admin.lock"), body)
+    func withDatabaseAdminLock<T>(deadline: ContinuousClock.Instant? = nil, _ body: () throws -> T) throws -> T {
+        try withLocalLock(at: layout.root.appending(path: ".db-admin.lock"), deadline: deadline, body)
     }
 
     var hasAdminWebRecords: Bool {
@@ -310,7 +310,7 @@ extension LocalStack {
 
     func verifiedHeldDatabaseForQuit() throws -> ProcessIdentity? {
         guard let hold = try databaseHold() else { return nil }
-        let context = try databaseAdminContext("stack", expectedIdentity: .stack)
+        let context = try databaseAdminContext("stack", expectedIdentity: .stack, reconcileGrants: true)
         if context.permissions.state == .stopped { return nil }
         try context.requireRunning()
         let pendingMatches = hold.process == nil && readRecord("mariadb", layout)?.databaseAdminIntent == hold.intent
@@ -324,7 +324,7 @@ extension LocalStack {
         let marked = try !databaseSaveRegistrations().isEmpty
         let legacyAccount = entryIsMissing(databaseGrantScopeFile) && (try? databaseAdminPreferences().accounts?["stack"]) != nil
         guard marked || legacyAccount else { return nil }
-        var context = try databaseAdminContext("stack", expectedIdentity: .stack)
+        var context = try databaseAdminContext("stack", expectedIdentity: .stack, reconcileGrants: true)
         if !marked {
             if context.permissions.state == .stopped { return nil }
             try context.requireRunning()
@@ -334,7 +334,7 @@ extension LocalStack {
         }
         if context.permissions.state == .stopped {
             try acquireDatabaseHold(context)
-            context = try databaseAdminContext("stack", expectedIdentity: .stack)
+            context = try databaseAdminContext("stack", expectedIdentity: .stack, reconcileGrants: true)
         }
         try context.requireRunning()
         guard let generation = context.target.process else { throw CreationMismatch() }
@@ -406,7 +406,7 @@ extension LocalStack {
         try withDatabaseAdminLock {
             let preferences = try databaseAdminPreferences()
             let (context, info) = try locked {
-                let context = try databaseAdminContext(id, expectedIdentity: expectedIdentity)
+                let context = try databaseAdminContext(id, expectedIdentity: expectedIdentity, reconcileGrants: true)
                 return (context, try connection(context, preferences: preferences))
             }
             return makeDatabaseAdminStatus(context, info: info, preferences: preferences, observing: false, checkForWriter: {})
@@ -528,7 +528,7 @@ extension LocalStack {
             guard !databaseAdminRuntime.isTerminating else { throw CancellationError() }
             var preferences = try databaseAdminPreferences()
             try locked {
-                let context = try databaseAdminContext(id, expectedIdentity: expectedIdentity)
+                let context = try databaseAdminContext(id, expectedIdentity: expectedIdentity, reconcileGrants: true)
                 try context.requireRunning()
                 try synchronizeDatabaseAdminAccount(context, hash: hash, settingPassword: true)
                 var markers = preferences.accounts ?? [:]
@@ -563,7 +563,7 @@ extension LocalStack {
                     try rethrowAfterCleanup(LocalWebError(failure)) {
                         if id == "stack", oldProcess == nil, let hold = try databaseHold(),
                            let process = hold.process, readRecord("mariadb", layout)?.databaseAdminIntent == hold.intent {
-                            let current = try databaseAdminContext(id, expectedIdentity: expectedIdentity)
+                            let current = try databaseAdminContext(id, expectedIdentity: expectedIdentity, reconcileGrants: true)
                             if current.target.process == process, current.permissions.stopBlock == nil {
                                 try stop("mariadb", expecting: process)
                                 try removeIfPresent(databaseHoldFile)
@@ -580,7 +580,7 @@ extension LocalStack {
         try requireStackAdminTarget(id, expectedIdentity)
         try recoverStoppedAdminStart()
         var preferences = try databaseAdminPreferences()
-        var context = try databaseAdminContext(id, expectedIdentity: expectedIdentity, preparingStart: true)
+        var context = try databaseAdminContext(id, expectedIdentity: expectedIdentity, reconcileGrants: true, preparingStart: true)
         if context.permissions.state != .stopped { try context.requireRunning() }
         func requiredHash(_ context: AdminContext) throws -> String {
             let account = try context.account()
@@ -605,7 +605,7 @@ extension LocalStack {
             guard preferences.accounts?[id]?.creationID == context.target.creationID else { throw blockError(.unset) }
             try acquireDatabaseHold(context)
             startedDatabase = true
-            context = try databaseAdminContext(id, expectedIdentity: expectedIdentity)
+            context = try databaseAdminContext(id, expectedIdentity: expectedIdentity, reconcileGrants: true)
         }
         try context.requireRunning()
         let target = context.target
@@ -613,7 +613,7 @@ extension LocalStack {
         let hash = try requiredHash(context)
         try synchronizeDatabaseAdminAccount(context, hash: hash, settingPassword: false)
         func requireCurrentTarget() throws {
-            let current = try databaseAdminContext(id, expectedIdentity: expectedIdentity)
+            let current = try databaseAdminContext(id, expectedIdentity: expectedIdentity, reconcileGrants: true)
             try current.requireRunning()
             guard current.settings == settings, current.target == target,
                   try current.accountHash() != nil else { throw CreationMismatch() }
@@ -667,7 +667,7 @@ extension LocalStack {
                 guard !databaseAdminRuntime.isTerminating else { throw CancellationError() }
                 try requireStackAdminTarget(id, expectedIdentity)
                 try recoverStoppedAdminStart()
-                let context = try databaseAdminContext(id, expectedIdentity: expectedIdentity, preparingStart: true)
+                let context = try databaseAdminContext(id, expectedIdentity: expectedIdentity, reconcileGrants: true, preparingStart: true)
                 if let reason = context.permissions.startBlock { throw LocalWebError(reason) }
                 try acquireDatabaseHold(context)
             }
@@ -702,7 +702,7 @@ extension LocalStack {
             if context.permissions.state == .stopped {
                 try startDatabase(db, started: &started, adminIntent: hold.intent)
             }
-            let current = try databaseAdminContext("stack", expectedIdentity: .stack)
+            let current = try databaseAdminContext("stack", expectedIdentity: .stack, reconcileGrants: true)
             try current.requireRunning()
             guard current.target.dataIdentity == directory.data, let process = current.target.process else { throw LocalWebError(StoredMessage("dbAdmin.identity")) }
             if try current.accountHash() != nil { try trackWritableDatabases(current.target.registrations) }
@@ -725,7 +725,7 @@ extension LocalStack {
         try withDatabaseAdminLock {
             try locked {
                 let retryDeadline = ProcessInfo.processInfo.systemUptime + Self.serviceStopTimeout
-                let context = try databaseAdminContext(id, expectedIdentity: expectedIdentity, responseRetryDeadline: retryDeadline)
+                let context = try databaseAdminContext(id, expectedIdentity: expectedIdentity, reconcileGrants: true, responseRetryDeadline: retryDeadline)
                 if let reason = context.permissions.stopBlock { throw LocalWebError(reason) }
                 if let process = context.target.process {
                     try requireDatabasePeer(context.target.socket, process: process)
@@ -809,13 +809,13 @@ extension LocalStack {
     }
 
     private func databaseAdminContext(_ id: String, expectedIdentity: DatabaseAdminTargetIdentity?, observing: Bool = false,
-                                      preparingStart: Bool = false,
+                                      reconcileGrants: Bool = false, preparingStart: Bool = false,
                                       responseRetryDeadline: TimeInterval? = nil) throws -> AdminContext {
         try requireStackAdminTarget(id, expectedIdentity)
         let settings = try readLocalSettings()
         try requireRealDirectory(settings.sharedRoot)
         let sites = try SiteRegistry(settings).sites
-        if !observing { try reconcileRemovedDatabaseGrants(sites, settings: settings, responseRetryDeadline: responseRetryDeadline) }
+        if reconcileGrants { try reconcileRemovedDatabaseGrants(sites, settings: settings, responseRetryDeadline: responseRetryDeadline) }
         func output(_ result: CommandResult) throws -> String {
             guard result.ok else { throw DatabaseAdminAccount.accessError }
             return result.text.trimmingCharacters(in: .newlines)
@@ -853,7 +853,16 @@ extension LocalStack {
         if unexpectedDelivery { users.append(coreText("dbAdmin.site")) }
         let restores = try restoreFiles()
         let deletions = try deletionFiles()
-        let fullRestore = try fs.contentsOfDirectory(atPath: layout.state.path).contains { $0.hasPrefix(".full-restore-") }
+        let fullRestore = try fs.contentsOfDirectory(atPath: layout.state.path).contains { name in
+            guard name.hasPrefix(".full-restore-") else { return false }
+            // Under both shutdown locks, freeze writes for the other sites. An
+            // unrecognized record still blocks this, as does any normal admin operation.
+            guard Database.shutdownPhase == "quit",
+                  let journal = try? decodeUniqueRecord(BackupRestoreJournal.self, from: layout.state.appending(path: name)),
+                  (try? backupJournal(journal.site.id).lastPathComponent) == name, sites.contains(journal.site),
+                  (try? journal.recoveryActions()) != nil else { return true }
+            return false
+        }
         let maintenance = fullRestore || !restores.entries.isEmpty || !restores.problems.isEmpty ||
             !deletions.entries.isEmpty || !deletions.problems.isEmpty ||
             !entryIsMissing(layout.record(snapshotDatabaseService)) || !entryIsMissing(layout.pid(snapshotDatabaseService))

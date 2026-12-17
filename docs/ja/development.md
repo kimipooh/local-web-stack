@@ -58,7 +58,7 @@ scripts/verify-stage3.sh
 
 ## 公開候補の書き出し
 
-ソースのルートで実行します。出力先は、データ保存フォルダと同期ストレージの外の未作成のパスを指定します。検出できないデータ保存フォルダや同期フォルダは `LOCALWEB_SHARED_ROOT` または `LOCALWEB_SYNC_ROOT` に指定します。
+ソースのルートで実行します。出力先は、データ保存フォルダと同期ストレージの外の未作成のパスを指定します。検出できないデータ保存フォルダや同期フォルダは `LOCALWEB_SHARED_ROOT` または `LOCALWEB_SYNC_ROOT` に指定します。追跡ファイルが公開用マニフェスト `scripts/public-files.txt` にないと、書き出しのテストが失敗します。
 
 ```sh
 scripts/export-public.sh "/path/to/new-public-candidate"

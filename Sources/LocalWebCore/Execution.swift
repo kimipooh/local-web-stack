@@ -29,15 +29,15 @@ func unlinkedFile() throws -> FileHandle {
 
 func command(_ url: URL, _ arguments: [String], input: String = "",
              environment: [String: String] = commandEnvironment, timeout: Double = 4,
-             inputFile: URL? = nil, outputFile: URL? = nil, captureErrors: Bool = true,
+             inputFile: URL? = nil, outputFile: URL? = nil, inputPipe: Pipe? = nil, captureErrors: Bool = true,
              discardOutput: Bool = false, workingDirectory: URL? = nil, progressLog: URL? = nil,
              cancelled: () -> Bool = { false }) -> CommandResult {
     do {
         let output = try unlinkedFile()
         defer { try? output.close() }
-        let stdin = try inputFile.map(FileHandle.init(forReadingFrom:)) ?? unlinkedFile()
+        let stdin = try inputPipe?.fileHandleForReading ?? inputFile.map(FileHandle.init(forReadingFrom:)) ?? unlinkedFile()
         defer { try? stdin.close() }
-        if inputFile == nil {
+        if inputFile == nil && inputPipe == nil {
             try stdin.write(contentsOf: Data(input.utf8))
             try stdin.seek(toOffset: 0)
         }

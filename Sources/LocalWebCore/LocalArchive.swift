@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct LocalArchivePlan: OperationPlan, Sendable, Identifiable {
@@ -49,7 +50,8 @@ public struct LocalArchivePlan: OperationPlan, Sendable, Identifiable {
 }
 
 extension LocalStack {
-    private func archiveTarget(id: String) throws -> (LocalArchivePlan, GenerationStore, URL?) {
+    func archiveTarget(id: String, reviewingRecreation: Bool = false,
+                       allowing owner: ResolutionJournal? = nil) throws -> (LocalArchivePlan, GenerationStore, URL?) {
         let settings = try settings()
         let registry = try SiteRegistry(settings, allowSharedDatabase: true)
         try registry.requireSupportedID(id)
@@ -63,21 +65,28 @@ extension LocalStack {
             let tx = entry.record
             committedRestore = try restoreWasSwapped(tx, allowDiscardedCopy: tx.allowsDiscardedCopy)
             if let identity = tx.state.creationId {
-                guard tx.state.database != nil, row?.creationId != identity else { throw CreationMismatch() }
+                guard tx.state.database != nil, row?.creationId != identity else { throw CreationMismatch(cause: .interruptedRestore) }
             } else if tx.state.database != nil {
-                throw CreationMismatch()
+                throw CreationMismatch(cause: .interruptedRestore)
             }
             site = row ?? Site(id: id, name: id, path: id, kind: .php, database: tx.state.database, creationId: tx.state.creationId)
         } else if let row { site = row }
         else { throw LocalWebError(StoredMessage("localArchive.cannot-find-site-registration-or-restore-record")) }
-        try requireNoDeletion(site)
+        try requireNoDeletion(site, allowing: owner)
         let store = GenerationStore(site: site, settings: settings, layout: layout)
         if restore == nil {
             try Database(settings: settings, layout: layout).verifiedDatadir(allowStopped: true)
             do {
-                try store.checkOwnership { try localDatabaseExists(site, in: settings) }
+                try store.checkOwnership {
+                    // A recreation must be proven by the two IDs before any SQL probe.
+                    guard !reviewingRecreation else { throw StartBlocker.planChanged }
+                    return try localDatabaseExists(site, in: settings)
+                }
                 throw LocalWebError(StoredMessage("localArchive.no-local-data-an-unknown-origin-or"))
-            } catch is CreationMismatch {
+            } catch let mismatch as CreationMismatch {
+                if reviewingRecreation {
+                    guard case .differentCreations = mismatch.cause else { throw mismatch }
+                }
                 // The explicit detach operation is available for data refused by the normal paths.
             }
         }
@@ -99,7 +108,7 @@ extension LocalStack {
         }
         let metadata = entryIsMissing(store.stateFile) ? nil : try decode(GenerationStore.Ownership.self, from: store.stateFile)
         let connection = siteConfig(id, layout: layout)
-        if restore != nil, let identity = metadata?.creationId, identity != restore?.creationId { throw CreationMismatch() }
+        if restore != nil, let identity = metadata?.creationId, identity != restore?.creationId { throw CreationMismatch(cause: .interruptedRestore) }
         var connectionProblem: StoredMessage?
         var schemas = Set([committedRestore ? restore?.database : nil, metadata?.database, metadata?.pending?.database].compactMap { $0 })
         if !entryIsMissing(connection) {
@@ -107,14 +116,16 @@ extension LocalStack {
             catch { connectionProblem = StoredMessage(error) }
         }
         if let restore, connectionProblem != nil || schemas.contains(where: { $0 != restore.database }) || metadata?.pending?.creationId.map({ $0 != restore.creationId }) == true {
-            throw CreationMismatch()
+            throw CreationMismatch(cause: .interruptedRestore)
         }
         let schema = schemas.count == 1 ? schemas.first : nil
         var retention = LocalArchivePlan.Retention.none
         if let connectionProblem { retention = .invalidConnection(connectionProblem) }
         else if let schema {
-            guard validDatabase(schema) else { throw CreationMismatch() }
-            if try registry.sites.contains(where: { $0.id != id && $0.database == schema })
+            guard validDatabase(schema) else { throw CreationMismatch(cause: .unknownOrigin) }
+            if let blocker = registry.unsupportedRegistrationBlocker(for: site, schemas: [schema]) {
+                retention = blocker == .sharedDatabase ? .sharedDatabase(schema) : .ambiguousDatabase
+            } else if try registry.sites.contains(where: { $0.id != id && $0.database == schema })
                 || (try? store.otherLocalSiteUses(schema)) != false
                 || (try restoreFiles()).entries.contains(where: { $0.record.site != id && $0.record.state.database == schema }) {
                 retention = .sharedDatabase(schema)
@@ -145,68 +156,139 @@ extension LocalStack {
     }
 
     public func archiveLocalData(id: String, confirmedPlan: LocalArchivePlan? = nil, planToken: UUID? = nil) throws -> URL {
-        try locked {
-            try requireDatabaseAdminReleased()
-            let (review, store, pending) = try archiveTarget(id: id)
-            var plan = review
-            let confirmation = layout.state.appending(path: ".archive-plan-\(id).json")
-            if let token = planToken ?? confirmedPlan?.token { try consume(plan, token: token, at: confirmation) }
-            else if let confirmedPlan, !plan.matches(confirmedPlan) { throw LocalWebError(StoredMessage("localArchive.archive-plan-changed-reopen-plan")) }
-            if !plan.preservesLocalData, let row = plan.registration,
-               try JSONDecoder().decode(Site.self, from: row).creationId == nil {
-                plan.registration = try SiteRegistry.identify(row, id: id, proposed: UUID(), in: store.settings, sharedDB: true)
-                guard try archiveTarget(id: id).0 == plan else { throw CreationMismatch() }
-            }
-            let backup = layout.backups.appending(path: "detached-\(id)-\(UUID())")
-            try directory(backup, privateAccess: true)
-            let db = Database(settings: store.settings, layout: layout)
-            let initialized = !entryIsMissing(layout.data.appending(path: "mysql"))
-            var started: [String] = []
-            defer { if started.contains("mariadb") { try? stop("mariadb") } }
-            if let entry = try restoreEntry(id: id) {
-                guard plan.restoreHash == (try fileDigest(entry.file).sha256),
-                      plan.swapped == (try restoreWasSwapped(entry.record, allowDiscardedCopy: entry.record.allowsDiscardedCopy)) else { throw CreationMismatch() }
-                try restoreNormalDatadir(entry.record, db: db, allowDiscardedCopy: entry.record.allowsDiscardedCopy)
-                if plan.swapped == true { try rebindInherited(entry.record) }
-            }
-            var verifiedDump: URL?
-            if initialized, plan.database != nil {
-                try startDatabase(db, started: &started)
-                if try db.contains(store.site) {
-                    let dump = backup.appending(path: "database.sql")
-                    let temporary = backup.appending(path: ".database.sql.partial")
-                    defer { try? removeIfPresent(temporary) }
-                    try db.dump(store.site, to: temporary, live: true, asAdministrator: true)
-                    try checkDumpTrailer(temporary)
-                    try fs.moveItem(at: temporary, to: dump)
-                    verifiedDump = dump
+        try locked { try archiveLocalDataLocked(id: id, confirmedPlan: confirmedPlan, planToken: planToken) }
+    }
+
+    func archiveLocalDataLocked(id: String, confirmedPlan: LocalArchivePlan? = nil, planToken: UUID? = nil,
+                                purpose: LocalArchivePurpose = .archiveLocal, operationID: UUID? = nil,
+                                archiveID: UUID = UUID(), resolution: ResolutionRun? = nil) throws -> URL {
+        try requireDatabaseAdminReleased()
+        func target() throws -> (LocalArchivePlan, GenerationStore, URL?) {
+            try archiveTarget(id: id, reviewingRecreation: resolution != nil, allowing: resolution?.record)
+        }
+        let (review, store, pending) = try target()
+        var plan = review
+        let confirmation = layout.state.appending(path: ".archive-plan-\(id).json")
+        if let token = planToken ?? confirmedPlan?.token { try consume(plan, token: token, at: confirmation) }
+        else if let confirmedPlan, !plan.matches(confirmedPlan) { throw LocalWebError(StoredMessage("localArchive.archive-plan-changed-reopen-plan")) }
+        if let resolution {
+            guard plan.recreationProblem(database: resolution.record.oldSchema) == nil,
+                  resolution.record.siteID == id, plan.stateHash == resolution.record.stateHash,
+                  plan.connectionHash == resolution.record.connectionHash else { throw ResolutionFailureKind.reviewChanged }
+        }
+        if !plan.preservesLocalData, let row = plan.registration,
+           try JSONDecoder().decode(Site.self, from: row).creationId == nil {
+            guard resolution == nil else { throw ResolutionFailureKind.reviewChanged }
+            plan.registration = try SiteRegistry.identify(row, id: id, proposed: UUID(), in: store.settings, sharedDB: true)
+            guard try archiveTarget(id: id).0 == plan else { throw CreationMismatch(cause: .planChanged) }
+        }
+        let archive = try LocalArchiveWriter(layout: layout, site: id, id: archiveID)
+        try resolution?.createdArchive(at: archive.url)
+        let db = Database(settings: store.settings, layout: layout)
+        let initialized = !entryIsMissing(layout.data.appending(path: "mysql"))
+        var started: [String] = []
+        defer { if started.contains("mariadb") { try? stop("mariadb") } }
+        let restore = try restoreEntry(id: id)
+        if let entry = restore {
+            guard plan.restoreHash == (try fileDigest(entry.file).sha256),
+                  plan.swapped == (try restoreWasSwapped(entry.record, allowDiscardedCopy: entry.record.allowsDiscardedCopy)) else { throw CreationMismatch(cause: .interruptedRestore) }
+            try restoreNormalDatadir(entry.record, db: db, allowDiscardedCopy: entry.record.allowsDiscardedCopy)
+            if plan.swapped == true { try rebindInherited(entry.record) }
+        }
+        var verifiedDump: URL?
+        var savedAccount: String?
+        if initialized, let schema = plan.database {
+            try startDatabase(db, started: &started, purpose: resolution == nil ? .allowInstallation : .saveExisting)
+            savedAccount = try db.deletionAccountSQL(schema)
+            if try db.contains(store.site) {
+                if let resolution {
+                    try db.requireBackupDatabaseQuiet(resolution.record.oldSchema)
+                    try resolution.fault(.dump)
                 }
+                verifiedDump = try archive.dump(store.site, with: db)
             }
-            let connection = siteConfig(id, layout: layout)
-            let metadataFiles = plan.preservesLocalData ? [] : [store.stateFile, connection] + [pending].compactMap { $0 }
-            let files = metadataFiles + [plan.restoreName.map { layout.state.appending(path: $0) }].compactMap { $0 }
-            for source in files where !entryIsMissing(source) {
-                let copy = backup.appending(path: source.lastPathComponent)
-                try fs.copyItem(at: source, to: copy)
-                guard try fileDigest(copy).sha256 == fileDigest(source).sha256 else {
-                    throw LocalWebError(StoredMessage("localArchive.cannot-verify-archived-files"))
-                }
-            }
-            guard try archiveTarget(id: id).0 == plan else { throw CreationMismatch() }
-            do {
-                if initialized, plan.database != nil {
-                    try db.deleteWithRecovery(store.site, backup: verifiedDump) { _, drop in
-                        guard (try? archiveTarget(id: id).0) == plan else { throw CreationMismatch() }
-                        try drop()
+        }
+        if let resolution {
+            guard verifiedDump != nil else { throw ResolutionFailureKind.archive }
+            resolution.progress(.verifying)
+        }
+        let connection = siteConfig(id, layout: layout)
+        var files: [(URL, String)] = []
+        if !plan.preservesLocalData {
+            if let hash = plan.stateHash { files.append((store.stateFile, hash)) }
+            if let hash = plan.connectionHash { files.append((connection, hash)) }
+            if let pending, let hash = plan.pendingHash { files.append((pending, hash)) }
+        }
+        if let restore, let hash = plan.restoreHash { files.append((restore.file, hash)) }
+        for (source, hash) in files { try archive.copy(source, expectedHash: hash) }
+        #if DEBUG
+        backupCheckpoint?("archiveBeforeSeal")
+        #endif
+
+        // Never infer old ownership from the current shared registration. A
+        // committed restore can be newer than the state it was replacing.
+        struct SaveFlag: Decodable { let unsaved: Bool? }
+        let state = plan.stateHash == nil ? nil : try decode(GenerationStore.Ownership.self, from: store.stateFile)
+        let flag = state == nil ? nil : try? decode(SaveFlag.self, from: store.stateFile).unsaved
+        let restored = plan.preservesLocalData || plan.swapped == true ? restore?.record.state : nil
+        try archive.seal(purpose: purpose, operationID: operationID,
+                         creationId: restored?.creationId ?? state?.creationId ?? state?.pending?.creationId,
+                         schema: plan.database ?? restored?.database ?? state?.database ?? (plan.preservesLocalData ? nil : store.site.database),
+                         generation: restored == nil ? state?.generation : restored?.generation,
+                         unsaved: restored?.unsaved ?? flag,
+                         pending: plan.preservesLocalData ? restored.map { $0.pending != nil } : pending != nil)
+        guard try target().0 == plan else { throw CreationMismatch(cause: .planChanged) }
+        try resolution?.sealedArchive()
+        do {
+            if initialized, let schema = plan.database {
+                func verifyBeforeDrop(_ step: DeletionStep) throws {
+                    do {
+                        if step == .database, let verifiedDump {
+                            guard try db.matchesDeletionDump(store.site, backup: verifiedDump, in: layout.staging,
+                                                         verify: archive.recheck)
+                            else { throw CreationMismatch(cause: .planChanged) }
+                        } else if try db.contains(store.site) { throw CreationMismatch(cause: .planChanged) }
+                        guard try db.deletionAccountSQL(schema) == savedAccount else { throw CreationMismatch(cause: .planChanged) }
+                    } catch {
+                        // Never compensate a failed comparison by restoring into an unverified DB.
+                        throw CreationMismatch(cause: .planChanged)
                     }
                 }
-                if plan.database != nil { try db.forgetCredentials(for: id) }
-                for source in files { try removeIfPresent(source) }
-                try removeIfPresent(confirmation)
-            } catch {
-                throw LocalWebError(StoredMessage("localArchive.archived-data", String(describing: redacted(error.localizedDescription)), String(describing: backup.path)))
+                try db.deleteWithRecovery(store.site, backup: verifiedDump, beforeRecovery: {
+                    if let resolution {
+                        try resolution.checkCompensation()
+                        guard try target().0 == plan else { throw CreationMismatch(cause: .planChanged) }
+                        try archive.recheck()
+                    }
+                }) { step, drop in
+                    // Never let compensation import a dump whose identity changed.
+                    if let resolution {
+                        try resolution.beforeDrop(step, database: db) { try verifyBeforeDrop(step) }
+                    } else { try verifyBeforeDrop(step) }
+                    guard (try? target().0) == plan, (try? archive.recheck()) != nil else {
+                        throw CreationMismatch(cause: .planChanged)
+                    }
+                    try drop()
+                    try resolution?.afterDrop(step, database: db, site: store.site)
+                }
             }
-            return backup
+            try archive.recheck()
+            if plan.database != nil {
+                try db.forgetCredentials(for: id, matching: resolution?.oldPassword)
+            }
+            for (source, hash) in files {
+                if let resolution, source == pending {
+                    guard resolution.record.pendingName == source.lastPathComponent,
+                          resolution.record.pendingHash == hash else { throw ResolutionFailureKind.verification }
+                    try store.verifyPendingPayload(source, sha256: hash)
+                }
+                guard try DeletionRecord.hash(source) == hash, unlink(source.path) == 0 else { throw LocalArchiveError.changed }
+            }
+            if !entryIsMissing(confirmation), unlink(confirmation.path) != 0 { throw LocalArchiveError.io }
+        } catch {
+            if resolution != nil { throw error }
+            throw LocalWebError(StoredMessage("localArchive.archived-data", String(describing: redacted(error.localizedDescription)), String(describing: archive.url.path)))
         }
+        return archive.url
     }
 }

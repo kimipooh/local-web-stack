@@ -207,6 +207,7 @@ final class DashboardModelTests: XCTestCase {
             'SELECT COUNT('*SCHEMATA*) echo 1 ;;
                 'SELECT JSON_VALUE('*) echo account-check >> "$HOME/admin-commands"; printf '*%040d\n' 0 ;;
                 'SELECT 1;') echo 1 ;;
+                '[client]'*) [ "$1" = '--defaults-file=/dev/fd/0' ] && echo 1 ;;
                 *) exit 1 ;;
             esac
             """, to: client)
@@ -569,6 +570,10 @@ final class DashboardModelTests: XCTestCase {
         let review = try XCTUnwrap(model.deleteReview)
         XCTAssertNotNil(review.trashFolder)
         XCTAssertTrue(review.keepFolder.keeps.contains { $0.contains("demo") })
+        // Exercise the original, explicitly unprotected path.
+        XCTAssertTrue(model.deletion.enabled)
+        model.changeDeletion { $0.enabled = false }
+        await waitUntil { !model.busy }
         model.deleteSite(review, trashFolder: false)
         await waitUntil { !model.busy }
         XCTAssertNil(model.deleteReview)
@@ -663,7 +668,7 @@ final class DashboardModelTests: XCTestCase {
 
     @MainActor
     func testEnvironmentErrorsAreInlineAndStaleCancellationRefreshesChoice() async throws {
-        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true).appending(path: UUID().uuidString)
+        let root = canonical(fs.temporaryDirectory).appending(path: String(UUID().uuidString.prefix(8)))
         defer { try? removeIfPresent(root) }
         let current = root.appending(path: "a")
         let first = root.appending(path: "b")
@@ -812,6 +817,130 @@ final class DashboardModelTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingArchiveAlreadyMovedShowsVerifiedSaveRetry() async throws {
+        let (root, stack, store, id) = try pendingQuitFixture()
+        defer { try? removeIfPresent(root) }
+        for (name, output) in [("bin/php", "8.3.0"), ("sbin/php-fpm", "PHP 8.3.0 (fpm-fcgi)")] {
+            let file = store.settings.formula("php@8.3").appending(path: name)
+            try directory(file.deletingLastPathComponent())
+            try save("#!/bin/sh\nprintf '%s' '\(output)'\n", to: file)
+            try fs.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        }
+        try directory(store.settings.htdocs.appending(path: "demo"))
+        let state = try store.state()
+        let pending = try XCTUnwrap(state.pending)
+        let manifest = store.folder.appending(path: "\(id).json")
+        // The SQL move succeeds, but the metadata move meets a directory.
+        XCTAssertThrowsError(try store.publish(pending, state: state) { try directory(manifest) })
+        try fs.removeItem(at: manifest)
+        XCTAssertFalse(entryIsMissing(store.archive(id)))
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        let row = try XCTUnwrap(model.configuration?.sites.first)
+        XCTAssertEqual(row.startBlocker, .pendingDump)
+        XCTAssertEqual(row.secondaryBlockers, [.missingManifest])
+        XCTAssertEqual(StartPresentation(row)?.retryPending, true)
+        XCTAssertFalse(model.canStart(row))
+        let bytes = try Data(contentsOf: store.archive(id))
+        try save("unrelated", to: store.archive(id))
+        XCTAssertEqual(try stack.dashboard()?.sites.first?.generations?.canRetryPending, false)
+        try bytes.write(to: store.archive(id))
+        // Simulate a crash between the two renames, before defer could clean up.
+        let temp = store.folder.appending(path: ".\(id)-\(UUID()).upload.manifest")
+        try encode(pending, to: temp)
+        XCTAssertEqual(try stack.dashboard()?.sites.first?.generations?.canRetryPending, false)
+        XCTAssertThrowsError(try store.publish(pending, state: state))
+        try fs.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: temp.path)
+        // Core can also resume from the verified shared file alone.
+        try fs.removeItem(at: store.staged(id))
+        var legacy = PublishedSites()
+        legacy.setSaveError(.text("retry"), for: row.id)
+        legacy.errorKinds = nil
+        legacy.setError(.text("keep"), for: "peer")
+        try encode(legacy, to: stack.publicationFile)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        XCTAssertEqual(StartPresentation(try XCTUnwrap(model.configuration?.sites.first))?.retryPending, true)
+        XCTAssertNil(try stack.publicationState().saveFailed(row.id))
+        model.saveSnapshot(row.id)
+        await waitUntil { !model.busy }
+        XCTAssertNil(model.alertText)
+        XCTAssertNil(try store.state().pending)
+        XCTAssertEqual(try store.verified(id).id, id)
+        XCTAssertFalse(entryIsMissing(temp))
+        let status = try await stack.status()
+        XCTAssertNil(status.sites.first?.error)
+        XCTAssertNil(try stack.publicationState().recordedError(for: row.id))
+        XCTAssertEqual(try stack.publicationState().statusText("peer"), "keep")
+    }
+
+    @MainActor
+    func testRecheckUsesCurrentHtaccessAndKeepsPastRecord() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let site = try XCTUnwrap(SiteRegistry(settings).sites.first)
+        let file = settings.htdocs.appending(path: "demo/.htaccess")
+        try save("php_value memory_limit 8M\n", to: file)
+        var active = PublishedSites()
+        active.recordHtaccess(Publication([site], settings: settings, available: []), checked: [site])
+        try encode(active, to: stack.publicationFile)
+        let bytes = try Data(contentsOf: stack.publicationFile)
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        XCTAssertEqual(model.configuration?.sites.first?.startBlocker, .serviceUnavailable)
+        try save("# fixed\n", to: file)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        let current = try XCTUnwrap(model.configuration?.sites.first)
+        XCTAssertNil(current.startBlocker)
+        XCTAssertTrue(model.canStart(current))
+        let status = try await stack.status(detectedPHP: [])
+        XCTAssertNotNil(status.sites.first?.error)
+        XCTAssertEqual(try stack.dashboard()?.sites.first?.startBlocker, .serviceUnavailable)
+        await waitUntil { model.status != nil }
+        XCTAssertNil(model.siteError(current))
+        XCTAssertEqual(try Data(contentsOf: stack.publicationFile), bytes)
+    }
+
+    @MainActor
+    func testStartShowsSameHtaccessProblemAgainAfterRecheck() async throws {
+        guard let brew = Discovery.brewPrefix() else { throw XCTSkip("Homebrew Apache required") }
+        let (root, stack, original) = try backupFixture()
+        defer { _ = try? stack.stop(); try? removeIfPresent(root) }
+        let settings = Settings(sharedRoot: original.sharedRoot, brewPrefix: brew,
+                                sitePort: original.sitePort, healthPort: original.healthPort)
+        try encode(settings, to: stack.layout.settings)
+        let file = settings.htdocs.appending(path: "demo/.htaccess")
+        let directive = "php_value memory_limit 8M\n"
+        try save(directive, to: file)
+        try stack.start(site: "demo")
+        let first = try XCTUnwrap(stack.publicationState().htaccessProblems?["demo"])
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy && model.status?.sites.first?.error == first.message.display }
+        XCTAssertEqual(model.configuration?.sites.first?.startBlocker, .serviceUnavailable)
+
+        try save("# fixed\n", to: file)
+        model.recheckGenerations()
+        await waitUntil { !model.busy && model.status?.sites.first?.error == nil }
+        let cleared = try XCTUnwrap(model.configuration?.sites.first)
+        XCTAssertTrue(model.canStart(cleared))
+        XCTAssertNil(model.siteError(cleared))
+        try save(directive, to: file)
+        model.start(cleared.id)
+        let deadline = ContinuousClock.now + .seconds(30)
+        while model.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        let rejected = try XCTUnwrap(model.configuration?.sites.first)
+        XCTAssertFalse(model.isPublished(rejected))
+        XCTAssertEqual(rejected.startBlocker, .serviceUnavailable)
+        XCTAssertFalse(model.canStart(rejected))
+        await waitUntil { model.siteError(rejected) == first.message.display }
+        XCTAssertEqual(try stack.publicationState().htaccessProblems?["demo"]?.message, first.message)
+    }
+
+    @MainActor
     func testRegularStartRechecksDisplayedHeadAndReportsProtectedRecovery() async throws {
         guard let brew = Discovery.brewPrefix(),
               let php = Discovery.php(in: brew).first(where: { $0.fpm != nil })?.series,
@@ -823,7 +952,8 @@ final class DashboardModelTests: XCTestCase {
         let stack = LocalStack(home: root.appending(path: "local"))
         defer { try? stack.stop(); try? removeIfPresent(root) }
         try stack.initialize(sharedRoot: root.appending(path: "shared"))
-        try stack.setPorts(site: 38507, health: 38508)
+        let ports = (UInt16(48400)...UInt16(48430)).lazy.filter { (try? Endpoint.tcp($0).checkUnused()) != nil }
+        try stack.setPorts(site: XCTUnwrap(ports.first), health: XCTUnwrap(ports.dropFirst().first))
         try stack.createSite(id: "demo", kind: .php, php: php, database: true)
         try stack.createSite(id: "other", kind: .staticSite, php: nil, database: false)
         let settings = try stack.settings()
@@ -854,7 +984,9 @@ final class DashboardModelTests: XCTestCase {
         model.reloadPHP()
         await waitForAction()
         let displayed = try XCTUnwrap(model.configuration?.sites.first { $0.id == site.id })
+        XCTAssertEqual(displayed.startBlocker, .unsaved)
         XCTAssertTrue(model.canStart(displayed))
+        XCTAssertNotNil(model.startExplanation(displayed))
         let original = try stack.inode(stack.layout.data)
         let originalState = try Data(contentsOf: store.stateFile)
         let incoming = store.archive("incoming")
@@ -904,6 +1036,44 @@ final class DashboardModelTests: XCTestCase {
         for detail in [latest.id, AppLocalization.date(latest.createdAt), latest.host, backup] {
             XCTAssertTrue(model.message?.contains(detail) == true)
         }
+        let branch = UUID().uuidString.lowercased()
+        try fs.copyItem(at: store.archive(latest.id), to: store.archive(branch))
+        var fork = try configurationObject(at: store.folder.appending(path: "\(latest.id).json"))
+        fork["id"] = branch
+        try JSONSerialization.data(withJSONObject: fork).write(to: store.folder.appending(path: "\(branch).json"))
+        model.selected = site.id
+        model.recheckGenerations()
+        await waitForAction()
+        let branched = try XCTUnwrap(model.selectedSite)
+        XCTAssertEqual(branched.startBlocker, .multipleHeads)
+        XCTAssertTrue(model.canStart(branched))
+        XCTAssertNotNil(model.startExplanation(branched))
+        model.start(site.id)
+        XCTAssertEqual(model.branchDialog?.startAfterAdoption, true)
+        XCTAssertEqual(Set(model.branchDialog?.candidates.map(\.id) ?? []), [latest.id, branch])
+        let dialog = try XCTUnwrap(model.branchDialog)
+        model.chooseBranchCandidate(branch, in: dialog.id)
+        // A foreign generation arriving during confirmation does not affect
+        // the fingerprint. Adoption can finish, but both start gates must stop.
+        let foreign = UUID().uuidString.lowercased()
+        fork["id"] = foreign
+        fork["creationId"] = UUID().uuidString
+        let foreignManifest = store.folder.appending(path: "\(foreign).json")
+        try fs.copyItem(at: store.archive(latest.id), to: store.archive(foreign))
+        try JSONSerialization.data(withJSONObject: fork).write(to: foreignManifest)
+        model.adoptBranch(dialog.id)
+        await waitForAction()
+        XCTAssertEqual(model.selectedAdoptedBranch?.id, branch)
+        XCTAssertEqual(model.selectedSite?.startBlocker, .foreignGeneration)
+        XCTAssertEqual(model.selectedBranchError, appText("dashboardView.branch-start-unavailable"))
+        XCTAssertEqual(try stack.publicationState().sites, ["other"])
+        XCTAssertThrowsError(try stack.startReviewedBranchForDashboard(site: site.id, generation: branch,
+                                                                       fingerprint: dialog.fingerprint))
+        XCTAssertEqual(try stack.publicationState().sites, ["other"])
+        try fs.removeItem(at: foreignManifest)
+        try fs.removeItem(at: store.archive(foreign))
+        try stack.startReviewedBranchForDashboard(site: site.id, generation: branch, fingerprint: dialog.fingerprint)
+        XCTAssertEqual(try stack.publicationState().sites, [site.id, "other"])
     }
 
     @MainActor
@@ -1167,7 +1337,7 @@ final class DashboardModelTests: XCTestCase {
         try store.write(GenerationState())
         await check("停止")
         XCTAssertTrue(stack.stopSavesDatabase(retrying: [store.site.id]))
-        active.setError(StoredMessage(SaveFailure.key, "fixture"), for: store.site.id)
+        active.setSaveError(.text("fixture"), for: store.site.id)
         try encode(active, to: stack.publicationFile)
         await check("停止してDBを保存")
         try encode(PublishedSites(mode: .apache), to: stack.publicationFile)
@@ -1418,6 +1588,9 @@ extension DashboardModelTests {
         XCTAssertTrue(refreshed.published)
         XCTAssertEqual(refreshed.generations?.local, next)
         XCTAssertEqual(model.generationLabels(refreshed), ["未保存"])
+        XCTAssertEqual(refreshed.startBlocker, .serviceUnavailable)
+        XCTAssertEqual(StartPresentation(refreshed)?.label, StartBlocker.serviceUnavailable.label)
+        XCTAssertFalse(model.canStart(refreshed))
 
         let other = UUID().uuidString.lowercased()
         try data.write(to: store.archive(other))
@@ -1455,5 +1628,807 @@ func startDashboardTestDatabase(_ stack: LocalStack) throws -> ProcessIdentity {
     } catch {
         if !started.isEmpty { try stack.stop("mariadb") }
         throw error
+    }
+}
+
+extension DashboardModelTests {
+    private func backupFixture(empty: Bool = false) throws -> (URL, LocalStack, Settings) {
+        let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["LOCALWEB_SERVICE_TEST_DIR"] ?? "/private/tmp")
+            .appending(path: "gb-" + UUID().uuidString.prefix(8))
+        let stack = LocalStack(home: root.appending(path: "local"))
+        let ports = (UInt16(48400)...UInt16(48430)).lazy.filter { (try? Endpoint.tcp($0).checkUnused()) != nil }
+        let settings = Settings(sharedRoot: root.appending(path: "shared"), brewPrefix: root.appending(path: "brew"),
+                                sitePort: try XCTUnwrap(ports.first), healthPort: try XCTUnwrap(ports.dropFirst().first))
+        let layout = stack.layout
+        for url in [layout.config, layout.run, layout.logs, layout.data, layout.state, layout.staging,
+                    layout.backups, settings.htdocs, settings.dumps] {
+            try directory(url, privateAccess: true)
+        }
+        try encode(settings, to: layout.settings)
+        try encode([Site](), to: settings.sites)
+        try SharedConfiguration.initialize(in: settings)
+        if !empty { try stack.createSite(id: "demo", kind: .staticSite) }
+        return (root, stack, settings)
+    }
+
+    @MainActor
+    func testBackupZeroSitesAndExplicitVaultCreation() async throws {
+        let (root, stack, _) = try backupFixture(empty: true)
+        defer { try? removeIfPresent(root) }
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        XCTAssertNil(model.selected)
+        XCTAssertTrue(model.canOpenBackup)
+        model.openBackup(.file)
+        XCTAssertEqual(model.panel, .backup)
+        XCTAssertEqual(model.backup.entry, .file)
+        model.closeBackup()
+        model.openBackup(.vault(nil))
+        await waitUntil { !model.busy }
+        let folder = try XCTUnwrap(model.backup.folder)
+        XCTAssertTrue(entryIsMissing(folder))
+        model.requestBackup(.perform(.createVault))
+        XCTAssertNotNil(model.backup.prompt)
+        XCTAssertTrue(entryIsMissing(folder))
+        model.confirmBackupPrompt()
+        await waitUntil { !model.busy }
+        XCTAssertNotNil(model.backup.marker)
+        XCTAssertTrue(model.backup.rows.isEmpty)
+        XCTAssertNil(model.backup.failure)
+    }
+
+    @MainActor
+    func testBackupImportConflictsStalePlanAndExactSelection() async throws {
+        let (root, stack, _) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let file = root.appending(path: "日本語 100%")
+        _ = try stack.performBackup(.createVault)
+        _ = try stack.performBackup(.create(stack.reviewBackupSite("demo"), output: file))
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        model.openBackup(.file)
+        model.requestBackup(.perform(.verifyFile(file)))
+        await waitUntil { !model.busy }
+        XCTAssertEqual(model.backup.importing.target.id, "demo")
+        XCTAssertTrue(model.backup.importing.requiresTrust)
+        model.planBackupImport()
+        XCTAssertFalse(model.busy)
+        model.backup.importing.trusted = true
+        model.planBackupImport()
+        await waitUntil { !model.busy }
+        guard case .blocked(let issues) = model.backup.importing.decision else { return XCTFail() }
+        XCTAssertTrue(issues.contains(.reservedID))
+        model.confirmBackupImport()
+        XCTAssertFalse(model.busy)
+        model.backup.importing.target = .init(id: "copy", path: "copy")
+        model.planBackupImport()
+        await waitUntil { !model.busy }
+        let ready = try XCTUnwrap(model.backup.importing.ready)
+        let old = model.backup.importing.revision
+        model.backup.importing.target.path = "second"
+        XCTAssertNil(model.backup.importing.ready)
+        model.backup.importing.target.path = "copy"
+        model.backup.importing.accept(.ready(ready), revision: old)
+        XCTAssertNil(model.backup.importing.ready)
+        model.planBackupImport()
+        await waitUntil { !model.busy }
+        model.confirmBackupImport()
+        model.confirmBackupImport()
+        await waitUntil { !model.busy }
+        let created = try XCTUnwrap(model.backup.created)
+        XCTAssertEqual(model.selected, "copy")
+        XCTAssertEqual(model.selectedSite?.backupReview?.creationId, created.creationId)
+        XCTAssertEqual(model.selectedSite?.published, false)
+        XCTAssertEqual(model.configuration?.sites.count, 2)
+        let other = BackupCreatedSite(id: created.id, creationId: UUID(), url: created.url, notices: [])
+        model.requestBackup(.reselect(other))
+        await waitUntil { !model.busy }
+        XCTAssertTrue(model.backup.selectionFailed)
+        XCTAssertNil(model.selected)
+    }
+
+    @MainActor
+    func testBackupBusyDoesNotWaitForDashboardOrAcceptSecondOperation() async throws {
+        let (root, stack, _) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        let revision = model.configurationRevision
+        let locked = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let gate = Task.detached {
+            try stack.locked {
+                locked.signal()
+                _ = release.wait(timeout: .now() + 6)
+            }
+        }
+        XCTAssertEqual(locked.wait(timeout: .now() + 2), .success)
+        model.openBackup(.vault("demo"))
+        let first = try XCTUnwrap(model.backup.operationID)
+        model.requestBackup(.perform(.createVault))
+        model.selectSite(nil)
+        model.selectLaunchMethod(.apache)
+        model.closeBackup()
+        XCTAssertEqual(model.selected, "demo")
+        XCTAssertEqual(model.launchMode, .site)
+        XCTAssertEqual(model.panel, .backup)
+        XCTAssertEqual(model.backup.operationID, first)
+        await waitUntil { !model.busy }
+        XCTAssertEqual(model.backup.failure?.kind, .busy)
+        XCTAssertEqual(model.configurationRevision, revision)
+        release.signal()
+        try await gate.value
+        model.requestBackup(.destination(nil))
+        await waitUntil { !model.busy }
+        XCTAssertNotNil(model.backup.folder)
+    }
+
+    @MainActor
+    func testBackupExportOnlyFailureWaitsForWorkerRepliesOnceAndRetriesReceipt() async throws {
+        let (root, original, _) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        var stack = original
+        let output = root.appending(path: "collision.lws")
+        let gate = DispatchSemaphore(value: 0)
+        stack.backupCheckpoint = { phase in
+            if phase == "before-export" {
+                _ = gate.wait(timeout: .now() + 5)
+                try? Data([42]).write(to: output)
+            }
+        }
+        _ = try stack.performBackup(.createVault)
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        model.openBackup(.vault("demo"))
+        await waitUntil { !model.busy }
+        let review = try XCTUnwrap(model.backupSite?.backupReview)
+        model.requestBackup(.perform(.create(review, output: output)))
+        var replies: [Bool] = []
+        model.requestQuit(completion: { replies.append($0) }, waitForPreparationFrame: {
+            XCTAssertTrue(model.backupRunning)
+            XCTAssertTrue(replies.isEmpty)
+            gate.signal()
+        }, choose: { _ in XCTFail(); return .cancel })
+        model.requestQuit(completion: { _ in XCTFail("Duplicate reply") }, choose: { _ in .cancel })
+        await waitUntil { !replies.isEmpty }
+        XCTAssertEqual(replies, [false])
+        XCTAssertEqual(model.quitState, .idle)
+        XCTAssertEqual(model.panel, .backup)
+        let receipt = try XCTUnwrap(model.backup.retryExport)
+        XCTAssertEqual(model.backup.row?.receipt, receipt)
+        XCTAssertEqual(try Data(contentsOf: output), Data([42]))
+        let retry = root.appending(path: "other")
+        model.requestBackup(.perform(.export(receipt, output: retry)))
+        await waitUntil { !model.busy }
+        XCTAssertEqual(try Data(contentsOf: retry), try Data(contentsOf: receipt.archive))
+        XCTAssertEqual(model.backup.rows.count, 1)
+        XCTAssertFalse(model.backup.needsAttention)
+    }
+
+    @MainActor
+    func testBackupUnresolvedJournalBlocksActionsAndRequiresSecondExplicitQuit() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let journal = stack.layout.state.appending(path: ".full-restore-")
+        try writePrivateFile(Data("{}".utf8), to: journal)
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        XCTAssertEqual(model.recoveries.first?.notPossible, .invalidJournal)
+        XCTAssertTrue(model.recoveries.first?.actions.isEmpty == true)
+        XCTAssertTrue(model.databaseAdminInteractionLocked)
+        model.start("demo")
+        model.reviewDeletion("demo")
+        model.openBackup(.duplicate("demo"))
+        model.setPorts(site: settings.healthPort, health: settings.sitePort)
+        XCTAssertNil(model.panel)
+        XCTAssertFalse(model.busy)
+        var replies: [Bool] = []
+        var confirmations = 0
+        for count in 1...2 {
+            model.requestQuit(completion: { replies.append($0) }, confirmKeepingBackup: {
+                confirmations += 1
+                return true
+            }, choose: { _ in XCTFail(); return .cancel })
+            await waitUntil { replies.count == count }
+            XCTAssertEqual(confirmations, count - 1)
+        }
+        XCTAssertEqual(replies, [false, true])
+        XCTAssertFalse(entryIsMissing(journal))
+    }
+
+    @MainActor
+    func testBackupDuplicateReplansSameTemporarySnapshotAndSelectsCopy() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let file = settings.htdocs.appending(path: "demo/data")
+        try save("snapshot", to: file)
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        let original = try XCTUnwrap(model.selectedSite?.backupReview?.creationId)
+        model.openBackup(.duplicate("demo"))
+        await waitUntil { !model.busy }
+        model.planBackupImport()
+        await waitUntil { !model.busy }
+        let vault = try XCTUnwrap(model.backup.importing.session?.temporaryVault)
+        try save("later", to: file)
+        model.backup.importing.target = .init(id: "new", path: "new")
+        XCTAssertNil(model.backup.importing.ready)
+        model.planBackupImport()
+        await waitUntil { !model.busy }
+        XCTAssertEqual(model.backup.importing.session?.temporaryVault, vault)
+        model.confirmBackupImport()
+        await waitUntil { !model.busy }
+        XCTAssertNil(model.backup.failure)
+        XCTAssertTrue(entryIsMissing(vault))
+        XCTAssertEqual(model.selected, "new")
+        XCTAssertNotEqual(model.selectedSite?.backupReview?.creationId, original)
+        XCTAssertEqual(model.selectedSite?.published, false)
+        XCTAssertEqual(try String(contentsOf: settings.htdocs.appending(path: "new/data"), encoding: .utf8), "snapshot")
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "later")
+    }
+
+    @MainActor
+    func testBackupQuitRetiresPendingDuplicateWithoutCreatingSite() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        model.openBackup(.duplicate("demo"))
+        await waitUntil { !model.busy }
+        model.planBackupImport()
+        await waitUntil { !model.busy }
+        let vault = try XCTUnwrap(model.backup.importing.session?.temporaryVault)
+        XCTAssertNotNil(model.backup.importing.ready)
+        var replies: [Bool] = []
+        model.requestQuit(completion: { replies.append($0) }, choose: { _ in XCTFail(); return .cancel })
+        await waitUntil { !replies.isEmpty }
+        XCTAssertEqual(replies, [true])
+        XCTAssertTrue(entryIsMissing(vault))
+        XCTAssertEqual(try SiteRegistry(settings).sites.map(\.id), ["demo"])
+    }
+}
+
+extension DashboardModelTests {
+    @MainActor
+    func testBackupRestoreRequiresSyncAndSelectsFrozenBeforeGeneration() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let file = settings.htdocs.appending(path: "demo/test")
+        try save("before", to: file)
+        _ = try stack.performBackup(.createVault)
+        let review = try stack.reviewBackupSite("demo")
+        _ = try stack.performBackup(.create(review))
+        try save("after", to: file)
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        model.openBackup(.vault("demo"))
+        await waitUntil { !model.busy }
+        let candidate = try XCTUnwrap(model.backup.row)
+        XCTAssertTrue(model.canRestoreBackup(candidate))
+        model.requestBackup(.perform(.restore(review, candidate.receipt, confirmSharedFiles: true)))
+        model.confirmBackupPrompt()
+        XCTAssertFalse(model.busy)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "after")
+        model.backup.synchronized = true
+        model.confirmBackupPrompt()
+        await waitUntil { !model.busy }
+        XCTAssertNil(model.backup.failure)
+        let before = try XCTUnwrap(model.backup.row)
+        XCTAssertEqual(before.purpose, "pre-restore")
+        XCTAssertEqual(before.freeze, .frozen(before.receipt.generation))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "before")
+        model.requestBackup(.perform(.change(before.receipt, .unfreeze, representative: before.receipt.generation)))
+        _ = try stack.performBackup(.change(candidate.receipt, .freeze))
+        model.confirmBackupPrompt()
+        await waitUntil { !model.busy }
+        XCTAssertEqual(model.backup.failure?.kind, .freezeChanged)
+        XCTAssertNil(model.backup.prompt)
+        XCTAssertEqual(model.backup.row?.freeze, .frozen(candidate.receipt.generation))
+        model.requestBackup(.perform(.change(before.receipt, .unfreeze, representative: candidate.receipt.generation)))
+        XCTAssertNotNil(model.backup.prompt)
+        XCTAssertFalse(model.backup.synchronized)
+        model.confirmBackupPrompt()
+        await waitUntil { !model.busy }
+        XCTAssertEqual(model.backup.rows.map(\.freeze), [.unfrozen, .unfrozen])
+    }
+
+    @MainActor
+    func testBackupRecoveryFinishesUnchangedUsingOnlyReviewedChoice() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let review = try stack.reviewBackupSite("demo")
+        _ = try stack.performBackup(.createVault)
+        guard case .captured(let receipt, _, _) = try stack.performBackup(.create(review)) else { return XCTFail() }
+        let vault = try BackupVault(stack: stack, settings: settings, location: nil, allowShared: false, mode: .openExisting)
+        try stack.beginBackupRestore(review.site, settings: settings, vault: vault, id: receipt.generation, recovery: nil)
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        model.selected = nil
+        XCTAssertTrue(model.recoveryBlocked)
+        model.openBackup(.recovery)
+        await waitUntil { !model.busy }
+        let record = try XCTUnwrap(model.recoveries.first)
+        XCTAssertEqual(record.actions, [.resume, .finishUnchanged])
+        XCTAssertEqual(record.review?.target, review)
+        XCTAssertEqual(record.review?.target.location.path, canonical(settings.htdocs.appending(path: "demo")).path)
+        let request = BackupRequest.recover(try XCTUnwrap(record.review), .rollback, confirmSharedFiles: true)
+        model.requestBackup(.perform(request))
+        XCTAssertEqual(model.backup.prompt?.requiresSync, true)
+        model.backup.synchronized = true
+        model.confirmBackupPrompt()
+        await waitUntil { !model.busy }
+        XCTAssertFalse(model.recoveryBlocked)
+        XCTAssertTrue(model.backup.result.contains(appText("backup.unchanged")))
+        XCTAssertFalse(model.backup.result.contains(appText("backup.restored")))
+        model.requestBackup(.perform(request))
+        XCTAssertNil(model.backup.prompt)
+    }
+
+    @MainActor
+    func testBackupSharedApprovalScopedToOneOperationAndVault() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let shared = settings.sharedRoot.appending(path: "vault")
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        model.openBackup(.vault("demo"))
+        await waitUntil { !model.busy }
+        model.requestBackup(.destination(shared))
+        await waitUntil { !model.busy }
+        XCTAssertTrue(model.backup.shared)
+        XCTAssertTrue(entryIsMissing(shared))
+        model.requestBackup(.perform(.createVault))
+        model.confirmBackupPrompt()
+        await waitUntil { !model.busy }
+        XCTAssertNotNil(model.backup.marker)
+        model.requestBackup(.perform(.list()))
+        XCTAssertNotNil(model.backup.prompt)
+        XCTAssertFalse(model.busy)
+        model.closeBackup()
+        model.requestBackup(.destination(nil))
+        await waitUntil { !model.busy }
+        XCTAssertFalse(model.backup.shared)
+        XCTAssertNil(model.backup.marker)
+    }
+}
+
+extension DashboardModelTests {
+    @MainActor
+    func testBackupFailedReverseDoesNotAnnounceRollback() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let first = try stack.reviewBackupSite("demo")
+        _ = try stack.performBackup(.createVault)
+        guard case .captured(let receipt, _, _) = try stack.performBackup(.create(first)) else { return XCTFail() }
+        try stack.setPorts(site: 48441, health: 48442)
+        let current = try stack.settings()
+        let review = try stack.reviewBackupSite("demo")
+        guard case .listed(_, let rows) = try stack.performBackup(.list()) else { return XCTFail() }
+        XCTAssertEqual(rows.first?.originalURL, "http://localhost:\(settings.sitePort)/demo/")
+        XCTAssertEqual(review.currentURL, "http://localhost:48441/demo/")
+        XCTAssertThrowsError(try stack.performBackup(.restore(first, receipt, confirmSharedFiles: true)))
+        let vault = try BackupVault(stack: stack, settings: current, location: nil, allowShared: false, mode: .openExisting)
+        try stack.beginBackupRestore(review.site, settings: current, vault: vault, id: receipt.generation, recovery: nil)
+        _ = try stack.restoreFullBackup(review.site, settings: current, vault: vault, recovery: nil, db: nil)
+        var journal = try decode(BackupRestoreJournal.self, from: stack.backupJournal("demo"))
+        let checked = try XCTUnwrap(stack.fullRestoreRecoveries().first?.review)
+        XCTAssertEqual(BackupJob.perform(.recover(checked, .resume, confirmSharedFiles: true)).confirmation,
+                       appText("backup.finishChecked"))
+        // Exercise a failed reverse switch before verification, when rollback is still available.
+        journal.phase = "switching-files"
+        try writePrivateFile(backupJSON(journal), to: stack.backupJournal("demo"))
+        try directory(stack.layout.staging.appending(path: "restore-full-" + journal.workID.uuidString), privateAccess: true)
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        model.openBackup(.recovery)
+        await waitUntil { !model.busy }
+        let pending = try XCTUnwrap(model.recoveries.first?.review)
+        model.requestBackup(.perform(.recover(pending, .rollback, confirmSharedFiles: true)))
+        model.backup.synchronized = true
+        model.confirmBackupPrompt()
+        await waitUntil { !model.busy }
+        XCTAssertNotNil(model.backup.failure)
+        XCTAssertFalse(model.backup.result.contains(appText("backup.rolledBack")))
+        XCTAssertTrue(model.backup.result.contains(appText("backup.checkState")))
+        XCTAssertEqual(model.recoveries.first?.actions, [.continueRollback])
+    }
+}
+
+extension DashboardModelTests {
+    @MainActor
+    func testRunningSiteNeedsExplicitStopBeforeDeletion() async throws {
+        guard let brew = Discovery.brewPrefix() else { throw XCTSkip("Homebrew Apache required") }
+        let (root, stack, previous) = try backupFixture()
+        defer { _ = try? stack.stop(); try? removeIfPresent(root) }
+        try encode(Settings(sharedRoot: previous.sharedRoot, brewPrefix: brew,
+                            sitePort: previous.sitePort, healthPort: previous.healthPort), to: stack.layout.settings)
+        try stack.start(site: "demo")
+        let model = DashboardModel(stack: stack)
+        model.reviewDeletion("demo")
+        await waitUntil { !model.busy }
+        let running = try XCTUnwrap(model.deleteReview)
+        XCTAssertTrue(model.deletion.requiresStop)
+        XCTAssertEqual(running.keepFolder.blocked, coreText("siteLifecycle.site-published-stop-it-before-deleting"))
+        XCTAssertEqual(running.keepFolder.conditions?.published, true)
+        XCTAssertFalse(DeletionDraft(enabled: false).permits(running.keepFolder))
+        model.deleteSite(running, trashFolder: false)
+        XCTAssertFalse(model.busy)
+        XCTAssertNotNil(try stack.siteDeletionPlan(id: "demo").blocked)
+        model.stopForDeletion()
+        let deadline = ContinuousClock.now + .seconds(30)
+        while model.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(model.busy)
+        let stopped = try XCTUnwrap(model.deleteReview?.keepFolder)
+        XCTAssertEqual(stopped.conditions?.published, false)
+        XCTAssertNil(stopped.blocked)
+        XCTAssertTrue(DeletionDraft(enabled: false).permits(stopped))
+        XCTAssertNotNil(model.deletion.reviewed)
+        XCTAssertEqual(try SiteRegistry(previous).sites.map(\.id), ["demo"])
+    }
+
+    @MainActor
+    func testClearedRestoreNameIsRejectedByCore() async throws {
+        let (root, stack, _) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let checked = try stack.reviewPreDelete(stack.siteDeletionPlan(id: "demo"))
+        let model = DashboardModel(stack: stack)
+        model.deletion.result = try stack.deleteSiteWithBackup(checked)
+        model.closeDeletion(restore: true)
+        model.deletionDidClose()
+        await waitUntil { !model.busy }
+        XCTAssertFalse(model.backup.importing.name.isEmpty)
+        model.backup.importing.name = ""
+        XCTAssertEqual(model.backup.importing.target.name, "")
+        model.planBackupImport()
+        await waitUntil { !model.busy }
+        guard case .blocked(let issues) = model.backup.importing.decision else { return XCTFail() }
+        XCTAssertEqual(issues.filter { $0.field == .name }, [.invalidName])
+        XCTAssertNil(model.backup.importing.ready)
+    }
+
+    @MainActor
+    func testRestoreFromCustomLocalAndSharedVaultsRequiresTrust() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        for shared in [false, true] {
+            let location = (shared ? settings.sharedRoot : root).appending(path: "vault")
+            let selection = BackupVaultSelection(location: location, allowShared: shared)
+            _ = try stack.performBackup(.createVault, vault: selection)
+            _ = try stack.performBackup(.create(stack.reviewBackupSite("demo")), vault: selection)
+            guard case .listed(let vault, let rows) = try stack.performBackup(.list(), vault: selection)
+            else { return XCTFail() }
+            let model = DashboardModel(stack: stack)
+            model.panel = .backup
+            model.backup.list(vault, rows: rows)
+            XCTAssertEqual(vault.shared, shared)
+            model.restoreAsNew(try XCTUnwrap(rows.first?.receipt))
+            if shared { model.confirmBackupPrompt() }
+            await waitUntil { !model.busy }
+            XCTAssertNotNil(model.backup.importing.file)
+            XCTAssertTrue(model.backup.importing.requiresTrust)
+            model.planBackupImport()
+            XCTAssertFalse(model.busy)
+            XCTAssertNil(model.backup.prompt)
+            XCTAssertNil(model.backup.importing.decision)
+            model.backup.importing.trusted = true
+            model.planBackupImport()
+            if shared { model.confirmBackupPrompt() }
+            await waitUntil { !model.busy }
+            XCTAssertNotNil(model.backup.importing.ready)
+            model.backup.importing.trusted = false
+            XCTAssertNil(model.backup.importing.ready)
+        }
+    }
+
+    @MainActor
+    func testProtectedDeletionAndImportFromEmptyDashboard() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let model = DashboardModel(stack: stack)
+        model.reviewDeletion("demo")
+        await waitUntil { !model.busy }
+        XCTAssertTrue(model.deletion.enabled)
+        XCTAssertTrue(try XCTUnwrap(model.deletion.reviewed).registrationOnly)
+        model.changeDeletion { $0.trash = true }
+        XCTAssertNil(model.deletion.reviewed)
+        await waitUntil { !model.busy }
+        XCTAssertFalse(try XCTUnwrap(model.deletion.reviewed).registrationOnly)
+        let output = root.appending(path: "safe.lws")
+        model.changeDeletion { $0.trash = false; $0.output = output }
+        await waitUntil { !model.busy }
+        model.deleteSite(try XCTUnwrap(model.deleteReview), trashFolder: false)
+        await waitUntil { !model.busy }
+        let result = try XCTUnwrap(model.deletion.result)
+        XCTAssertEqual(result.output, output)
+        XCTAssertEqual(try Data(contentsOf: output), try Data(contentsOf: result.backup.location))
+        XCTAssertEqual(model.configuration?.sites.count, 0)
+        model.closeDeletion(restore: true)
+        model.deletionDidClose()
+        await waitUntil { !model.busy }
+        XCTAssertEqual(model.backup.importing.target.id, "demo-old")
+        XCTAssertFalse(model.backup.importing.requiresTrust)
+        XCTAssertFalse(model.backup.importing.trusted)
+        model.backup.importing.target.path = "demo"
+        model.planBackupImport()
+        await waitUntil { !model.busy }
+        guard case .blocked(let issues) = model.backup.importing.decision else { return XCTFail() }
+        XCTAssertTrue(issues.contains(.destination))
+        model.backup.importing.target.path = "demo-old"
+        model.planBackupImport()
+        await waitUntil { !model.busy }
+        XCTAssertNotNil(model.backup.importing.ready)
+        model.backup.importing.target.name = "Recovered"
+        XCTAssertNil(model.backup.importing.ready)
+        model.planBackupImport()
+        await waitUntil { !model.busy }
+        model.confirmBackupImport()
+        await waitUntil { !model.busy }
+        XCTAssertEqual(model.selected, "demo-old")
+        XCTAssertEqual(try SiteRegistry(settings).sites.first?.name, "Recovered")
+        XCTAssertNotEqual(model.backup.created?.creationId, result.backup.receipt.creationId)
+        model.closeBackup()
+        model.openBackup(.vault(nil))
+        await waitUntil { !model.busy }
+        let row = try XCTUnwrap(model.backup.row)
+        XCTAssertEqual(row.purpose, "pre-delete")
+        XCTAssertEqual(row.pinned, true)
+        XCTAssertNotNil(row.name)
+        let vault = try BackupVault(stack: stack, settings: settings, location: row.receipt.vault.folder,
+                                    allowShared: false, mode: .openExisting)
+        let run = BackupRun(.init())
+        run.published(try vault.requireSupported(row.receipt.generation), in: vault)
+        run.committed.output = output
+        var draft = DeletionDraft()
+        draft.failed(PreDeleteFailure(PreDeleteFailure.Cause.changed, run: run))
+        XCTAssertEqual(draft.retained, row.receipt)
+        XCTAssertEqual(draft.written, output)
+        XCTAssertTrue(draft.enabled)
+        XCTAssertFalse(draft.permits(try stack.siteDeletionPlan(id: "demo-old")))
+    }
+
+    #if DEBUG
+    @MainActor
+    func testReopenOrdinaryDeletionReviewFromInterruption() async throws {
+        let (root, stack, _) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        XCTAssertThrowsError(try stack.deleteSite(id: "demo", deleteFolder: true) { _ in throw POSIXError(.EIO) })
+        XCTAssertEqual(try stack.deletionRecords().first?.mayReviewAgain, true)
+        let model = DashboardModel(stack: LocalStack(home: stack.home))
+        await model.inspectRecoveries()
+        _ = await model.refreshConfiguration()
+        model.reviewResume("demo")
+        await waitUntil { !model.busy }
+        XCTAssertNotNil(model.resumeReview)
+        model.reviewDeletion("demo")
+        await waitUntil { !model.busy }
+        XCTAssertNil(model.resumeReview)
+        XCTAssertFalse(model.deletion.enabled)
+        let review = try XCTUnwrap(model.deleteReview)
+        XCTAssertTrue(model.deletion.permits(review.keepFolder))
+        XCTAssertEqual(try stack.interruptedDeletions(), ["demo"])
+    }
+
+    @MainActor
+    func testInterruptedDeletionReviewWithSecondaryBlocker() async throws {
+        let (root, stack, store, id) = try pendingQuitFixture()
+        defer { try? removeIfPresent(root) }
+        try store.write(GenerationState(generation: id))
+        var stopping = stack
+        stopping.deletionCheckpoint = { if $0 == "after-generations" { throw DeletionInterruption() } }
+        XCTAssertThrowsError(try stopping.deleteSite(id: "demo")) { XCTAssertTrue($0 is DeletionInterruption) }
+        let model = DashboardModel(stack: stack)
+        await model.inspectRecoveries()
+        _ = await model.refreshConfiguration()
+        let row = try XCTUnwrap(model.configuration?.sites.first)
+        XCTAssertEqual(row.startBlocker, .interruptedDeletion)
+        XCTAssertFalse(row.secondaryBlockers.isEmpty)
+        XCTAssertFalse(model.canManageSite(row.id))
+        XCTAssertTrue(model.canReviewDeletion(row.id))
+        model.reviewResume(row.id)
+        await waitUntil { !model.busy }
+        let plan = try XCTUnwrap(model.resumeReview)
+        model.discardDeletionRecord(plan)
+        await waitUntil { !model.busy }
+        XCTAssertTrue(try stack.interruptedDeletions().isEmpty)
+    }
+
+    @MainActor
+    func testReviewDiscardFromDashboardWithoutUsableRegistration() async throws {
+        for row in ["[", #"[{"id":"demo","kind":"other","path":"demo","database":null}]"#] {
+            let (root, stack, settings) = try backupFixture()
+            defer { try? removeIfPresent(root) }
+            var stopping = stack
+            stopping.deletionCheckpoint = { if $0 == "before-registration" { throw DeletionInterruption() } }
+            XCTAssertThrowsError(try stopping.deleteSite(id: "demo"))
+            try save(row, to: settings.sites)
+            let model = DashboardModel(stack: stack)
+            await model.inspectRecoveries()
+            let refreshed = await model.refreshConfiguration()
+            XCTAssertTrue(refreshed)
+            XCTAssertEqual(model.configuration?.interruptedDeletions, ["demo"])
+            XCTAssertTrue(model.canManageSite("demo"))
+            model.reviewResume("demo")
+            await waitUntil { !model.busy }
+            let review = try XCTUnwrap(model.resumeReview)
+            XCTAssertNotNil(review.blocked)
+            model.discardDeletionRecord(review)
+            await waitUntil { !model.busy }
+            XCTAssertTrue(try stack.interruptedDeletions().isEmpty)
+            XCTAssertEqual(try String(contentsOf: settings.sites, encoding: .utf8), row)
+        }
+    }
+    #endif
+
+    @MainActor
+    func testReviewDeletionReadErrorAllowsRetry() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let model = DashboardModel(stack: stack)
+        model.reviewDeletion("demo")
+        await waitUntil { !model.busy }
+        let opened = try XCTUnwrap(model.deleteReview?.keepFolder)
+        let original = try Data(contentsOf: settings.sites)
+        try save("[", to: settings.sites)
+        model.changeDeletion { $0.enabled = false }
+        await waitUntil { !model.busy }
+        XCTAssertThrowsError(try stack.siteDeletionPlan(id: "demo")) {
+            XCTAssertEqual(model.deletion.error, stack.redacted($0.localizedDescription))
+        }
+        XCTAssertFalse(model.deletion.targetChanged)
+        XCTAssertFalse(model.deletion.permits(opened))
+        try original.write(to: settings.sites)
+        model.changeDeletion { $0.enabled = true }
+        await waitUntil { !model.busy }
+        XCTAssertNil(model.deletion.error)
+        XCTAssertTrue(model.deletion.permits(opened))
+        try encode([Site](), to: settings.sites)
+        model.changeDeletion { $0.enabled = false }
+        await waitUntil { !model.busy }
+        XCTAssertTrue(model.deletion.targetChanged)
+        XCTAssertEqual(model.deletion.error, appText("delete.targetChanged"))
+        XCTAssertFalse(model.deletion.permits(opened))
+    }
+
+    @MainActor
+    func testReviewDeletionTargetStaysPinnedAcrossChanges() async throws {
+        for change in ["creation", "row", "folder"] {
+            let (root, stack, settings) = try backupFixture()
+            defer { try? removeIfPresent(root) }
+            let model = DashboardModel(stack: stack)
+            model.reviewDeletion("demo")
+            await waitUntil { !model.busy }
+            let original = try XCTUnwrap(model.deleteReview?.keepFolder)
+            var site = try XCTUnwrap(SiteRegistry(settings).sites.first)
+            switch change {
+            case "creation":
+                site.creationId = UUID()
+                try encode([site], to: settings.sites)
+            case "row":
+                site.createdFolder = false
+                try encode([site], to: settings.sites)
+            default:
+                let folder = settings.htdocs.appending(path: site.path)
+                try fs.moveItem(at: folder, to: root.appending(path: "kept"))
+                try directory(folder)
+            }
+            for enabled in [false, true] {
+                model.changeDeletion { $0.enabled = enabled }
+                await waitUntil { !model.busy }
+                let current = try XCTUnwrap(model.deleteReview?.keepFolder)
+                XCTAssertEqual(current, original)
+                XCTAssertFalse(model.deletion.permits(current))
+                XCTAssertNotNil(model.deletion.error)
+                XCTAssertNil(model.deletion.reviewed)
+            }
+        }
+    }
+
+    @MainActor
+    func testReviewOtherMacCannotOverwriteBackup() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        var site = try XCTUnwrap(SiteRegistry(settings).sites.first)
+        var metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(site.folderIdentity)) as? [String: Any])
+        metadata["volumeUUID"] = UUID().uuidString
+        site.folderIdentity = try JSONDecoder().decode(FolderIdentity.self, from: JSONSerialization.data(withJSONObject: metadata))
+        try encode([site], to: settings.sites)
+        _ = try stack.performBackup(.createVault)
+        _ = try stack.performBackup(.create(stack.reviewBackupSite("demo")))
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy }
+        model.openBackup(.vault("demo"))
+        await waitUntil { !model.busy }
+        XCTAssertNotNil(model.backupSite?.backupReview)
+        XCTAssertFalse(model.canRestoreBackup(try XCTUnwrap(model.backup.row)))
+    }
+
+    @MainActor
+    func testDeletionFailureAndSharedVaultRequireNewReview() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let model = DashboardModel(stack: stack)
+        model.reviewDeletion("demo")
+        await waitUntil { !model.busy }
+        let plan = try XCTUnwrap(model.deleteReview)
+        model.changeDeletion { $0.location = settings.sharedRoot.appending(path: "shared-vault") }
+        await waitUntil { !model.busy }
+        XCTAssertTrue(model.deletion.shared)
+        XCTAssertNil(model.deletion.reviewed)
+        model.changeDeletion { $0.approved = true }
+        await waitUntil { !model.busy }
+        XCTAssertNotNil(model.deletion.reviewed)
+        model.changeDeletion { $0.location = nil; $0.output = settings.sites }
+        await waitUntil { !model.busy }
+        XCTAssertFalse(model.deletion.approved)
+        XCTAssertEqual(model.deletion.failure?.cause, .export)
+        model.deleteSite(plan, trashFolder: false)
+        XCTAssertFalse(model.busy)
+        model.changeDeletion { $0.output = nil }
+        await waitUntil { !model.busy }
+        try save("changed", to: settings.htdocs.appending(path: "demo/new"))
+        model.deleteSite(plan, trashFolder: false)
+        await waitUntil { !model.busy }
+        XCTAssertTrue(model.deletion.enabled)
+        XCTAssertNotNil(model.deleteReview)
+        XCTAssertNil(model.deletion.reviewed)
+        XCTAssertEqual(model.deletion.failure?.cause, .changed)
+        XCTAssertEqual(try SiteRegistry(settings).sites.map(\.id), ["demo"])
+        model.deleteSite(plan, trashFolder: false)
+        XCTAssertFalse(model.busy)
+    }
+
+    @MainActor
+    func testRestoreEarlierReturnsToFreshReviewWithoutResolution() async throws {
+        let (root, stack, settings) = try backupFixture()
+        defer { try? removeIfPresent(root) }
+        let checked = try stack.reviewPreDelete(stack.siteDeletionPlan(id: "demo"))
+        let receipt = try stack.deleteSiteWithBackup(checked).backup.receipt
+        try stack.createSite(id: "demo", path: "new", kind: .staticSite)
+        let site = try XCTUnwrap(SiteRegistry(settings).sites.first)
+        let calls = DatabaseObservationFixture()
+        let model = DashboardModel(stack: stack)
+        model.reviewRecreation = { _, _, _ in
+            _ = calls.read()
+            let current = try XCTUnwrap(SiteRegistry(settings).sites.first { $0.id == site.id })
+            let comparison = RecreationComparison(current, state: .init(unsaved: true, creationId: receipt.creationId), history: nil)
+            return ReviewedRecreation(comparison: comparison, archiveReasons: [], deleteReasons: [.unsaved], discard: {},
+                run: { _, _ throws(ResolutionFailure) in XCTFail(); throw ResolutionFailure(kind: .ineligible) })
+        }
+        model.panel = .backup
+        model.returnToConflict("demo")
+        await waitUntil { !model.busy }
+        XCTAssertEqual(model.backup.earlier.candidate?.change, .unsaved)
+        let candidate = try XCTUnwrap(model.backup.earlier.candidate)
+        XCTAssertEqual(candidate.row.receipt.generation, receipt.generation)
+        model.restoreAsNew(candidate.row.receipt)
+        await waitUntil { !model.busy }
+        XCTAssertEqual(model.backup.importing.target.id, "demo-old")
+        XCTAssertFalse(model.backup.importing.requiresTrust)
+        XCTAssertEqual(calls.calls, 1)
+        var changed = site
+        changed.creationId = UUID()
+        try encode([changed], to: settings.sites)
+        model.planBackupImport()
+        await waitUntil { !model.busy }
+        model.confirmBackupImport()
+        await waitUntil { !model.busy }
+        guard case .review(let current) = model.backup.resolution else { return XCTFail() }
+        XCTAssertEqual(calls.calls, 2)
+        XCTAssertEqual(current.comparison.sharedCreationID, changed.creationId)
+        XCTAssertEqual(model.backup.importedCopy?.id, "demo-old")
+        XCTAssertEqual(model.selected, "demo")
+        XCTAssertEqual(try SiteRegistry(settings).sites.count, 2)
     }
 }

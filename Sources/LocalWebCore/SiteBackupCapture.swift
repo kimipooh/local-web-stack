@@ -43,14 +43,21 @@ extension Database {
 }
 
 extension LocalStack {
-    func backupWork() throws -> URL {
+    func backupWork() throws -> URL { try reservedBackupWork(run: nil).0 }
+
+    private func reservedBackupWork(run: BackupRun?) throws -> (URL, BackupVault.Reservation) {
         try requirePrivateFile(layout.staging, mode: 0o700, type: S_IFDIR)
         let id = UUID()
         let work = layout.staging.appending(path: "full-" + id.uuidString)
         guard mkdir(work.path, 0o700) == 0 else { throw backupError("destination", work.path) }
-        let mark = BackupVault.Reservation(vault: id, directory: try FolderIdentity(work), purpose: "site-work")
-        try writePrivateFile(backupJSON(mark), to: work.appending(path: ".full-work"))
-        return work
+        do {
+            let mark = BackupVault.Reservation(vault: id, directory: try FolderIdentity(work), purpose: "site-work")
+            try writePrivateFile(backupJSON(mark), to: work.appending(path: ".full-work"))
+            return (work, mark)
+        } catch {
+            run?.cleanup.keep(work, error)
+            throw error
+        }
     }
 
     func cleanBackupVerifiers() throws {
@@ -112,12 +119,18 @@ extension LocalStack {
         }
     }
 
-    func backupGuards(_ site: Site, settings: Settings, recovering: Bool = false) throws {
+    func backupGuards(_ site: Site, settings: Settings, recovering: Bool = false, capture: BackupSiteReview? = nil) throws {
+        try requireNoResolution(site)
         try requireReadableRecoveryRecords()
         guard try restoreFiles().entries.isEmpty, try deletionRecords().isEmpty else { throw backupError("maintenance", site.id) }
         if !recovering { try requireNoBackupRestore(site.id) }
-        let source = settings.htdocs.appending(path: site.path)
-        if let expected = site.folderIdentity, (try? FolderIdentity(source)) != expected { throw CreationMismatch() }
+        if let expected = site.folderIdentity {
+            if let capture {
+                guard let folder = capture.folder, expected.relation(to: folder) != .replaced else { throw CreationMismatch() }
+            } else if (try? FolderIdentity(settings.htdocs.appending(path: site.path))) != expected {
+                throw CreationMismatch()
+            }
+        }
         let store = GenerationStore(site: site, settings: settings, layout: layout)
         if let schema = site.database {
             guard try !store.otherLocalSiteUses(schema), try store.state().pending == nil,
@@ -144,7 +157,45 @@ extension LocalStack {
         return workers
     }
 
-    func withBackupMaintenance<T>(_ site: Site, settings: Settings, begin: () throws -> Void, _ body: () throws -> T) throws -> T {
+    func withBackupMaintenance<T>(_ site: Site, settings: Settings, run: BackupRun? = nil,
+                                  mayAdmit: () -> Bool = { true }, begin: () throws -> Void, _ body: () throws -> T) throws -> T {
+        run?.begin(.maintenance)
+        func finish(_ result: Result<T, Error>, republish: () throws -> Void = {}) throws -> T {
+            if case .failure(let error) = result { run?.remember(error) }
+            run?.begin(.admission)
+            run?.cleanup.admission = .pending
+            return try result.finishing {
+                do {
+                    guard mayAdmit() else { throw backupError("journal", site.id) }
+                    try republish()
+                    try finishBackupAdmission(site.id)
+                    run?.cleanup.admission = .completed
+                } catch {
+                    run?.cleanup.admission = .failed
+                    throw error
+                }
+            }
+        }
+        func checkOwner(_ row: Site, journals: StartJournals) throws {
+            do {
+                if row.id == site.id, !entryIsMissing(try backupJournal(row.id)) {
+                    let journal = try decodeUniqueRecord(BackupRestoreJournal.self, from: backupJournal(row.id))
+                    guard journal.site == row else { throw CreationMismatch() }
+                    try requireRestoreOwner(journal, settings: settings)
+                    return
+                }
+                if let reason = journals.blockers(for: row, local: row.database).first { throw reason }
+                try requireNoDeletion(row)
+                let store = GenerationStore(site: row, settings: settings, layout: layout)
+                try store.requireCurrentRegistration()
+                try store.checkOwnership { try localDatabaseExists(row, in: settings) }
+            } catch {
+                let reason = (error as? CreationMismatch)?.cause ?? (error as? StartBlocker) ?? .unverifiedIdentity
+                throw LocalWebError(.localized("siteBackup.peer", [.text(row.id), reason.guidanceMessage]))
+            }
+        }
+        let journals = try StartJournals(self)
+        try checkOwner(site, journals: journals)
         let record = try verifiedStopRecord("apache")
         let pools = try deliveryPools()
         let active = try publicationState()
@@ -152,27 +203,36 @@ extension LocalStack {
             try Endpoint.tcp(settings.sitePort).checkUnused()
             guard !pools.contains(where: { owned(readRecord($0, layout)) != nil }) else { throw backupError("maintenance", site.id) }
             try begin()
-            return try Result { try body() }.finishing { try finishBackupAdmission(site.id) }
+            return try finish(Result { try body() })
         }
         guard active.currentMode == .site else { throw backupError("htdocs") }
         guard active.sites.contains(site.id) else {
             try begin()
-            return try Result { try body() }.finishing { try finishBackupAdmission(site.id) }
+            return try finish(Result { try body() })
         }
         let available = installations(settings)
-        let sites = try SiteRegistry(settings).sites.filter { active.sites.contains($0.id) }
+        let registry = try SiteRegistry(settings)
+        let sites = registry.sites.filter { active.sites.contains($0.id) }
+        guard sites.contains(site) else { throw CreationMismatch(cause: .registrationChanged) }
         let peers = sites.filter { $0.id != site.id }
+        for peer in peers { try checkOwner(peer, journals: journals) }
         let pool = site.php.map { "php-fpm-" + $0 }
         if site.php != nil, peers.contains(where: { $0.php == site.php }) {
             throw backupError("shared-pool", site.php ?? "")
         }
         var started: [String] = []
-        func publish(_ selected: [Site]) throws {
+        func publish(_ selected: [Site], updating state: PublishedSites? = nil) throws {
+            let current = try SiteRegistry(settings)
+            for row in selected where !current.sites.contains(row) {
+                throw LocalWebError(.localized("siteBackup.peer", [.text(row.id), StartBlocker.registrationChanged.guidanceMessage]))
+            }
             let publication = Publication(selected, settings: settings, available: Set(available.keys))
             guard publication.sites.count == selected.count, owned(try verifiedStopRecord("apache")) == apache else {
                 throw backupError("maintenance", site.id)
             }
-            try applyApache(settings, publication: publication, started: &started) {}
+            try applyApache(settings, publication: publication, started: &started, admitting: site.id) {
+                if let state { try encode(state, to: publicationFile) }
+            }
         }
         try begin()
         let result = Result {
@@ -190,14 +250,30 @@ extension LocalStack {
             }
             return try body()
         }
-        return try result.finishing {
+        return try finish(result) {
             // Keep mixed files/DB unavailable if recovery itself failed.
             try requireBackupReadyForAdmission(site.id)
-            if let php = site.php {
+            let current = try SiteRegistry(settings)
+            let journals = try StartJournals(self)
+            var state = active
+            var excluded: [StoredMessage] = []
+            for row in sites {
+                do {
+                    guard current.sites.contains(row) else {
+                        throw LocalWebError(.localized("siteBackup.peer", [.text(row.id), StartBlocker.registrationChanged.guidanceMessage]))
+                    }
+                    try checkOwner(row, journals: journals)
+                } catch {
+                    state.sites.remove(row.id)
+                    excluded.append(StoredMessage(error))
+                }
+            }
+            if !excluded.isEmpty { run?.reportExcludedSites(excluded) }
+            if state.sites.contains(site.id), let php = site.php {
                 try startFPM(php, settings: settings, available: available, started: &started)
             }
-            try publish(sites)
-            try finishBackupAdmission(site.id)
+            try publish(sites.filter { state.sites.contains($0.id) }, updating: excluded.isEmpty ? nil : state)
+            if !excluded.isEmpty { throw LocalWebError(.joined(excluded, separator: "\n")) }
         }
     }
 
@@ -205,6 +281,31 @@ extension LocalStack {
         let service: String
         let process: ProcessIdentity
         let directory: DatabaseDirectoryRegistration
+    }
+
+    // A config can outlive its process. Never infer shutdown from its presence or absence.
+    func requireSnapshotStopped() throws {
+        let service = snapshotDatabaseService
+        if let record = try verifiedStopRecord(service) {
+            guard let process = record.process, serviceProcessState(process) == .stopped else { throw CreationMismatch() }
+        }
+        let file = layout.state.appending(path: ".full-db-lease")
+        if !entryIsMissing(file) {
+            let lease = try decodeUniqueRecord(BackupDatabaseLease.self, from: file)
+            guard lease.service == "mariadb" ||
+                (lease.service == service && serviceProcessState(lease.process) == .stopped) else { throw CreationMismatch() }
+        }
+        if !entryIsMissing(layout.config.appending(path: "my-save.cnf")) {
+            try Endpoint.unix(layout.socket(service).path).checkUnused(removeStaleSocket: false)
+        }
+    }
+
+    func removeStoppedSnapshotConfiguration() throws {
+        try requireSnapshotStopped()
+        let file = layout.config.appending(path: "my-save.cnf")
+        guard !entryIsMissing(file) else { return }
+        _ = try BackupFileStamp(file)
+        guard unlink(file.path) == 0 else { throw CreationMismatch() }
     }
 
     func releaseBackupDatabase(_ settings: Settings) throws {
@@ -223,6 +324,7 @@ extension LocalStack {
         case .stopped: break
         case .unknown: throw CreationMismatch()
         }
+        if lease.service == snapshotDatabaseService { try removeStoppedSnapshotConfiguration() }
         try fs.removeItem(at: file)
     }
 
@@ -231,9 +333,10 @@ extension LocalStack {
         return try !published && databaseHold() == nil && !databaseAdminWebUses("stack")
     }
 
-    func withBackupDatabase<T>(_ site: Site, settings: Settings, creating: Bool = false,
+    func withBackupDatabase<T>(_ site: Site, settings: Settings, creating: Bool = false, normal: Bool = false, run: BackupRun? = nil,
                                _ body: (Database?) throws -> T) throws -> T {
         guard site.database != nil else { return try body(nil) }
+        run?.begin(.database)
         let db = Database(settings: settings, layout: layout)
         guard try !databaseAdminWebUses("stack") else { throw backupError("maintenance", site.id) }
         if owned(try verifiedStopRecord("mariadb")) != nil {
@@ -245,61 +348,129 @@ extension LocalStack {
             throw backupError("maintenance", site.id)
         }
         var standalone = db
-        if !creating { standalone.service = snapshotDatabaseService }
+        if !creating && !normal { standalone.service = snapshotDatabaseService }
         let file = layout.state.appending(path: ".full-db-lease")
         guard entryIsMissing(file) else { throw backupError("maintenance", site.id) }
         var started: [String] = []
-        return try Result {
+        let result = Result {
             try startDatabase(standalone, started: &started, purpose: creating && entryIsMissing(layout.data.appending(path: "mysql")) ? .allowInstallation : .saveExisting)
             guard let child = owned(try verifiedStopRecord(standalone.service)), started == [standalone.service] else { throw CreationMismatch() }
             let lease = BackupDatabaseLease(service: standalone.service, process: child,
                                             directory: try DatabaseDirectoryRegistration(layout: layout, settings: settings))
             try writePrivateFile(backupJSON(lease), to: file)
             return try body(standalone)
-        }.finishing {
+        }
+        if case .failure(let error) = result { run?.remember(error) }
+        run?.begin(.databaseRelease)
+        return try result.finishing {
+            run?.cleanup.database = .failed
             if !entryIsMissing(file) { try releaseBackupDatabase(settings) }
-            else if !started.isEmpty { try stop(standalone.service) }
+            else if !started.isEmpty {
+                try stop(standalone.service)
+                if standalone.service == snapshotDatabaseService { try removeStoppedSnapshotConfiguration() }
+            }
+            run?.cleanup.database = .completed
         }
     }
 
-    func captureBackup(_ site: Site, settings: Settings, vault: BackupVault, db: Database?,
-                       purpose: String, id: UUID = UUID(), networkInfo: (BackupMultisite?) -> Void = { _ in }) throws -> SiteBackupRecord {
-        let source = settings.htdocs.appending(path: site.path)
-        let store = GenerationStore(site: site, settings: settings, layout: layout)
-        try store.checkOwnership { try db?.contains(site) ?? false }
-        let work = try backupWork()
-        defer { try? removeIfPresent(work) }
-        let sql = work.appending(path: "database.sql")
-        let wordpress = try backupWordPressConfiguration(site, folder: source, settings: settings)
-        var network: BackupMultisite?
-        var members = try SiteBackupArchive.inventory(source)
-        var metadata: BackupDatabase?
-        if let db, let schema = site.database {
-            guard try db.contains(site) else { throw backupError("database", schema) }
-            try db.requireBackupDatabaseQuiet(schema)
-            let before = try db.backupMetadata(schema)
-            try db.dumpForSave(site, to: sql, live: false, fullBackup: true)
-            try checkDumpTrailer(sql)
-            network = try wordpress?.networkMetadata(in: db)
-            try db.verifyRestoreCandidate(site, sql: sql, expected: before) { candidate in
-                guard try wordpress?.networkMetadata(in: candidate) == network else { throw backupError("network-config", site.id) }
-            }
-            try db.requireBackupDatabaseQuiet(schema)
-            guard try db.backupMetadata(schema) == before else { throw backupError("changed", schema) }
-            members += try SiteBackupArchive.inventory(sql, named: "database.sql")
-            metadata = before
-        }
-        guard try SiteRegistry(settings).sites.contains(site) else { throw CreationMismatch() }
-        let manifest = SiteBackupManifest(formatVersion: 1, generation: id, createdAt: ISO8601DateFormatter().string(from: Date()),
+    func captureManifest(_ site: Site, settings: Settings, members: [BackupMember], purpose: String,
+                         id: UUID, metadata: BackupDatabase?, network: BackupMultisite?) -> SiteBackupManifest {
+        SiteBackupManifest(formatVersion: 1, generation: id, createdAt: ISO8601DateFormatter().string(from: Date()),
             appVersion: Self.version, siteID: site.id, creationId: site.creationId, name: site.name, kind: site.kind,
             originalURL: "http://localhost:\(settings.sitePort)" + site.webPath(in: settings), path: site.path, php: site.php,
             hasDatabase: metadata != nil, database: metadata, members: members, exclusions: [:],
-            acquisition: "site-quiesced", checks: ["sha256", "source-reread"] + (db == nil ? [] : ["sql-trailer", "private-restore", "schema-and-row-counts"]),
-            secretTypes: ["site-files"] + (db == nil ? [] : ["database-contents"]) + (site.kind == .wordpress ? ["wordpress-keys"] : []),
+            acquisition: "site-quiesced", checks: ["sha256", "source-reread"] + (metadata == nil ? [] : ["sql-trailer", "private-restore", "schema-and-row-counts"]),
+            secretTypes: ["site-files"] + (metadata == nil ? [] : ["database-contents"]) + (site.kind == .wordpress ? ["wordpress-keys"] : []),
             purpose: purpose, multisite: network)
-        networkInfo(network)
+    }
+
+    func captureBackup(_ site: Site, settings: Settings, vault: BackupVault, db: Database?,
+                       purpose: String, id: UUID = UUID(), run: BackupRun? = nil, capture: BackupSiteReview? = nil,
+                       beforePublish: ((SiteBackupRecord, URL?) throws -> Void)? = nil,
+                       networkInfo: (BackupMultisite?) -> Void = { _ in }) throws -> SiteBackupRecord {
+        if purpose == "pre-restore" { try requireRestoreRegistration(site, registry: SiteRegistry(settings)) }
+        let source = settings.htdocs.appending(path: site.path)
+        let store = GenerationStore(site: site, settings: settings, layout: layout)
+        try store.checkOwnership { try db?.contains(site) ?? false }
+        let (work, reservation) = try reservedBackupWork(run: run)
+        let sql = work.appending(path: "database.sql")
         let candidate = work.appending(path: "materialized")
-        try directory(candidate, privateAccess: true)
-        return try vault.publish(manifest, source: source, sql: db == nil ? nil : sql, checkingIn: candidate)
+        var members: [BackupMember] = []
+        var materialized: FolderIdentity?
+        let result = Result {
+            let wordpress = try backupWordPressConfiguration(site, folder: source, settings: settings)
+            var network: BackupMultisite?
+            members = try SiteBackupArchive.inventory(source, run: run)
+            var metadata: BackupDatabase?
+            if let db, let schema = site.database {
+                run?.begin(.dump)
+                guard try db.contains(site) else { throw backupError("database", schema) }
+                try db.requireBackupDatabaseQuiet(schema)
+                let before = try db.backupMetadata(schema)
+                #if DEBUG
+                try run?.context.preDeleteCheckpoint?("dump")
+                #endif
+                try db.dumpForSave(site, to: sql, live: false, fullBackup: true)
+                try checkDumpTrailer(sql)
+                network = try wordpress?.networkMetadata(in: db)
+                run?.begin(.testRestore)
+                try db.verifyRestoreCandidate(site, sql: sql, expected: before) { candidate in
+                    guard try wordpress?.networkMetadata(in: candidate) == network else { throw backupError("network-config", site.id) }
+                }
+                try db.requireBackupDatabaseQuiet(schema)
+                guard try db.backupMetadata(schema) == before else { throw backupError("changed", schema) }
+                members += try SiteBackupArchive.inventory(sql, named: "database.sql", run: run)
+                metadata = before
+            }
+            let registry = try SiteRegistry(settings)
+            if purpose == "pre-restore" { try requireRestoreRegistration(site, registry: registry) }
+            else if !registry.sites.contains(site) { throw CreationMismatch() }
+            let manifest = captureManifest(site, settings: settings, members: members, purpose: purpose,
+                                           id: id, metadata: metadata, network: network)
+            networkInfo(network)
+            guard mkdir(candidate.path, 0o700) == 0 else { throw CreationMismatch() }
+            materialized = try FolderIdentity(candidate)
+            let dump = db == nil ? nil : sql
+            if purpose == "pre-delete" {
+                try checkPreDeleteSpace(manifest, vault: vault, run: run)
+            }
+            return try vault.publish(manifest, source: source, sql: dump, checkingIn: candidate, run: run,
+                                     beforePublish: { try beforePublish?($0, dump) }) {
+                guard let capture else { return }
+                guard try self.settings() == settings, try SiteRegistry(settings).sites.contains(site),
+                      (try? BackupSiteReview(site: site, settings: settings)) == capture else { throw CreationMismatch() }
+                try run?.duplicatePreview?.origin?.check(self, settings: settings)
+            }
+        }
+        if case .failure(let error) = result { run?.remember(error) }
+        return try result.finishing {
+            do {
+                try requirePrivateFile(work, mode: 0o700, type: S_IFDIR)
+                guard try FolderIdentity(work) == reservation.directory,
+                      try decodeUniqueRecord(BackupVault.Reservation.self, from: work.appending(path: ".full-work")) == reservation,
+                      try Set(fs.contentsOfDirectory(atPath: work.path)).isSubset(of: [".full-work", "database.sql", "materialized"])
+                else { throw CreationMismatch() }
+                let dump = members.filter { $0.path == "database.sql" }
+                if !entryIsMissing(sql) {
+                    guard try SiteBackupArchive.inventory(sql, named: "database.sql") == dump else { throw CreationMismatch() }
+                }
+                if !entryIsMissing(candidate) {
+                    guard try FolderIdentity(candidate) == materialized,
+                          try Set(fs.contentsOfDirectory(atPath: candidate.path)).isSubset(of: ["site", "database.sql"])
+                    else { throw CreationMismatch() }
+                    for name in ["site", "database.sql"] {
+                        let item = candidate.appending(path: name)
+                        if entryIsMissing(item) { continue }
+                        let expected = name == "site" ? members.filter { $0.path != "database.sql" } : dump
+                        guard try SiteBackupArchive.inventory(item, named: name) == expected else { throw CreationMismatch() }
+                    }
+                }
+                guard try FolderIdentity(work) == reservation.directory else { throw CreationMismatch() }
+                try fs.removeItem(at: work)
+            } catch {
+                run?.cleanup.keep(work, error)
+                throw error
+            }
+        }
     }
 }

@@ -30,6 +30,20 @@ public struct SiteDeletionPlan: OperationPlan, Sendable {
     public let id: String
     let registration: Data
     let folderIdentity: FolderIdentity?
+    var retainedFile: BackupFileIdentity?
+    var registrationDigest: String?
+
+    package func registrationMissing(_ error: Error) -> Bool {
+        (error as? LocalWebError)?.message == StoredMessage("stack.site-not-found", id)
+    }
+
+    package func sameDeletionTarget(as opened: Self, afterStop: Bool) -> Bool {
+        guard id == opened.id, registration == opened.registration,
+              registrationDigest == opened.registrationDigest, folderIdentity == opened.folderIdentity,
+              retainedFile == opened.retainedFile, var before = opened.conditions, let now = conditions else { return false }
+        if afterStop { before.published = now.published }
+        return before == now
+    }
     // Older plans decode with no conditions and must be reviewed again.
     private(set) var conditions: Conditions?
 
@@ -43,11 +57,18 @@ public struct SiteDeletionPlan: OperationPlan, Sendable {
         let createdFolder: Bool
         let ownsFolder: Bool
         var deleteFolder: Bool
-        let published: Bool
+        var published: Bool
         let wordpressTrash: WordPressTrashCheck?
     }
 
+    package var registrationOnly: Bool {
+        conditions?.database == nil && !(conditions?.deleteFolder == true && canTrashFolder)
+    }
     public var isWordPress: Bool { conditions?.wordpressTrash != nil }
+    package var databaseImpact: (shared: Bool, generations: Bool, trash: Bool)? {
+        guard let conditions, conditions.database != nil else { return nil }
+        return (conditions.sharedDatabase, conditions.hasGenerations, conditions.deleteFolder && canTrashFolder)
+    }
     public var canTrashFolder: Bool {
         if let check = conditions?.wordpressTrash { return check == .eligible }
         return conditions?.ownsFolder == true
@@ -268,56 +289,94 @@ extension LocalStack {
                     planToken: UUID? = nil,
                     trash: (URL) throws -> URL?) throws -> String? {
         try locked {
-            let (settings, sites, original, plan) = try deletion(id, deleteFolder: deleteFolder)
-            try requireDeletionServicesReady(original)
-            if plan.conditions?.published == true { throw LocalWebError(StoredMessage("siteLifecycle.site-published-stop-it-before-deleting")) }
-            if original.database != nil { try Database(settings: settings, layout: layout).verifiedDatadir(allowStopped: true) }
-            let confirmation = layout.state.appending(path: ".delete-plan-\(id).json")
-            try requireReadableRecoveryRecords()
-            if let token = planToken ?? confirmedPlan?.token { try consume(plan, token: token, at: confirmation) }
-            else if let expected = confirmedPlan, expected != plan {
-                throw LocalWebError(StoredMessage("siteLifecycle.deletion-plan-changed-reopen-plan"))
-            }
-            let unfinished = try deletionRecords().filter {
-                $0.siteID == id || (original.database != nil && $0.database == original.database)
-            }
-            let trashFolder = deleteFolder && plan.canTrashFolder
-            let wordpressTrashReviewed = plan.isWordPress ? trashFolder : nil
-            func notice(restartHtdocs: Bool) -> String? {
-                let messages = [plan.wordpressDeletionNotice, restartHtdocs ? Self.htdocsDeletionNotice : nil].compactMap { $0 }
-                return messages.isEmpty ? nil : messages.joined(separator: "\n")
-            }
-            if !unfinished.isEmpty {
-                guard unfinished.count == 1, var retry = unfinished.first, retry.mayReviewAgain,
-                      retry.registration == plan.registration, retry.folderIdentity == plan.folderIdentity,
-                      retry.siteID == id, retry.sharedRoot.path == settings.sharedRoot.path else {
-                    throw LocalWebError(StoredMessage("siteLifecycle.deletion-was-interrupted-choose-finish-deletion-resume"))
-                }
-                retry.trash = trashFolder
-                retry.wordpressTrashReviewed = wordpressTrashReviewed
-                retry.mayReviewAgain = false
-                try encode(retry, to: retry.file(layout))
-                let restart = try original.database != nil && apachePublishesHtdocs()
-                try completeDeletion(retry, initial: true, trash: trash)
-                return notice(restartHtdocs: restart)
-            }
-            guard try restoreEntry(id: id) == nil else { throw LocalWebError(StoredMessage("siteLifecycle.database-restore-incomplete")) }
-            let previous = GenerationStore(site: original, settings: settings, layout: layout)
-            let pending = try previous.pendingDumpForDeletion()
-            try previous.checkOwnership { try localDatabaseExists(original, in: settings) }
-            let site = original
-            let registry = try SiteRegistry(settings, allowSharedDatabase: true)
-            let index = try registry.requireRegistration(id, matching: plan.registration)
-            let restartHtdocs = try site.database != nil && apachePublishesHtdocs()
-            let schema = sites.contains { $0.id != id && $0.database == site.database } ? nil : site.database
-            var record = try DeletionRecord(site: site, registration: plan.registration, index: index,
-                                            settings: settings, layout: layout, folderIdentity: plan.folderIdentity,
-                                            trash: trashFolder, schema: schema, pending: pending)
-            record.wordpressTrashReviewed = wordpressTrashReviewed
-            try encode(record, to: record.file(layout))
-            try completeDeletion(record, initial: true, trash: trash)
-            return notice(restartHtdocs: restartHtdocs)
+            try deleteSiteLocked(id: id, deleteFolder: deleteFolder, confirmedPlan: confirmedPlan,
+                                 planToken: planToken, trash: trash)
         }
+    }
+
+    // Called with the local lock already held. The protected route also holds
+    // the DB admin and vault locks until completeDeletion returns.
+    func deleteSiteLocked(id: String, deleteFolder: Bool, confirmedPlan: SiteDeletionPlan?, planToken: UUID?,
+                          fullBackup: PreDeleteBackup? = nil, pin: VaultGenerationPin? = nil,
+                          validate: () throws -> Void = {},
+                          trash: (URL) throws -> URL?) throws -> String? {
+        let (settings, sites, original, plan) = try deletion(id, deleteFolder: deleteFolder)
+        try requireDeletionServicesReady(original)
+        if plan.conditions?.published == true { throw LocalWebError(StoredMessage("siteLifecycle.site-published-stop-it-before-deleting")) }
+        if original.database != nil { try Database(settings: settings, layout: layout).verifiedDatadir(allowStopped: true) }
+        let confirmation = layout.state.appending(path: ".delete-plan-\(id).json")
+        try requireReadableRecoveryRecords()
+        if let token = planToken ?? confirmedPlan?.token { try consume(plan, token: token, at: confirmation) }
+        else if let expected = confirmedPlan, expected != plan {
+            throw LocalWebError(StoredMessage("siteLifecycle.deletion-plan-changed-reopen-plan"))
+        }
+        let unfinished = try deletionRecords().filter {
+            $0.siteID == id || (original.database != nil && $0.database == original.database)
+        }
+        let trashFolder = deleteFolder && plan.canTrashFolder
+        let wordpressTrashReviewed = plan.isWordPress ? trashFolder : nil
+        func notice(restartHtdocs: Bool, account: String?) -> String? {
+            let messages = [plan.wordpressDeletionNotice, account, restartHtdocs ? Self.htdocsDeletionNotice : nil].compactMap { $0 }
+            return messages.isEmpty ? nil : messages.joined(separator: "\n")
+        }
+        if !unfinished.isEmpty {
+            guard fullBackup == nil, unfinished.count == 1, var retry = unfinished.first, retry.fullBackup == nil, retry.mayReviewAgain,
+                  retry.registration == plan.registration, retry.folderIdentity == plan.folderIdentity,
+                  retry.retainedFile == plan.retainedFile,
+                  retry.siteID == id, retry.sharedRoot.path == settings.sharedRoot.path else {
+                throw LocalWebError(StoredMessage("siteLifecycle.deletion-was-interrupted-choose-finish-deletion-resume"))
+            }
+            // A new review must never authorize a DROP using the failed attempt's SQL.
+            // Rotate only a dump identified by this record. Leave unexpected files to the guard below.
+            // A failed resume can have advanced the step. Reset it on disk first, so the
+            // moved dump can still be found if this stops before the new record is saved.
+            if retry.step != .backup {
+                retry.step = .backup
+                try encode(retry, to: retry.file(layout))
+            }
+            try retry.recoverRotatedDump(layout)
+            if let hash = retry.backupHash {
+                let backup = retry.backup(layout)
+                let prior = entryIsMissing(backup) ? retry.work(layout).appending(path: "backup.sql") : backup
+                let retained = layout.backups.appending(path: "deleted-\(id)-\(UUID().uuidString.lowercased()).sql")
+                guard try fileDigest(prior).sha256 == hash,
+                      renamex_np(prior.path, retained.path, UInt32(RENAME_EXCL)) == 0 else {
+                    throw LocalWebError(StoredMessage("deletionRecovery.pre-deletion-dump-has-changed-since-verification"))
+                }
+                retry.backupHash = nil
+                #if DEBUG
+                try deletionCheckpoint?("after-retry-rotation")
+                #endif
+            }
+            retry.accountDigest = nil
+            retry.trash = trashFolder
+            retry.wordpressTrashReviewed = wordpressTrashReviewed
+            retry.mayReviewAgain = false
+            try encode(retry, to: retry.file(layout))
+            let restart = try original.database != nil && apachePublishesHtdocs()
+            let account = try completeDeletion(retry, initial: true, trash: trash)
+            return notice(restartHtdocs: restart, account: account)
+        }
+        guard try restoreEntry(id: id) == nil else { throw LocalWebError(StoredMessage("siteLifecycle.database-restore-incomplete")) }
+        let previous = GenerationStore(site: original, settings: settings, layout: layout)
+        let pending = try previous.pendingDumpForDeletion()
+        try previous.checkOwnership { try localDatabaseExists(original, in: settings) }
+        let site = original
+        let registry = try SiteRegistry.checked(settings, allowSharedDatabase: true)
+        let index = try registry.requireRegistration(id, matching: plan.registration, rawDigest: plan.registrationDigest)
+        let restartHtdocs = try site.database != nil && apachePublishesHtdocs()
+        let schema = sites.contains { $0.id != id && $0.database == site.database } ? nil : site.database
+        var record = try DeletionRecord(site: site, registration: plan.registration, index: index,
+                                        settings: settings, layout: layout, folderIdentity: plan.folderIdentity,
+                                        trash: trashFolder, schema: schema, pending: pending)
+        record.wordpressTrashReviewed = wordpressTrashReviewed
+        record.fullBackup = fullBackup
+        record.retainedFile = plan.retainedFile
+        record.step = .backup
+        try validate()
+        try encode(record, to: record.file(layout))
+        let account = try completeDeletion(record, initial: true, pin: pin, trash: trash)
+        return notice(restartHtdocs: restartHtdocs, account: account)
     }
 
     private static var htdocsDeletionNotice: String { coreText("siteLifecycle.stop-restart-htdocs-mode-remove-access-restrictions") }
@@ -339,16 +398,17 @@ extension LocalStack {
         return try publicationState().currentMode != .site
     }
 
-    private func deletion(_ id: String, deleteFolder: Bool) throws -> (settings: Settings, sites: [Site], site: Site, plan: SiteDeletionPlan) {
+    func deletion(_ id: String, deleteFolder: Bool) throws -> (settings: Settings, sites: [Site], site: Site, plan: SiteDeletionPlan) {
         let settings = try settings()
         try requireNoBackupRestore(id)
-        let registry = try SiteRegistry(settings, allowSharedDatabase: true)
+        let registry = try SiteRegistry.checked(settings, allowSharedDatabase: true)
         try registry.requireSupportedID(id)
         let sites = registry.sites
         guard let index = sites.firstIndex(where: { $0.id == id }) else {
             throw LocalWebError(StoredMessage("stack.site-not-found", String(describing: id)))
         }
         let site = sites[index]
+        try requireNoResolution(site)
         let active = try publicationState()
         let published = owned(readRecord("apache", layout)) != nil &&
             (active.sites.contains(id) || (active.currentMode != .site && site.database == nil))
@@ -364,7 +424,8 @@ extension LocalStack {
             createdFolder: site.createdFolder == true, ownsFolder: site.ownsFolder(identity: identity),
             deleteFolder: deleteFolder, published: published, wordpressTrash: wordpressTrash)
         let plan = SiteDeletionPlan(token: nil, id: id, registration: try registry.registration(at: index),
-                                    folderIdentity: identity, conditions: conditions)
+                                    folderIdentity: identity, retainedFile: site.isSingleFile(in: settings) ? try BackupFileIdentity(folder) : nil,
+                                    registrationDigest: registry.registrationDigest(at: index), conditions: conditions)
         return (settings, sites, site, plan)
     }
 }

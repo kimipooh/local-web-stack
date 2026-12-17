@@ -10,7 +10,7 @@ func requirePrivateFile(_ path: URL, mode: mode_t, type: mode_t) throws {
 }
 
 // Place newly generated private files with their final permissions before the atomic rename.
-func writePrivateFile(_ data: Data, to url: URL, privateParent: Bool = true) throws {
+func writePrivateFile(_ data: Data, to url: URL, privateParent: Bool = true, exclusive: Bool = false) throws {
     let parent = url.deletingLastPathComponent()
     // macOS exposes these system directories through fixed aliases at the filesystem root.
     let systemAliases = ["/tmp", "/var", "/etc"]
@@ -31,7 +31,10 @@ func writePrivateFile(_ data: Data, to url: URL, privateParent: Bool = true) thr
     defer { unlinkat(directoryFD, temporary, 0) }
     try handle.write(contentsOf: data)
     try handle.close()
-    guard renameat(directoryFD, temporary, directoryFD, url.lastPathComponent) == 0 else {
+    let result = exclusive
+        ? renameatx_np(directoryFD, temporary, directoryFD, url.lastPathComponent, UInt32(RENAME_EXCL))
+        : renameat(directoryFD, temporary, directoryFD, url.lastPathComponent)
+    guard result == 0 else {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 }

@@ -46,14 +46,22 @@ struct BackupVault {
         let locations = [layout.root.appending(path: "redmine"), layout.backups.appending(path: "redmine"),
                          layout.root.appending(path: "redmine-unregistration"), layout.root.appending(path: "redmine-import"),
                          settings.dumps.appending(path: ".redmine")]
-        let path = url.path.precomposedStringWithCanonicalMapping.lowercased()
+        func comparisonPath(_ location: URL) -> String {
+            SiteBackupArchive.noFollowPath(location.path.precomposedStringWithCanonicalMapping.lowercased())
+        }
+        let path = comparisonPath(url)
         return locations.contains { location in
-            let other = location.path.precomposedStringWithCanonicalMapping.lowercased()
+            let other = comparisonPath(location)
             return path == other || path.hasPrefix(other + "/") || other.hasPrefix(path + "/")
         }
     }
 
-    init(stack: LocalStack, settings: Settings, location: URL?, allowShared: Bool) throws {
+    enum Mode { case automatic, openExisting, createNew }
+    var identity: BackupVaultIdentity {
+        .init(folder: URL(fileURLWithPath: folder.path, isDirectory: true), marker: marker, shared: shared)
+    }
+
+    static func destination(stack: LocalStack, settings: Settings, location: URL?, allowShared: Bool) throws -> (URL, Bool) {
         let root = stack.layout
         let url = (location ?? root.backups.appending(path: "full")).standardizedFileURL
         guard !Self.overlapsLegacyStorage(url, layout: root, settings: settings) else { throw backupError("vault", url.path) }
@@ -61,26 +69,42 @@ struct BackupVault {
         let protected = [settings.htdocs, settings.dumps, settings.sites, settings.sharedRoot.appending(path: "config"),
                          root.data, root.config, root.run, root.logs, root.state, root.staging]
         let inShared = Self.overlaps(actual, settings.sharedRoot)
-        guard url.path == actual.path, actual.path != "/", actual != settings.sharedRoot,
-              !Self.overlaps(actual, root.root) || actual.deletingLastPathComponent().path == root.backups.path,
-              !inShared || allowShared && inside(actual, settings.sharedRoot),
+        let path = SiteBackupArchive.noFollowPath(actual)
+        let sharedRoot = SiteBackupArchive.noFollowPath(settings.sharedRoot)
+        guard SiteBackupArchive.noFollowPath(url) == path, path != "/", path != sharedRoot,
+              !Self.overlaps(actual, root.root) ||
+                  SiteBackupArchive.noFollowPath(actual.deletingLastPathComponent()) == SiteBackupArchive.noFollowPath(root.backups),
+              !inShared || allowShared && path.hasPrefix(sharedRoot + "/"),
               !protected.contains(where: { Self.overlaps(actual, $0) }) else { throw backupError("vault", url.path) }
         if !allowShared { try checkLocalEnvironmentPath(actual) }
+        return (actual, inShared || (try? checkLocalEnvironmentPath(actual)) == nil)
+    }
+
+    init(stack: LocalStack, settings: Settings, location: URL?, allowShared: Bool, mode: Mode = .automatic) throws {
+        let (actual, shared) = try Self.destination(stack: stack, settings: settings, location: location, allowShared: allowShared)
         if entryIsMissing(actual) {
-            guard mkdir(actual.path, 0o700) == 0 else { throw backupError("vault", url.path) }
+            guard mode != .openExisting, mkdir(actual.path, 0o700) == 0 else { throw backupError("vault", actual.path) }
         }
         try requirePrivateFile(actual, mode: 0o700, type: S_IFDIR)
         let identity = actual.appending(path: ".localweb-vault")
         if entryIsMissing(identity) {
-            guard try fs.contentsOfDirectory(atPath: actual.path).isEmpty else { throw backupError("vault", url.path) }
+            guard mode != .openExisting, try fs.contentsOfDirectory(atPath: actual.path).isEmpty else { throw backupError("vault", actual.path) }
             let handle = try SiteBackupArchive.output(identity)
             defer { try? handle.close() }
             try handle.write(contentsOf: backupJSON(UUID()))
-        }
+        } else if mode == .createNew { throw backupError("vault", actual.path) }
         try requirePrivateFile(identity, mode: 0o600, type: S_IFREG)
         marker = try decode(UUID.self, from: identity)
         folder = actual
-        shared = inShared || (try? checkLocalEnvironmentPath(actual)) == nil
+        self.shared = shared
+    }
+
+    func recheck(_ expected: UUID?) throws {
+        try requirePrivateFile(folder, mode: 0o700, type: S_IFDIR)
+        let file = folder.appending(path: ".localweb-vault")
+        try requirePrivateFile(file, mode: 0o600, type: S_IFREG)
+        guard SiteBackupArchive.isCanonical(folder), expected == nil || expected == marker,
+              try decode(UUID.self, from: file) == marker else { throw backupError("identity") }
     }
 
     func generation(_ id: UUID) -> URL { folder.appending(path: id.uuidString) }
@@ -138,23 +162,54 @@ struct BackupVault {
         }
     }
 
-    func publish(_ manifest: SiteBackupManifest, source: URL, sql: URL?, checkingIn candidate: URL? = nil) throws -> SiteBackupRecord {
+    func publish(_ manifest: SiteBackupManifest, source: URL, sql: URL?, checkingIn candidate: URL? = nil,
+                 run: BackupRun? = nil, beforePublish: (SiteBackupRecord) throws -> Void = { _ in },
+                 checkSource: () throws -> Void = {}) throws -> SiteBackupRecord {
         let id = manifest.generation
         let work = folder.appending(path: ".capture-" + id.uuidString)
         guard mkdir(work.path, 0o700) == 0 else { throw backupError("vault", work.path) }
-        defer { try? removeIfPresent(work) }
-        let reservation = Reservation(vault: marker, directory: try FolderIdentity(work), purpose: "site-capture")
-        try writePrivateFile(backupJSON(reservation), to: work.appending(path: ".reservation"))
-        let payload = work.appending(path: "generation.lws")
-        try SiteBackupArchive.write(manifest, source: source, sql: sql, to: payload)
-        let (copy, digest) = try SiteBackupArchive.read(payload, into: candidate)
-        guard copy.generation == id, try SiteBackupArchive.inventory(source) == manifest.members.filter({ $0.path != "database.sql" })
-        else { throw backupError("changed", manifest.siteID) }
-        let record = SiteBackupRecord(generation: id, site: manifest.siteID, creationId: manifest.creationId,
-                                      createdAt: manifest.createdAt, purpose: manifest.purpose, manifestSHA256: digest,
-                                      verification: "verified", pinned: false, checkedFile: try BackupFileStamp(payload))
-        try writePrivateFile(backupJSON(record), to: work.appending(path: "receipt.json"))
-        guard renamex_np(work.path, generation(id).path, UInt32(RENAME_EXCL)) == 0 else { throw backupError("destination", id.uuidString) }
+        let record: SiteBackupRecord
+        var original: FolderIdentity?
+        do {
+            let reservation = Reservation(vault: marker, directory: try FolderIdentity(work), purpose: "site-capture")
+            original = reservation.directory
+            try writePrivateFile(backupJSON(reservation), to: work.appending(path: ".reservation"))
+            let payload = work.appending(path: "generation.lws")
+            try SiteBackupArchive.write(manifest, source: source, sql: sql, to: payload, run: run)
+            let stamp = try BackupFileStamp(payload)
+            let (copy, digest) = try SiteBackupArchive.read(payload, into: candidate, run: run)
+            guard copy.generation == id, try SiteBackupArchive.inventory(source, run: run) == manifest.members.filter({ $0.path != "database.sql" })
+            else { throw backupError("changed", manifest.siteID) }
+            run?.begin(.publishing)
+            try checkReservation(work, interrupted: true)
+            guard try FolderIdentity(work) == reservation.directory, try BackupFileStamp(payload) == stamp,
+                  try Set(fs.contentsOfDirectory(atPath: work.path)) == [".reservation", "generation.lws"]
+            else { throw CreationMismatch() }
+            record = SiteBackupRecord(generation: id, site: manifest.siteID, creationId: manifest.creationId,
+                                          createdAt: manifest.createdAt, purpose: manifest.purpose, manifestSHA256: digest,
+                                          verification: "verified", pinned: manifest.purpose == "pre-delete", checkedFile: stamp)
+            try writePrivateFile(backupJSON(record), to: work.appending(path: "receipt.json"))
+            try checkSource()
+            try beforePublish(record)
+            guard try FolderIdentity(work) == reservation.directory,
+                  try Set(fs.contentsOfDirectory(atPath: work.path)) == [".reservation", "generation.lws", "receipt.json"]
+            else { throw CreationMismatch() }
+            guard renamex_np(work.path, generation(id).path, UInt32(RENAME_EXCL)) == 0 else { throw backupError("destination", id.uuidString) }
+        } catch {
+            run?.remember(error)
+            try rethrowAfterCleanup(error) {
+                do {
+                    guard try FolderIdentity(work) == original, try reclaimable(work, id: id),
+                          try FolderIdentity(work) == original else { throw CreationMismatch() }
+                    try fs.removeItem(at: work)
+                } catch {
+                    run?.cleanup.keep(work, error)
+                    throw error
+                }
+            }
+        }
+        // The old name is no longer ours after the exclusive rename.
+        run?.published(record, in: self)
         return record
     }
 
@@ -180,19 +235,37 @@ struct BackupVault {
 
     @discardableResult
     func requireSupported(_ id: UUID) throws -> SiteBackupRecord {
+        var info = stat()
+        if lstat(generation(id).path, &info) == -1, errno == ENOENT {
+            throw backupError("generation-missing")
+        }
         guard let header = try? SiteBackupArchive.supportedManifest(archive(id)) else { throw backupError("legacy-generation") }
         return try validatedRecord(id, manifest: header.manifest, digest: header.digest)
     }
 
-    func list() throws -> [SiteBackupRecord] {
-        try fs.contentsOfDirectory(atPath: folder.path).compactMap { name in
+    func list(run: BackupRun? = nil) throws -> [SiteBackupRecord] {
+        let ids = try fs.contentsOfDirectory(atPath: folder.path).compactMap { name -> UUID? in
             guard let id = UUID(uuidString: name), id.uuidString == name else { return nil }
+            return id
+        }
+        run?.begin(.listing, count: 0, totalCount: ids.count)
+        return ids.map { id -> SiteBackupRecord in
+            defer { run?.advance(count: 1) }
             let header = try? SiteBackupArchive.supportedManifest(archive(id))
             guard let header, var row = try? validatedRecord(id, manifest: header.manifest, digest: header.digest) else {
                 var fallback = (try? record(id)) ?? SiteBackupRecord(generation: id, site: header?.manifest.siteID ?? "", creationId: nil,
                     createdAt: "", purpose: "", manifestSHA256: "", verification: "suspect", pinned: true)
                 fallback.verification = header == nil ? "unsupported" : "suspect"
                 return fallback
+            }
+            run?.siteNames[id] = header.manifest.name
+            if let run, let port = URLComponents(string: header.manifest.originalURL)?.port.flatMap({ UInt16(exactly: $0) }) {
+                let source = header.manifest
+                let expected = "http://localhost:\(port)/\(source.path)" + (source.members.first?.kind == .file ? "" : "/")
+                if source.originalURL == expected, source.site(id: source.siteID, path: source.path,
+                    creation: source.creationId, schema: source.database?.schema).folderPathComponents != nil {
+                    run.originalURLs[id] = expected
+                }
             }
             if row.verification == "verified" {
                 if let stamp = try? BackupFileStamp(archive(id)) {
@@ -203,15 +276,16 @@ struct BackupVault {
         }.sorted { ($0.createdAt, $0.generation.uuidString) > ($1.createdAt, $1.generation.uuidString) }
     }
 
-    func read(_ id: UUID, into work: URL? = nil) throws -> SiteBackupManifest {
+    func read(_ id: UUID, into work: URL? = nil, run: BackupRun? = nil, readOnly: Bool = false) throws -> SiteBackupManifest {
         let originalStamp = try BackupFileStamp(archive(id))
         var row = try requireSupported(id)
         let receiptStamp = try BackupFileStamp(receipt(id))
         let manifest: SiteBackupManifest
         let hash: String
         do {
-            (manifest, hash) = try SiteBackupArchive.read(archive(id), into: work)
+            (manifest, hash) = try SiteBackupArchive.read(archive(id), into: work, run: run)
         } catch {
+            guard !readOnly, !(error is CancellationError) else { throw error }
             // Only damage to an identified generation can change its diagnosis.
             guard try BackupFileStamp(archive(id)) == originalStamp,
                   try BackupFileStamp(receipt(id)) == receiptStamp,
@@ -222,7 +296,7 @@ struct BackupVault {
         }
         guard matches(row, id, manifest, hash), try BackupFileStamp(archive(id)) == originalStamp,
               try BackupFileStamp(receipt(id)) == receiptStamp else { throw backupError("changed", row.site) }
-        if row.verification != "verified" || originalStamp != row.checkedFile {
+        if !readOnly && (row.verification != "verified" || originalStamp != row.checkedFile) {
             row.checkedFile = originalStamp
             row.verification = "verified"
             try writePrivateFile(backupJSON(row), to: receipt(id))
@@ -234,17 +308,36 @@ struct BackupVault {
         folder.appending(path: ".freeze-" + SiteBackupArchive.digest(Data((row.site + ":" + (row.creationId?.uuidString ?? "")).utf8)))
     }
 
-    private func delete(_ id: UUID) throws -> SiteBackupRecord {
+    private func freezeStatus(_ row: SiteBackupRecord) throws -> BackupRow.Freeze {
+        let file = frozen(row)
+        if entryIsMissing(file) { return .unfrozen }
+        try requirePrivateFile(file, mode: 0o600, type: S_IFREG)
+        guard let target = try? decode(UUID.self, from: file),
+              let owner = try? requireSupported(target),
+              owner.site == row.site, owner.creationId == row.creationId else { throw backupError("invalid") }
+        return .frozen(target)
+    }
+
+    func summary(_ row: SiteBackupRecord) -> BackupRow {
+        let state = BackupRow.Verification(rawValue: row.verification) ?? .suspect
+        let known = state == .verified || state == .unverified
+        return BackupRow(receipt: BackupReceipt(row, in: self), createdAt: row.createdAt, purpose: row.purpose,
+                         size: try? BackupFileStamp(archive(row.generation)).size, verification: state,
+                         pinned: known ? row.pinned : nil, freeze: known ? (try? freezeStatus(row)) ?? .unknown : .unknown)
+    }
+
+    private func delete(_ id: UUID, run: BackupRun?) throws -> SiteBackupRecord {
         let original = generation(id)
         let identity = try FolderIdentity(original)
         let row = try requireSupported(id)
         guard !row.pinned, entryIsMissing(frozen(row)) else { throw backupError("protected", row.site) }
         let reservation = try Data(contentsOf: original.appending(path: ".reservation"))
         let retired = folder.appending(path: ".deleting-" + UUID().uuidString)
-        guard try SiteBackupArchive.read(archive(id)).1 == row.manifestSHA256 else { throw backupError("invalid") }
+        guard try SiteBackupArchive.read(archive(id), run: run).1 == row.manifestSHA256 else { throw backupError("invalid") }
         #if DEBUG
         try beforeGenerationRetirement?()
         #endif
+        run?.begin(.deleting)
         guard renamex_np(original.path, retired.path, UInt32(RENAME_EXCL)) == 0 else { throw backupError("invalid") }
         do {
             #if DEBUG
@@ -259,7 +352,8 @@ struct BackupVault {
                   try FolderIdentity(retired) == identity else { throw backupError("invalid") }
             let payload = retired.appending(path: "generation.lws")
             let stamp = try BackupFileStamp(payload)
-            let (manifest, digest) = try SiteBackupArchive.read(payload)
+            let (manifest, digest) = try SiteBackupArchive.read(payload, run: run)
+            run?.begin(.deleting)
             let current = try validatedRecord(id, at: retired, manifest: manifest, digest: digest)
             guard digest == row.manifestSHA256, try BackupFileStamp(payload) == stamp,
                   try Data(contentsOf: retired.appending(path: ".reservation")) == reservation,
@@ -271,6 +365,7 @@ struct BackupVault {
             guard try FolderIdentity(retired) == identity, rmdir(retired.path) == 0 else { throw backupError("invalid") }
         } catch {
             guard renamex_np(retired.path, original.path, UInt32(RENAME_EXCL)) == 0 else {
+                run?.cleanup.retained = retired
                 throw backupError("delete-retained", retired.path)
             }
             throw error
@@ -278,8 +373,8 @@ struct BackupVault {
         return row
     }
 
-    func change(_ id: UUID, action: String) throws -> SiteBackupRecord {
-        if action == "delete" { return try delete(id) }
+    func change(_ id: UUID, action: String, run: BackupRun? = nil) throws -> SiteBackupRecord {
+        if action == "delete" { return try delete(id, run: run) }
         var row = try requireSupported(id)
         switch action {
         case "pin", "unpin":
@@ -289,11 +384,11 @@ struct BackupVault {
             // Freezes cover a site's lineage. A restore freezes its pre-restore
             // generation, which can differ from the one selected to unfreeze.
             let file = frozen(row)
-            if !entryIsMissing(file) {
-                try requirePrivateFile(file, mode: 0o600, type: S_IFREG)
-                guard let target = try? decode(UUID.self, from: file),
-                      let owner = try? requireSupported(target),
-                      owner.site == row.site, owner.creationId == row.creationId else { throw backupError("invalid") }
+            let current = try freezeStatus(row)
+            if action == "unfreeze", let run {
+                guard let expected = run.representative, current == .frozen(expected) else {
+                    throw BackupFailure.Kind.freezeChanged
+                }
             }
             if action == "freeze" { try writePrivateFile(backupJSON(id), to: file) }
             else { try removeIfPresent(file) }

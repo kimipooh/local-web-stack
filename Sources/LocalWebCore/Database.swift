@@ -182,7 +182,7 @@ struct Database {
 
     private func checkedClient(_ executable: URL, _ arguments: [String], input: String = "",
                                environment: [String: String], timeout: Double, password: String? = nil,
-                               inputFile: URL? = nil, outputFile: URL? = nil) throws -> CommandResult {
+                               inputFile: URL? = nil, outputFile: URL? = nil, cancelled: () -> Bool = { false }) throws -> CommandResult {
         var arguments = arguments
         let parent = optionsDirectory
         let defaults = parent.appending(path: ".connection-options-" + UUID().uuidString + ".cnf")
@@ -195,7 +195,7 @@ struct Database {
         defer { if password != nil { try? removeIfPresent(defaults) } }
         try verifiedDatadir()
         return command(executable, arguments, input: input, environment: environment, timeout: timeout,
-                       inputFile: inputFile, outputFile: outputFile)
+                       inputFile: inputFile, outputFile: outputFile, cancelled: cancelled)
     }
 
     private func connect(as name: String, password: String? = nil, sql: String, timeout: Double = 0.9,
@@ -232,7 +232,19 @@ struct Database {
         try fs.moveItem(at: stage, to: layout.data)
     }
 
-    func prepare(_ sites: [Site]) throws {
+    func connectionSettings(schema: String, password: String) -> String {
+        """
+            <?php
+            return [
+                'socket' => '\(phpString(layout.socket(service).path))',
+                'database' => '\(schema)',
+                'user' => '\(schema)',
+                'password' => '\(password)',
+            ];
+            """
+    }
+
+    func prepare(_ sites: [Site], resolution: ResolutionRun? = nil, credentialAdded: (String, String) -> Void = { _, _ in }) throws {
         try verifiedDatadir()
         let accounts: Accounts
         if fs.fileExists(atPath: layout.account.path) {
@@ -248,7 +260,21 @@ struct Database {
         for site in withDB where updated.sites[site.id] == nil {
             updated.sites[site.id] = randomSecret()
         }
-        try encode(updated, to: layout.account)
+        if let resolution {
+            let id = resolution.record.siteID
+            guard withDB.count == 1, withDB[0].id == id, let password = updated.sites[id],
+                  let schema = withDB[0].database else { throw ResolutionFailureKind.restore }
+            try resolution.planCredentials(connectionSettings(schema: schema, password: password))
+            guard try decodeUniqueRecord(Accounts.self, from: layout.account).sites[id] == accounts.sites[id]
+            else { throw ResolutionFailureKind.restore }
+            if accounts.sites[id] == nil {
+                try writePrivateFile(JSONEncoder().encode(updated), to: layout.account)
+            }
+            try resolution.fault(.accountFile)
+        } else {
+            try encode(updated, to: layout.account)
+        }
+        for (id, password) in updated.sites where accounts.sites[id] == nil { credentialAdded(id, password) }
         try privateMode(layout.account)
         let bootstrap = NSUserName()
         let sql = """
@@ -275,17 +301,36 @@ struct Database {
                 throw LocalWebError(StoredMessage("database.cannot-prepare-database-site", String(describing: site.id)))
             }
             let destination = siteConfig(site.id, layout: layout)
-            try save("""
-                <?php
-                return [
-                    'socket' => '\(phpString(layout.socket(service).path))',
-                    'database' => '\(schema)',
-                    'user' => '\(schema)',
-                    'password' => '\(password)',
-                ];
-                """, to: destination)
+            let content = connectionSettings(schema: schema, password: password)
+            if let resolution {
+                try resolution.fault(.sqlAccount)
+                try resolution.writeConnection(content, to: destination)
+            } else {
+                try save(content, to: destination)
+            }
             try privateMode(destination)
         }
+    }
+
+    // Passive probes must not create even a transient password options file.
+    func observedPing() -> Bool {
+        guard (try? requirePrivateOptionsDirectory()) != nil,
+              let accounts = try? decode(Accounts.self, from: layout.account),
+              matches(accounts.monitor, #"^[0-9a-f]{64}\z"#) else { return false }
+        // Pass the bounded option block through an anonymous pipe, never argv,
+        // the environment or command()'s normal file-backed stdin.
+        do {
+            try verifiedDatadir()
+            let pipe = Pipe()
+            try pipe.fileHandleForWriting.write(contentsOf: Data("[client]\npassword=\(accounts.monitor)\n".utf8))
+            try pipe.fileHandleForWriting.close()
+            var arguments = clientArguments(user: "lw_monitor")
+            arguments[0] = "--defaults-file=/dev/fd/0"
+            let result = command(settings.client, arguments + [
+                "--connect-timeout=1", "--batch", "--skip-column-names", "--execute=SELECT 1;"
+            ], environment: environment, timeout: 0.9, inputPipe: pipe, captureErrors: false)
+            return result.ok && result.text.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+        } catch { return false }
     }
 
     func ping() -> Bool { (try? checkedPing()) == true }
@@ -326,7 +371,8 @@ struct Database {
         return try serverValue(query).split(separator: "\n").map(String.init).sorted()
     }
 
-    func dumpForSave(_ site: Site, to sql: URL, live: Bool, fullBackup: Bool = false) throws {
+    func dumpForSave(_ site: Site, to sql: URL, live: Bool, fullBackup: Bool = false,
+                     cancelled: () -> Bool = { false }) throws {
         try cleanOldConnectionOptions()
         guard let schema = site.database else { throw CreationMismatch() }
         let inventory = try foreignDefinitions(schema)
@@ -342,7 +388,7 @@ struct Database {
             }.joined(separator: ", ")
         }
         do {
-            try dump(site, to: sql, live: live)
+            try dump(site, to: sql, live: live, cancelled: cancelled)
             let after = try foreignDefinitions(schema)
             guard after == inventory else {
                 throw LocalWebError(StoredMessage("database.definitions-changed", describe(after)))
@@ -350,7 +396,8 @@ struct Database {
             guard !inventory.isEmpty else { return }
             guard !inventory.contains(where: { $0.hasSuffix("\tmissing") }) else { throw CreationMismatch() }
             try verifyRestoreCandidate(site, sql: sql, inventory: inventory, recordReservation: fullBackup)
-        } catch where !inventory.isEmpty {
+        } catch is CancellationError { throw CancellationError() }
+        catch where !inventory.isEmpty {
             throw LocalWebError(.localized("database.foreign-definer", [.text(describe(inventory)), StoredMessage(error), .text(schema)]))
         }
     }
@@ -410,7 +457,8 @@ struct Database {
         stopped = true
     }
 
-    func dump(_ site: Site, to destination: URL, live: Bool = false, asAdministrator: Bool = false) throws {
+    func dump(_ site: Site, to destination: URL, live: Bool = false, asAdministrator: Bool = false,
+              cancelled: () -> Bool = { false }) throws {
         let accounts = try decode(Accounts.self, from: layout.account)
         guard let schema = site.database,
               let password = asAdministrator ? accounts.admin : accounts.sites[site.id], try contains(site) else {
@@ -434,9 +482,45 @@ struct Database {
         let selection = (asAdministrator ? ["--databases"] : []) + ["--", schema]
         let result = try checkedClient(utility, clientArguments(user: lockWrites || asAdministrator ? "lw_admin" : schema) + consistency + [
             "--no-tablespaces", "--hex-blob", "--routines", "--triggers", "--events",
-        ] + selection, environment: environment, timeout: 180, password: lockWrites ? accounts.admin : password, outputFile: destination)
+        ] + selection, environment: environment, timeout: 180, password: lockWrites ? accounts.admin : password,
+           outputFile: destination, cancelled: cancelled)
+        if cancelled() { throw CancellationError() }
         guard result.ok else {
             throw LocalWebError(StoredMessage("database.mariadb-dump-failed-exit-code", String(describing: result.code)))
+        }
+    }
+
+    func requireRestoredConnection(_ site: Site) throws {
+        guard let schema = site.database, validDatabase(schema),
+              let password = try decodeUniqueRecord(Accounts.self, from: layout.account).sites[site.id] else {
+            throw StartBlocker.invalidConnection
+        }
+        let result = try connect(as: schema, password: password, sql: "USE `\(schema)`; SELECT CURRENT_USER();")
+        guard result.ok, result.text.trimmingCharacters(in: .whitespacesAndNewlines) == "\(schema)@localhost"
+        else { throw StartBlocker.invalidConnection }
+    }
+
+    // Only the exact account verified in the ownership review will be dropped.
+    static func resolutionObjectGrantCount(_ schema: String, excludingOwner: Bool) -> String {
+        let other = excludingOwner ? " AND NOT (BINARY User = '\(schema)' AND BINARY Host = 'localhost')" : ""
+        return ["tables_priv", "columns_priv", "procs_priv"].map {
+            "(SELECT COUNT(*) FROM mysql.\($0) WHERE Db = '\(schema)'\(other))"
+        }.joined(separator: " + ")
+    }
+
+    // DROP DATABASE does not remove grants. An empty destination must also
+    // be free of grants from an earlier registration, including wildcard rows.
+    func requireResolutionDestination(_ schema: String) throws {
+        guard validDatabase(schema) else { throw StartBlocker.sharedDatabase }
+        do { try requireUnusedSchema(schema) }
+        catch { throw StartBlocker.sharedDatabase }
+        let result = try databaseAdminQuery("""
+            SELECT (SELECT COUNT(*) FROM mysql.db WHERE '\(schema)' LIKE Db) +
+                   \(Self.resolutionObjectGrantCount(schema, excludingOwner: false));
+            """)
+        guard result.ok else { throw StartBlocker.serviceUnavailable }
+        guard result.text.trimmingCharacters(in: .whitespacesAndNewlines) == "0" else {
+            throw StartBlocker.sharedDatabase
         }
     }
 
@@ -491,27 +575,62 @@ struct Database {
         try dropAccount(schema)
     }
 
-    func deleteWithRecovery(_ site: Site, backup: URL?,
+    func accountExists(_ schema: String) throws -> Bool {
+        let result = try connect(as: NSUserName(), sql: "SELECT COUNT(*) FROM mysql.user WHERE User = '\(schema)' AND Host = 'localhost';")
+        let count = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard result.ok, ["0", "1"].contains(count) else { throw LocalWebError(StoredMessage("database.cannot-verify-account-delete")) }
+        return count == "1"
+    }
+
+    // Compare a fresh administrative dump while the caller still owns its recovery copy.
+    func matchesDeletionDump(_ site: Site, backup: URL, in work: URL, verify: () throws -> Void) throws -> Bool {
+        let current = work.appending(path: "compare-\(UUID()).sql")
+        defer { try? removeIfPresent(current) }
+        try dump(site, to: current, live: true, asAdministrator: true)
+        try verify()
+        return try comparableDump(current) == comparableDump(backup)
+    }
+
+    func deletionAccountSQL(_ schema: String) throws -> String? {
+        let account = "'\(schema)'@'localhost'"
+        // Keep the server's authentication and grants in memory until both drops complete.
+        guard try accountExists(schema) else { return nil }
+        let user = try connect(as: NSUserName(), sql: "SHOW CREATE USER \(account);", raw: true)
+        let grants = try connect(as: NSUserName(), sql: "SHOW GRANTS FOR \(account);", raw: true)
+        let create = user.text.trimmingCharacters(in: .newlines).components(separatedBy: "\t").last ?? ""
+        guard user.ok, grants.ok, create.hasPrefix("CREATE USER "), !grants.text.isEmpty,
+              user.text.utf8.count < 262_144, grants.text.utf8.count < 262_144 else {
+            throw LocalWebError(StoredMessage("database.cannot-retrieve-account-settings-before-deletion"))
+        }
+        return ([create] + grants.text.split(separator: "\n").map(String.init)).joined(separator: ";\n") + ";"
+    }
+
+    func verifyLegacyDeletionAccount(_ record: DeletionRecord, schema: String) throws -> Bool {
+        let accounts = try decodeUniqueRecord(Accounts.self, from: layout.account)
+        let password: String
+        if let stored = accounts.sites[record.siteID] {
+            password = stored
+        } else {
+            // The legacy deletion path already removed the site's credential before dropping the DB.
+            // Accept only the exact generated connection pinned by this deletion.
+            let file = record.work(layout).appending(path: "db.php")
+            try requirePrivateFile(file, mode: 0o600, type: S_IFREG)
+            guard let digest = record.connectionHash, try fileDigest(file).sha256 == digest else { return false }
+            let text = try String(contentsOf: file, encoding: .utf8)
+            guard let range = text.range(of: #"'password' => '[0-9a-f]{64}'"#, options: .regularExpression) else { return false }
+            password = String(text[range].dropLast().suffix(64))
+            let expected = connectionSettings(schema: schema, password: password)
+            guard SiteBackupArchive.digest(Data(expected.utf8)) == digest else { return false }
+        }
+        // The schema may already be gone. Do not issue USE or re-create credentials.
+        let login = try connect(as: schema, password: password, sql: "SELECT CURRENT_USER();")
+        return login.ok && login.text.trimmingCharacters(in: .whitespacesAndNewlines) == "\(schema)@localhost"
+    }
+
+    func deleteWithRecovery(_ site: Site, backup: URL?, beforeRecovery: () throws -> Void = {},
                             perform: (DeletionStep, () throws -> Void) throws -> Void) throws {
         guard let schema = site.database else { return }
-        let account = "'\(schema)'@'localhost'"
-        func accountExists() throws -> Bool {
-            let result = try connect(as: NSUserName(), sql: "SELECT COUNT(*) FROM mysql.user WHERE User = '\(schema)' AND Host = 'localhost';")
-            let count = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard result.ok, ["0", "1"].contains(count) else { throw LocalWebError(StoredMessage("database.cannot-verify-account-delete")) }
-            return count == "1"
-        }
-        // Keep the server's authentication and grants in memory until both drops complete.
-        var accountSQL: String?
-        if try accountExists() {
-            let user = try connect(as: NSUserName(), sql: "SHOW CREATE USER \(account);", raw: true)
-            let grants = try connect(as: NSUserName(), sql: "SHOW GRANTS FOR \(account);", raw: true)
-            let create = user.text.trimmingCharacters(in: .newlines).components(separatedBy: "\t").last ?? ""
-            guard user.ok, grants.ok, create.hasPrefix("CREATE USER "), !grants.text.isEmpty else {
-                throw LocalWebError(StoredMessage("database.cannot-retrieve-account-settings-before-deletion"))
-            }
-            accountSQL = ([create] + grants.text.split(separator: "\n").map(String.init)).joined(separator: ";\n") + ";"
-        }
+        let accountSQL = try deletionAccountSQL(schema)
         var accountAttempted = false
         var databaseDropped = false
         do {
@@ -533,10 +652,11 @@ struct Database {
             #endif
             // A newly observed owner also rules out restoring the old dump into that schema.
             if error is CreationMismatch || error is DeletionFolderConflict { throw error }
+            try beforeRecovery()
             var pending: [String] = []
             if accountAttempted, let accountSQL {
                 do {
-                    if try !accountExists(), try !connect(as: NSUserName(), sql: accountSQL, timeout: 30).ok {
+                    if try !accountExists(schema), try !connect(as: NSUserName(), sql: accountSQL, timeout: 30).ok {
                         pending.append(coreText("database.restore-account-privileges"))
                     }
                 } catch { pending.append(coreText("database.check-restore-account-state")) }
@@ -567,12 +687,84 @@ struct Database {
         }
     }
 
-    func forgetCredentials(for id: String) throws {
+    func forgetCredentials(for id: String, matching expected: String? = nil) throws {
         guard !entryIsMissing(layout.account) else { return }
         var accounts = try decode(Accounts.self, from: layout.account)
-        guard accounts.sites.removeValue(forKey: id) != nil else { return }
+        guard let password = accounts.sites[id] else { return }
+        if let expected, password != expected { throw CreationMismatch() }
+        accounts.sites.removeValue(forKey: id)
         try encode(accounts, to: layout.account)
         try privateMode(layout.account)
+    }
+
+    struct ImportClaim {
+        var schemaCreated = false
+        var userCreated = false
+        var folder: FolderIdentity?
+        var password: String?
+        var accountDigest: String?
+    }
+
+    private func importFolder(_ schema: String) -> URL {
+        dataDirectory.appending(path: schema.replacingOccurrences(of: "-", with: "@002d"))
+    }
+
+    func checkImportAccount(_ schema: String, claim: ImportClaim) throws {
+        guard let password = claim.password, let expected = claim.accountDigest else { throw ImportReviewChanged() }
+        let login = try connect(as: schema, password: password, sql: "SELECT CURRENT_USER();")
+        guard login.ok, login.text.trimmingCharacters(in: .whitespacesAndNewlines) == "\(schema)@localhost",
+              let sql = try deletionAccountSQL(schema), SiteBackupArchive.digest(Data(sql.utf8)) == expected
+        else { throw ImportReviewChanged() }
+    }
+
+    func checkImportDatabase(_ schema: String, claim: ImportClaim, collation: String) throws {
+        if claim.userCreated {
+            try checkImportAccount(schema, claim: claim)
+        } else {
+            // CREATE USER failed. Only the original, still empty schema is ours.
+            let empty = try serverValue("""
+                SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='\(schema)'
+                  AND DEFAULT_COLLATION_NAME='\(collation)'
+                  AND NOT EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA='\(schema)')
+                  AND NOT EXISTS (SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA='\(schema)')
+                  AND NOT EXISTS (SELECT 1 FROM information_schema.EVENTS WHERE EVENT_SCHEMA='\(schema)')
+                """)
+            guard empty == "1" else { throw ImportReviewChanged() }
+        }
+        guard try FolderIdentity(importFolder(schema)) == claim.folder else { throw ImportReviewChanged() }
+    }
+
+    // Claim each resource separately. Failure of CREATE grants no authority
+    // to change credentials or to remove the pre-existing resource.
+    func createImportDatabase(_ site: Site, collation: String, claim: inout ImportClaim,
+                              addedPassword: inout String?) throws {
+        guard let schema = site.database, validDatabase(schema), matches(collation, #"^[a-zA-Z0-9_]+\z"#) else {
+            throw ImportReviewChanged()
+        }
+        let conflict = LocalWebError(StoredMessage("database.local-database-or-account-same-name-already", schema))
+        guard try databaseAdminQuery("CREATE DATABASE `\(schema)` COLLATE \(collation);").ok else { throw conflict }
+        claim.schemaCreated = true
+        claim.folder = try FolderIdentity(importFolder(schema))
+        let password = randomSecret()
+        let user = "'\(schema)'@'localhost'"
+        guard try databaseAdminQuery("CREATE USER \(user) IDENTIFIED BY '\(password)';").ok else { throw conflict }
+        claim.userCreated = true
+        claim.password = password
+        let grantName = schema.replacingOccurrences(of: "_", with: "\\_")
+        guard try databaseAdminQuery("GRANT ALL PRIVILEGES ON `\(grantName)`.* TO \(user);").ok else {
+            throw LocalWebError(StoredMessage("database.cannot-prepare-database-site", site.id))
+        }
+        guard let sql = try deletionAccountSQL(schema) else { throw ImportReviewChanged() }
+        claim.accountDigest = SiteBackupArchive.digest(Data(sql.utf8))
+        var accounts = try decodeUniqueRecord(Accounts.self, from: layout.account)
+        guard accounts.sites[site.id] == nil,
+              ([accounts.admin, accounts.monitor] + accounts.sites.values).allSatisfy({ matches($0, #"^[0-9a-f]{64}\z"#) })
+        else { throw ImportReviewChanged() }
+        accounts.sites[site.id] = password
+        try writePrivateFile(backupJSON(accounts), to: layout.account)
+        addedPassword = password
+        let content = connectionSettings(schema: schema, password: password)
+        try writePrivateFile(Data(content.utf8), to: siteConfig(site.id, layout: layout), exclusive: true)
     }
 
     func replace(_ site: Site, sql: URL, collation: String?, mysql80Defaults: Bool = false) throws {
@@ -585,6 +777,18 @@ struct Database {
                             sql: "DROP DATABASE IF EXISTS `\(schema)`; CREATE DATABASE `\(schema)`\(clause);",
                             timeout: 30)
         guard setup.ok else { throw LocalWebError(StoredMessage("database.cannot-create-database-restore")) }
+        try loadSQL(schema: schema, password: password, sql: sql, mysql80Defaults: mysql80Defaults)
+    }
+
+    // Match only the structured diagnostic from loadSQL, never server text or startup errors.
+    static func isRestorePrivilegeError(_ error: Error) -> Bool {
+        guard let failure = error as? LocalWebError,
+              case .localized("database.sql-restore-failed", let parts) = failure.message,
+              case .text(let line)? = parts.first else { return false }
+        return matches(line, #"^ERROR (1044|1142|1143|1227|1370|1419|1449) \([A-Z0-9]+\)( at line [0-9]+)?\z"#)
+    }
+
+    func loadSQL(schema: String, password: String, sql: URL, mysql80Defaults: Bool = false) throws {
         let migration = mysql80Defaults
             ? ["--init-command=SET SESSION character_set_collations = 'utf8mb3=utf8mb3_general_ci'"]
             : []

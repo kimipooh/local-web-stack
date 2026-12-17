@@ -41,7 +41,7 @@ Place the existing site under `htdocs/` in the data folder. Register it with a P
 
 ## Check and update WordPress
 
-On the original Mac, click **Stop and Save Database** under **Start and Stop** or quit normally and check the save result. A DB that matches a saved generation does not create a new generation. If the save result says the site was not saved to shared storage, check the local backup path. Confirm synchronization on both Macs in your sync app, then select the site and use its named **Start** button on the next Mac. When the conditions are met, it backs up the local DB and starts from the latest shared generation. If the history has branched, selecting or starting the affected site opens its generation chooser when the history is ready for review. See [Back up and share across Macs](data-and-sync.md#back-up-and-share-across-macs).
+On the original Mac, click **Stop and Save Database** under **Start and Stop** or quit normally and check the save result. If the database matches a verifiable saved generation, no new generation is created unless the save needs to record a branch choice. If the save result says the site was not saved to shared storage, check the local backup path. Confirm synchronization on both Macs in your sync app, then select the site and use its named **Start** button on the next Mac. When the conditions are met, it backs up the local DB and starts from the latest shared generation. If the history has branched, selecting or starting the affected site opens its generation chooser when the history is ready for review. See [Back up and share across Macs](data-and-sync.md#back-up-and-share-across-macs).
 
 After importing from MAMP or registering an existing WordPress site, start the site and check the versions of WordPress core, plugins, and themes and update them. Sign in at `/wp-admin/` as an administrator and open **Dashboard → Updates**. Check individual versions under **Plugins** and **Appearance → Themes**. For multisite, open **Updates** in **Network Admin**.
 
@@ -70,3 +70,7 @@ To use WP-CLI, start the site and run Homebrew’s `wp` with the selected PHP se
 ## Delete WordPress
 
 Follow the [site deletion procedure](sites.md#delete-a-site). The folder stays by default. To move an eligible folder to the Trash, select **Also move the WordPress folder to the Trash** and check the absolute path. Existing folders can also qualify. Creating WordPress again requires an empty folder.
+
+Keep the pre-delete full backup to preserve WordPress, themes, plugins, uploads, configuration and the managed database. A database dump alone cannot recover uploads. Restrict access to the unencrypted full backup because it can contain keys from `wp-config.php`.
+
+To [restore as another site](backup.md#bring-back-a-deleted-site-or-restore-a-separate-copy), check the destination URL. Single-site URL changes use WP-CLI, which handles serialized data. A multisite backup restores the whole network only. Even with a new site ID, the original localhost port and path must be available. A retained folder can block that path. Check the folder before proceeding. [If the app quits unexpectedly while creating a copy](backup.md#if-the-app-quits-unexpectedly-while-creating-a-copy)

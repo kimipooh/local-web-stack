@@ -4,6 +4,46 @@ import XCTest
 @testable import localweb
 
 final class LocalizationTests: XCTestCase {
+    func testStartBlockerKeysInBothLanguagesHaveNoArguments() throws {
+        let cases: [StartBlocker] = [
+            .busy, .interruptedResolution, .interruptedFullRestore, .interruptedRestore,
+            .interruptedDeletion, .registrationChanged, .unreadableState, .missingLocalID,
+            .missingSharedID, .legacyRegistration, .sameCreation, .unverifiedIdentity,
+            .unknownOrigin, .databaseMismatch, .invalidConnection, .sharedDatabase,
+            .invalidPending, .pendingDump, .syncIncomplete, .missingDump,
+            .missingManifest, .incompleteGeneration, .invalidManifest, .corruptDump,
+            .invalidHistory, .foreignGeneration, .noHead, .multipleHeads,
+            .missingApplied, .differentCreations(local: UUID(), shared: UUID()), .unsaved, .pendingWhilePublished,
+            .branchChoice, .saveFailure, .unknownSaveState, .published,
+            .adminWrites, .unregisteredDatadir, .serviceUnavailable, .planChanged,
+        ]
+        let named: [StartBlocker] = [.unrecognizedRegistration("legacy-row"), .sharedFolder("legacy-row")]
+        let expected = Set((cases + named).flatMap { [$0.key + ".label", $0.key + ".guidance"] })
+        XCTAssertEqual(expected.count, (cases.count + named.count) * 2)
+        for language in ["ja", "en"] {
+            let bundle = try XCTUnwrap(Localization.resourceBundle(in: Localization.bundle, language: language))
+            let file = try XCTUnwrap(bundle.url(forResource: "Localizable", withExtension: "strings"))
+            let table = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: file),
+                                                                             format: nil) as? [String: String])
+            XCTAssertEqual(Set(table.keys.filter { $0.hasPrefix("startBlocker.") }), expected)
+            Localization.$languageOverride.withValue(language) {
+                for reason in named {
+                    XCTAssertEqual(reason.label, table[reason.key + ".label"])
+                    XCTAssertTrue(reason.guidance.contains("legacy-row"))
+                    XCTAssertFalse(reason.guidance.contains("%"))
+                }
+                for reason in cases {
+                    XCTAssertEqual(reason.label, table[reason.key + ".label"])
+                    XCTAssertEqual(reason.guidance, table[reason.key + ".guidance"])
+                    for text in [reason.label, reason.guidance] {
+                        XCTAssertFalse(text.isEmpty)
+                        XCTAssertFalse(text.contains("%"))
+                    }
+                }
+            }
+        }
+    }
+
     func testLanguagePreferenceAndFallback() {
         XCTAssertEqual(Localization.selectLanguage(["fr-CA", "ja-JP", "en-US"]), "ja")
         XCTAssertEqual(Localization.selectLanguage(["en-GB", "ja"]), "en")
@@ -76,6 +116,26 @@ final class LocalizationTests: XCTestCase {
         }
     }
 
+    func testLegacySyncStatusBytesInBothLanguages() throws {
+        let fixture = try makeStatusFixture()
+        defer { try? removeIfPresent(fixture.root) }
+        let stack = fixture.stack
+        let settings = try stack.settings()
+        try encode([Site(id: "demo", name: "Demo", path: "demo", kind: .php, database: "lw_demo",
+                         php: "8.3", creationId: UUID())], to: settings.sites)
+        try Data(#"{"sites":[],"errors":{"demo":"未保存（旧エラー）"}}"#.utf8).write(to: stack.publicationFile)
+        // CLI prints one complete line per site, including the final LF.
+        let expected = [
+            "ja": "demo  ローカル世代: なし  共有先頭: なし  未保存の変更なし  未保存（旧エラー）\n",
+            "en": "demo  Local generation: None  Shared heads: None  No unsaved changes  Unsaved (旧エラー)\n",
+        ]
+        for (language, output) in expected {
+            let lines = try Localization.$languageOverride.withValue(language) { try stack.syncStatus() }
+            XCTAssertEqual(Data(lines.map { $0 + "\n" }.joined().utf8), Data(output.utf8))
+            XCTAssertNil(try stack.publicationState().saveFailed("demo"))
+        }
+    }
+
     func testLegacyAndUntranslatedErrorRecords() throws {
         let fixture = try makeStatusFixture()
         defer { try? removeIfPresent(fixture.root) }
@@ -83,14 +143,17 @@ final class LocalizationTests: XCTestCase {
         try Data(#"{"sites":[],"errors":{"demo":"未保存（旧エラー）","other":"既存エラー"}}"#.utf8).write(to: stack.publicationFile)
         var state = try stack.publicationState()
         try Localization.$languageOverride.withValue("en") {
-            XCTAssertEqual(try stack.dashboard()?.sites.first?.saveFailure, "Unsaved (旧エラー)")
+            XCTAssertNil(try stack.dashboard()?.sites.first?.saveFailure)
+            XCTAssertNil(state.saveFailed("demo"))
+            XCTAssertEqual(state.statusText("demo"), "Unsaved (旧エラー)")
+            XCTAssertEqual(state.recordedError(for: "demo")?.display, "未保存（旧エラー）")
             XCTAssertEqual(state.recordedError(for: "other")?.display, "既存エラー")
         }
         state.setError(.text("external command output"), for: "demo")
         try encode(state, to: stack.publicationFile)
         let updated = try stack.publicationState()
         XCTAssertEqual(updated.recordedError(for: "demo")?.display, "external command output")
-        XCTAssertNil(updated.recordedError(for: "demo")?.saveFailure)
+        XCTAssertEqual(updated.saveFailed("demo"), false)
     }
 
     @MainActor

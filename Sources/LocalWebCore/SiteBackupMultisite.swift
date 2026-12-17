@@ -26,6 +26,7 @@ struct BackupMultisite: Codable, Equatable {
 
 struct BackupWordPressConfiguration {
     let source: MAMPWordPressSite
+    let definitions: [String: String]
     let mode: BackupMultisite.Mode?
     let domain: String
     let path: String
@@ -109,6 +110,6 @@ extension LocalStack {
             guard site.multisiteDomain == nil, networkKeys.isEmpty,
                   (definitions["MULTISITE"] ?? "false").lowercased() == "false" else { throw backupError("network-config", "wp-config.php") }
         }
-        return BackupWordPressConfiguration(source: config.site, mode: mode, domain: domain, path: path)
+        return BackupWordPressConfiguration(source: config.site, definitions: definitions, mode: mode, domain: domain, path: path)
     }
 }

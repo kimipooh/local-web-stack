@@ -8,6 +8,11 @@ let quitLog = Logger(subsystem: "org.localwebstack.app", category: "quit")
 @MainActor
 final class DashboardModel: ObservableObject {
     let stack: LocalStack
+    var reviewRecreation: @Sendable (LocalStack, String, Bool) throws -> ReviewedRecreation = {
+        try ReviewedRecreation(stack: $0, review: $0.reviewRecreation(id: $1, retryingSave: $2))
+    }
+    @Published var resolutionRecords: [UnresolvedResolution] = []
+    @Published var resolutionRecordError: String?
     private let environmentPreferences: LocalEnvironmentPreferences?
     let environmentOverride: Bool
     @Published private(set) var environmentWarning: String?
@@ -97,11 +102,15 @@ final class DashboardModel: ObservableObject {
     private var databaseObservationOnActivation = false
     private var databaseObservationAfterOperation = false
     private var adminWebObservation: (target: DatabaseAdminTargetIdentity?, date: Date)?
+    var manualDatabaseOperation: Bool {
+        databaseAdminWorking || (databaseAdminChecking && !automaticDatabaseCheck)
+    }
+
     var databaseAdminInteractionLocked: Bool {
-        busy || quitState != .idle || databaseAdminWorking || (databaseAdminChecking && !automaticDatabaseCheck)
+        busy || recoveryBlocked || panel == .backup || manualDatabaseOperation
     }
     var databaseAdminUnavailable: Bool {
-        databaseAdminWorking || (databaseAdminChecking && databasePanelChecking) || quitState != .idle
+        recoveryBlocked || databaseAdminWorking || (databaseAdminChecking && databasePanelChecking) || quitState != .idle
     }
 
     var databaseAdminState: ServiceState? {
@@ -195,8 +204,14 @@ final class DashboardModel: ObservableObject {
     @Published private(set) var checkingSoftware = false
     @Published var showingHelp = false
     @Published var panel: Panel?
+    @Published var backup = BackupWorkspace()
+    @Published var recoveries: [FullRestoreRecovery] = []
+    @Published var recoveryError: BackupFailure?
+    @Published var backupPicker: UUID?
+    private var quitReviewShown = false
+    private var recoveryObservation: Task<Void, Never>?
     @Published var restore: GenerationSummary?
-    var choosingSharedRoot = false
+    @Published var choosingSharedRoot = false
     @Published private(set) var operation: String?
     @Published private(set) var savingSite: String?
     @Published private(set) var failedSaves: Set<String> = []
@@ -226,6 +241,8 @@ final class DashboardModel: ObservableObject {
     @Published var resumeReview: ResumeDeletionPlan?
     @Published var archiveReview: LocalArchivePlan?
     @Published var deleteReview: DeleteReview?
+    @Published var deletion = DeletionDraft()
+    var selectedVault: URL?
     @Published var connectionInfo: ConnectionInfo?
     @Published private(set) var mampImportStage: MAMPSiteImportStage?
     @Published private(set) var mampImportResult: MAMPSiteImportResult?
@@ -264,7 +281,7 @@ final class DashboardModel: ObservableObject {
     }
 
     func selectLaunchMethod(_ mode: StackMode) {
-        guard requestedMode != mode else { return }
+        guard !backupRunning, requestedMode != mode else { return }
         requestedMode = mode
         launchChoice.mode = mode
         saveLaunchChoice()
@@ -285,7 +302,7 @@ final class DashboardModel: ObservableObject {
     private let readStatus: (@Sendable (LocalStack) async throws -> StackStatus)?
 
     enum Panel: String, Identifiable {
-        case settings, databaseAdminSettings, diagnostics, createSite, importMAMP
+        case settings, databaseAdminSettings, diagnostics, createSite, importMAMP, backup
         var id: Self { self }
     }
 
@@ -306,7 +323,7 @@ final class DashboardModel: ObservableObject {
         let backup: URL
     }
 
-    struct DeleteReview: Identifiable {
+    struct DeleteReview: Identifiable, Sendable {
         let keepFolder: SiteDeletionPlan
         let trashFolder: SiteDeletionPlan?
         var id: String { keepFolder.id }
@@ -382,7 +399,7 @@ final class DashboardModel: ObservableObject {
 
     private func openSettings(panel destination: Panel) {
         guard !busy, panel == nil, !showingHelp, !choosingSharedRoot, restore == nil, alertText == nil,
-              adoptionReview == nil, resumeReview == nil, archiveReview == nil, deleteReview == nil,
+              adoptionReview == nil, resumeReview == nil, archiveReview == nil, !deletionPresented,
               connectionInfo == nil, log == nil, branchRequest == nil else { return }
         retention = nil
         panel = destination
@@ -413,8 +430,9 @@ final class DashboardModel: ObservableObject {
         while !Task.isCancelled {
             do { try await Task.sleep(for: .milliseconds(400)) }
             catch { return }
-            if busy || databaseAdminWorking { await refreshServiceProgress() }
+            if (busy || databaseAdminWorking) && !backupRunning { await refreshServiceProgress() }
             if ContinuousClock.now >= nextCheck {
+                observeRestoreChanges()
                 if configuration != nil { checkStatus() }
                 nextCheck = ContinuousClock.now + .seconds(10)
             }
@@ -422,7 +440,7 @@ final class DashboardModel: ObservableObject {
     }
 
     func reloadSites() {
-        update(appText("dashboardModel.reloading-sites")) { _, _ in }
+        update(appText("dashboardModel.reloading-sites"), immediateRefresh: true, recheckHtaccess: true) { _, _ in }
     }
 
     func reloadPHP() {
@@ -433,14 +451,16 @@ final class DashboardModel: ObservableObject {
         }
     }
 
-    func setSharedRoot(_ url: URL) {
-        update(appText("dashboardModel.setting-data-folder")) { stack, model in
-            try await Self.background(stack) { try $0.initialize(sharedRoot: url) }
+    func setSharedRoot(_ url: URL, continuing entry: BackupEntry? = nil) {
+        guard !recoveryBlocked else { return }
+        update(appText("dashboardModel.setting-data-folder"), continuing: entry) { stack, model in
+            try await Self.background(stack) { try $0.initialize(sharedRoot: url, fromDashboard: true) }
             model.serviceVersions = await Task.detached { stack.serviceVersions() }.value
         }
     }
 
     func scheduleEnvironment(_ folder: URL) {
+        guard !recoveryBlocked else { return }
         guard let environmentPreferences, !environmentOverride else { return }
         update(appText("environment.saving"), environmentSwitch: true) { stack, model in
             model.pendingEnvironmentChoice = try await Self.background(stack) {
@@ -452,6 +472,7 @@ final class DashboardModel: ObservableObject {
     }
 
     func cancelEnvironmentSwitch() {
+        guard !recoveryBlocked else { return }
         guard let environmentPreferences, let pendingEnvironmentChoice, !environmentOverride else { return }
         update(appText("environment.cancelling"), environmentSwitch: true) { stack, model in
             let result = try await Self.background(stack) {
@@ -502,11 +523,13 @@ final class DashboardModel: ObservableObject {
     }
 
     func setPorts(site: UInt16, health: UInt16) {
-        execute(appText("dashboardModel.setting-ports")) { try $0.setPorts(site: site, health: health) }
+        guard !recoveryBlocked else { return }
+        execute(appText("dashboardModel.setting-ports")) { try $0.setPorts(site: site, health: health, fromDashboard: true) }
     }
 
     func createSite(id: String, name: String?, path: String?, kind: SiteKind, php: String?,
                     database: Bool, existingFolder: Bool, wordpress: WordPressSetup?) {
+        guard !blocksSite(id) else { return }
         update(appText("dashboardModel.creating-site"), selectOnSuccess: { _ in id }) { stack, model in
             try await Self.background(stack) {
                 try $0.createSite(id: id, path: path, kind: kind, php: php, database: database,
@@ -525,7 +548,7 @@ final class DashboardModel: ObservableObject {
 
     func importMAMPSite(folder: URL, id: String, name: String?, php: String?,
                         perform: (@Sendable (LocalStack, (MAMPSiteImportStage) -> Void) throws -> MAMPSiteImportResult)? = nil) {
-        guard !busy else { return }
+        guard !busy, !blocksSite(id) else { return }
         resetMAMPImport()
         mampImportStage = .preflight
         update(MAMPSiteImportStage.preflight.label,
@@ -554,35 +577,145 @@ final class DashboardModel: ObservableObject {
     }
 
     func reviewDeletion(_ id: String) {
-        update(appText("dashboardModel.reviewing-deletion-plan")) { stack, model in
-            model.deleteReview = try await Self.background(stack) {
-                let keep = try $0.siteDeletionPlan(id: id)
-                return DeleteReview(keepFolder: keep, trashFolder: keep.selectingFolderForTrash())
+        let retry = resumeReview?.id == id && resumeReview?.mayReviewAgain == true
+        if retry {
+            guard !busy, !blocksSite(id) else { return }
+            resumeReview = nil
+        }
+        guard canOpenBackup, retry || canManageSite(id) else { return }
+        deletion = DeletionDraft(enabled: !retry, location: selectedVault)
+        refreshDeletion(id)
+    }
+
+    func changeDeletion(_ change: (inout DeletionDraft) -> Void) {
+        guard !busy, backupPicker == nil, let review = deleteReview, !deletion.interrupted, !deletion.targetChanged else { return }
+        let previous = deletion.location
+        change(&deletion)
+        if previous != deletion.location {
+            deletion.approved = false
+            deletion.folder = nil
+            deletion.shared = false
+        }
+        refreshDeletion(review.id)
+    }
+
+    func stopForDeletion() {
+        guard !busy, !recoveryBlocked, !deletion.targetChanged, let review = deleteReview,
+              review.keepFolder.blocked != nil || deletion.requiresStop else { return }
+        refreshDeletion(review.id, stopping: true)
+    }
+
+    private func refreshDeletion(_ id: String, stopping: Bool = false) {
+        deletion.invalidate()
+        let label = stopping ? "dashboardModel.stopping-and-saving" : "dashboardModel.reviewing-deletion-plan"
+        update(appText(label), observeDatabaseAfter: stopping, immediateRefresh: true) { stack, model in
+            do {
+                let opened = model.deleteReview?.keepFolder
+                if stopping {
+                    let current = try await Self.background(stack) { try $0.siteDeletionPlan(id: id) }
+                    guard let opened, current.sameDeletionTarget(as: opened, afterStop: false) else {
+                        model.deletion.rejectTarget()
+                        return
+                    }
+                    try await model.stopAndSave()
+                    if model.messageNeedsAttention { model.deletion.error = model.message }
+                }
+                let keep = try await Self.background(stack) { try $0.siteDeletionPlan(id: id) }
+                guard model.quitState == .idle else { return }
+                if let opened, !keep.sameDeletionTarget(as: opened, afterStop: stopping) {
+                    model.deletion.rejectTarget()
+                    return
+                }
+                let review = DeleteReview(keepFolder: keep, trashFolder: keep.selectingFolderForTrash())
+                model.deleteReview = review
+                if review.trashFolder == nil { model.deletion.trash = false }
+                let plan = (model.deletion.trash ? review.trashFolder : nil) ?? keep
+                guard model.deletion.enabled else { return }
+                let location = model.deletion.location
+                let output = model.deletion.output
+                let destination = try await Self.background(stack) { try $0.backupVaultDestination(location) }
+                model.deletion.folder = destination.folder
+                model.deletion.shared = destination.shared
+                model.selectedVault = location
+                guard !destination.shared || model.deletion.approved else { return }
+                let selection = BackupVaultSelection(location: destination.folder, allowShared: destination.shared)
+                model.deletion.reviewed = try await Self.background(stack) {
+                    try $0.reviewPreDelete(plan, vault: selection, output: output)
+                }
+            } catch let failure as PreDeleteFailure {
+                model.deletion.failed(failure)
+            } catch {
+                guard let original = model.deleteReview?.keepFolder else { throw error }
+                let changed: Bool
+                do {
+                    let current = try await Self.background(stack) { try $0.siteDeletionPlan(id: id) }
+                    changed = current != original
+                } catch {
+                    changed = original.registrationMissing(error)
+                }
+                if changed {
+                    model.deletion.rejectTarget()
+                } else {
+                    model.deletion.error = await model.safeError(error)
+                }
             }
         }
     }
 
     func deleteSite(_ review: DeleteReview, trashFolder: Bool) {
-        guard !busy else { return }
-        let plan = trashFolder ? review.trashFolder : review.keepFolder
-        guard let plan, plan.blocked == nil else { return }
-        deleteReview = nil
-        update(appText("dashboardModel.deleting-site")) { stack, model in
-            let notice = try await Self.background(stack) {
-                try $0.deleteSite(id: plan.id, deleteFolder: trashFolder, confirmedPlan: plan)
+        guard !busy, backupPicker == nil, deletion.trash == trashFolder,
+              let plan = trashFolder ? review.trashFolder : review.keepFolder,
+              deleteReview?.keepFolder == review.keepFolder,
+              !blocksSite(plan.id), deletion.permits(plan) else { return }
+        let protected = deletion.enabled
+        let checked = deletion.reviewed
+        update(appText("dashboardModel.deleting-site"), immediateRefresh: true) { stack, model in
+            let notice: String?
+            if protected {
+                guard let checked else { return }
+                model.backup = BackupWorkspace()
+                model.backup.operationID = UUID()
+                model.backup.target = plan.id
+                model.deletion.attempted = true
+                model.deletion.approved = false
+                model.deletion.reviewed = nil
+                defer { model.backup.operationID = nil; model.backup.progress = nil }
+                let result = await model.backupWorker { stack, context in
+                    Result { () throws(PreDeleteFailure) in try stack.deleteSiteWithBackup(checked, context: context) }
+                }
+                switch result {
+                case .success(let value):
+                    if model.quitState == .idle { model.deletion.result = value }
+                    notice = value.notice
+                case .failure(let failure):
+                    model.deletion.failed(failure)
+                    return
+                }
+            } else {
+                do {
+                    notice = try await Self.background(stack) {
+                        try $0.deleteSite(id: plan.id, deleteFolder: trashFolder, confirmedPlan: plan)
+                    }
+                } catch {
+                    model.deletion.error = await model.safeError(error)
+                    return
+                }
             }
+            model.deleteReview = nil
             model.failedSaves.remove(plan.id)
-            model.message = appText("dashboardModel.deleted-site", String(describing: plan.id)) + (notice.map { appText("dashboard.deletion.notice", String(describing: $0)) } ?? "")
+            model.message = appText("dashboardModel.deleted-site", plan.id) + (notice.map { appText("dashboard.deletion.notice", $0) } ?? "")
         }
     }
 
     func reviewArchive(_ id: String) {
+        guard !blocksSite(id) else { return }
         update(appText("dashboardModel.reviewing-data-archive")) { stack, model in
             model.archiveReview = try await Self.background(stack) { try $0.localArchivePlan(id: id) }
         }
     }
 
     func archive(_ plan: LocalArchivePlan) {
+        guard !blocksSite(plan.id) else { return }
         archiveReview = nil
         update(appText("dashboardModel.archiving-local-data")) { stack, model in
             let backup = try await Self.background(stack) { try $0.archiveLocalData(id: plan.id, confirmedPlan: plan) }
@@ -591,40 +724,53 @@ final class DashboardModel: ObservableObject {
     }
 
     func reviewAdoption(_ id: String) {
+        guard !blocksSite(id) else { return }
         update(appText("dashboardModel.reviewing-data-adopt")) { stack, model in
             model.adoptionReview = try await Self.background(stack) { try $0.localAdoptionPlan(id: id) }
         }
     }
 
     func adopt(_ plan: LocalAdoptionPlan) {
+        guard !blocksSite(plan.id) else { return }
         adoptionReview = nil
         guard let token = plan.token else { return }
         execute(appText("dashboardModel.adopting-local-data")) { try $0.adoptLocalData(id: plan.id, planToken: token) }
     }
 
     func resumeRestore(_ id: String) {
+        guard !blocksSite(id) else { return }
         execute(appText("dashboardModel.resuming-interrupted-restore")) { try $0.resumeRestore(id: id) }
     }
 
     func reviewResume(_ id: String) {
+        guard !blocksSite(id) else { return }
         update(appText("dashboardModel.checking-deletion-record")) { stack, model in
             model.resumeReview = try await Self.background(stack) { try $0.resumeDeletionPlan(id: id) }
         }
     }
 
     func resumeDeletion(_ plan: ResumeDeletionPlan) {
+        guard !blocksSite(plan.id) else { return }
         resumeReview = nil
         guard let token = plan.token else { return }
-        execute(appText("dashboardModel.finishing-interrupted-deletion")) { try $0.resumeDeletion(id: plan.id, planToken: token) }
+        update(appText("dashboardModel.finishing-interrupted-deletion")) { stack, model in
+            let notice = try await Self.background(stack) { try $0.resumeDeletionWithNotice(id: plan.id, planToken: token) }
+            if let notice { model.message = notice }
+            if let backup = plan.fullBackup, model.quitState == .idle {
+                model.deletion = DeletionDraft(resumed: backup)
+            }
+        }
     }
 
     func discardDeletionRecord(_ plan: ResumeDeletionPlan) {
+        guard !blocksSite(plan.id) else { return }
         resumeReview = nil
         guard let token = plan.token else { return }
         execute(appText("dashboardModel.discarding-deletion-record")) { try $0.discardDeletionRecord(id: plan.id, planToken: token) }
     }
 
     func showConnection(_ id: String) {
+        guard !blocksSite(id) else { return }
         update(appText("dashboardModel.loading-connection-details")) { stack, model in
             let connection = try await Self.background(stack) { try $0.siteDatabaseConnection(id: id) }
             model.connectionInfo = ConnectionInfo(id: id, connection: connection)
@@ -632,7 +778,9 @@ final class DashboardModel: ObservableObject {
     }
 
     func start(_ id: String) {
+        guard !busy, !blocksSite(id) else { return }
         let site = configuration?.sites.first { $0.id == id }
+        if let site, !canStart(site) { return }
         if let site, needsBranchAdoption(site) {
             openBranchDialog(id, startAfterAdoption: true)
             return
@@ -650,6 +798,7 @@ final class DashboardModel: ObservableObject {
     }
 
     func startHtdocs(php: String?) {
+        guard !recoveryBlocked else { return }
         update(appText("dashboardModel.starting-htdocs"), observeDatabaseAfter: true) { stack, model in
             model.message = try await Self.background(stack) { try $0.startHtdocs(php: php) }
             model.requestedMode = php == nil ? .apache : .apachePHP
@@ -658,22 +807,29 @@ final class DashboardModel: ObservableObject {
     }
 
     func stop() {
+        guard !recoveryBlocked else { return }
         let progress = stopSavesDatabase ? "dashboardModel.stopping-and-saving" : "dashboardModel.stopping-services"
         update(appText(progress), observeDatabaseAfter: true) { stack, model in
-            model.message = nil
-            let failedSites = model.failedSaves
-            let report = try await Self.background(stack) { try $0.stopAndSave(retrying: failedSites) }
-            model.message = report.text
-            model.messageNeedsAttention = report.requiresAttention
-            model.failedSaves.removeAll()
+            try await model.stopAndSave()
         }
     }
 
+    private func stopAndSave() async throws {
+        message = nil
+        let failedSites = failedSaves
+        let report = try await Self.background(stack) { try $0.stopAndSave(retrying: failedSites) }
+        message = report.text
+        messageNeedsAttention = report.requiresAttention
+        failedSaves.removeAll()
+    }
+
     func changePHP(_ id: String, to series: String) {
+        guard !blocksSite(id) else { return }
         execute(appText("dashboardModel.switching-php")) { try $0.setPHP(site: id, series: series) }
     }
 
     func save(_ id: String) {
+        guard !blocksSite(id) else { return }
         let savesDatabase = configuration?.sites.first { $0.id == id }?.usesDatabase ?? true
         update(appText(savesDatabase ? "dashboardModel.stopping-saving-site" : "dashboardModel.stopping-site")) { _, model in
             try await model.saveSite(id, keepingServices: false, savesDatabase: savesDatabase)
@@ -681,6 +837,7 @@ final class DashboardModel: ObservableObject {
     }
 
     func saveSnapshot(_ id: String) {
+        guard !blocksSite(id) else { return }
         update(appText("dashboardModel.saving-database")) { _, model in
             try await model.saveSite(id, keepingServices: true)
         }
@@ -702,6 +859,7 @@ final class DashboardModel: ObservableObject {
     }
 
     func restore(_ id: String, generation: String) {
+        guard !blocksSite(id) else { return }
         update(appText("dashboardModel.verifying-restoring-generation")) { stack, model in
             try await Self.background(stack) { try $0.restore(site: id, generation: generation) }
             model.failedSaves.remove(id)
@@ -709,6 +867,7 @@ final class DashboardModel: ObservableObject {
     }
 
     func startFromLatest(_ id: String, local: String, latest: GenerationSummary, reviewedHistory: String?) {
+        guard !blocksSite(id) else { return }
         update(appText("dashboardModel.verifying-restoring-generation"), observeDatabaseAfter: true) { stack, model in
             model.message = nil
             let backup = try await Self.background(stack) { try $0.startFromLatest(site: id, local: local, latest: latest.id, reviewedHistory: reviewedHistory) }
@@ -721,6 +880,7 @@ final class DashboardModel: ObservableObject {
     var selectedSite: DashboardSite? { configuration?.sites.first { $0.id == selected } }
 
     func selectSite(_ id: String?) {
+        guard !backupRunning, panel != .backup, quitState == .idle else { return }
         if selected != id { selected = id }
         if selectedSite != nil { selectLaunchMethod(.site) }
         if let id { openBranchDialog(id) }
@@ -731,7 +891,8 @@ final class DashboardModel: ObservableObject {
     }
 
     private func canChooseBranch(_ site: DashboardSite) -> Bool {
-        guard needsBranchAdoption(site), let info = site.generations else { return false }
+        guard !blocksSite(site.id), StartPresentation(site)?.allowsBranch != false,
+              needsBranchAdoption(site), let info = site.generations else { return false }
         return info.issues.isEmpty && !info.pending && info.fingerprint != nil &&
             configuration?.interruptedRestores.contains(site.id) != true &&
             configuration?.interruptedDeletions.contains(site.id) != true &&
@@ -767,7 +928,7 @@ final class DashboardModel: ObservableObject {
     func openBranchDialog(_ id: String, startAfterAdoption: Bool = false) {
         guard !busy, branchRequest == nil, panel == nil, !showingHelp, !choosingSharedRoot,
               restore == nil, alertText == nil, adoptionReview == nil, resumeReview == nil,
-              archiveReview == nil, deleteReview == nil, connectionInfo == nil, log == nil,
+              archiveReview == nil, !deletionPresented, connectionInfo == nil, log == nil,
               let site = selectedSite, site.id == id, canChooseBranch(site),
               let info = site.generations, let fingerprint = info.fingerprint else { return }
         branchErrors[id] = nil
@@ -810,7 +971,8 @@ final class DashboardModel: ObservableObject {
                 model.branchReceipts[request.site] = BranchReceipt(fingerprint: request.fingerprint,
                                                                    generation: head.id, backup: backup)
                 guard request.startAfterAdoption else { return }
-                guard model.startIsAllowed(site) else {
+                guard site.startBlocker == nil, site.secondaryBlockers.isEmpty, !model.blocksSite(site.id),
+                      model.startIsAllowed(site) else {
                     model.branchErrors[request.site] = appText("dashboardView.branch-start-unavailable")
                     return
                 }
@@ -827,7 +989,7 @@ final class DashboardModel: ObservableObject {
 
     func recheckGenerations() {
         let site = selected
-        update(appText("dashboardView.recheck-generations")) { _, model in
+        update(appText("dashboardView.recheck-generations"), recheckHtaccess: true) { _, model in
             if let site { model.branchErrors[site] = nil }
         }
     }
@@ -868,7 +1030,32 @@ final class DashboardModel: ObservableObject {
     }
 
     func canStart(_ site: DashboardSite) -> Bool {
-        !busy && (canChooseBranch(site) || startIsAllowed(site))
+        guard !busy, !blocksSite(site.id), site.secondaryBlockers.isEmpty else { return false }
+        guard let blocker = site.startBlocker else { return canChooseBranch(site) || startIsAllowed(site) }
+        guard let comparison = site.comparison, let local = comparison.localCreationID,
+              local == comparison.sharedCreationID, let info = site.generations else { return false }
+        switch blocker {
+        case .multipleHeads: return canChooseBranch(site)
+        case .unsaved: return info.canStartFromLatest && info.local != nil && info.latest != nil && startIsAllowed(site)
+        default: return false
+        }
+    }
+
+    func startExplanation(_ site: DashboardSite?) -> String? {
+        guard let site else { return Localization.selectSite }
+        if let display = StartPresentation(site) {
+            if canStart(site) { return appText(display.allowsBranch ? "resolution.startBranch" : "resolution.startLatest") }
+            return display.startText
+        }
+        guard !canStart(site) else { return nil }
+        if busy { return StartBlocker.busy.label }
+        if resolutionRecords.contains(where: { $0.record.siteID == site.id }) { return StartBlocker.interruptedResolution.guidance }
+        if blocksSite(site.id) { return appText("backup.blocked") }
+        if let reason = site.generations?.blocked { return reason }
+        if let series = site.php, !availablePHP.contains(where: { $0.series == series }) {
+            return appText("dashboardView.php-was-not-found", series)
+        }
+        return siteError(site) ?? appText("presentation.needs-review")
     }
 
     private func startIsAllowed(_ site: DashboardSite) -> Bool {
@@ -885,16 +1072,20 @@ final class DashboardModel: ObservableObject {
 
     func generationLabels(_ site: DashboardSite) -> [String] {
         let info = site.generations
+        let generic = site.startBlocker == nil
         return SitePresentation.generationLabels(
             usesDatabase: site.usesDatabase, saving: savingSite == site.id || (quitState == .saving && info?.unsaved == true),
             failed: failedSaves.contains(site.id) || site.saveFailure != nil,
-            unsaved: info?.unsaved == true || isPublished(site), saved: info?.local != nil, pending: info?.pending == true,
-            newer: info?.newer == true, branched: needsBranchAdoption(site), hasIssues: info?.issues.isEmpty == false,
+            unsaved: info?.unsaved == true || isPublished(site), saved: info?.local != nil, pending: generic && info?.pending == true,
+            newer: info?.newer == true, branched: needsBranchAdoption(site), hasIssues: generic && info?.issues.isEmpty == false,
             adoptedBranch: info?.adoptedBranch != nil
         )
     }
 
     var quitProgressLabel: String? {
+        if quitState == .preparing, backupRunning, let operation {
+            return appText("backup.wait", operation)
+        }
         if quitState == .preparing, stopSavesDatabase {
             return appText("dashboardModel.preparing-database-save")
         }
@@ -907,8 +1098,21 @@ final class DashboardModel: ObservableObject {
     func requestQuit(completion: @escaping (Bool) -> Void, showSaveReport: @escaping (String) -> Void = { _ in },
                      displayProgress: @escaping () -> Void = {},
                      waitForPreparationFrame: @escaping () async -> Void = {},
+                     confirmKeepingBackup: @escaping () -> Bool = { false },
                      choose: @escaping (String) -> QuitChoice) {
         guard quitState.request() else { return }
+        backupPicker = nil
+        deleteReview = nil
+        deletion.restoreAfterDismissal = nil
+        deletion.result = nil
+        deletion.resumed = nil
+        choosingSharedRoot = false
+        backup.prompt = nil
+        backup.resolution?.discard()
+        backup.archives.confirmation = nil
+        backup.importing.invalidate()
+        if panel == .backup { panel = nil }
+        recoveryObservation?.cancel()
         quitPreparationDrawn = false
         quitLog.info("DB save preparation state published")
         branchRequest = nil
@@ -931,6 +1135,38 @@ final class DashboardModel: ObservableObject {
                 quitLog.info("Waiting for the dashboard operation")
                 await pending.value
                 quitLog.info("Dashboard operation completed")
+            }
+            // A plan can finish while AppKit is dismissing the sheet. Retire its
+            // private generation before deciding whether termination can proceed.
+            if let session = backup.importing.session {
+                backup.operationID = UUID()
+                backup.target = session.summary.original.id
+                showBackupPhase(BackupPresentation.phase(.deleting))
+                await retireDuplicate(session)
+                backup.operationID = nil
+                operation = nil
+            }
+            await inspectRecoveries()
+            if recoveryBlocked || backup.needsAttention || !resolutionRecords.isEmpty {
+                if !quitReviewShown || !confirmKeepingBackup() {
+                    quitReviewShown = true
+                    stack.cancelDatabaseAdminTermination()
+                    quitState.cancel()
+                    completion(false)
+                    if !backup.needsAttention, let record = resolutionRecords.first {
+                        backup = BackupWorkspace(entry: .vault(record.record.siteID))
+                        backup.resolution = .record(record)
+                    } else if !backup.needsAttention {
+                        backup = BackupWorkspace(entry: .recovery)
+                        if let vault = recoveries.compactMap(\.review).first?.vault {
+                            backup.selectVault(vault.folder, shared: vault.shared)
+                            backup.marker = vault.marker
+                        }
+                    }
+                    panel = .backup
+                    if configuration != nil { checkStatus() }
+                    return
+                }
             }
             var save = true
             var retrying = failedSaves
@@ -1014,9 +1250,11 @@ final class DashboardModel: ObservableObject {
     }
 
     private func update(_ label: String, environmentSwitch: Bool = false, observeDatabaseAfter: Bool = false,
+                        continuing entry: BackupEntry? = nil, immediateRefresh: Bool = false, recheckHtaccess: Bool = false,
                         selectOnSuccess: ((DashboardModel) -> String?)? = nil,
                         _ action: @escaping (LocalStack, DashboardModel) async throws -> Void) {
-        guard !busy else { return }
+        guard !busy, panel != .backup, backupPicker == nil else { return }
+        recoveryObservation?.cancel()
         if environmentSwitch { environmentError = nil }
         if observeDatabaseAfter || !databaseObservationRetryPending { cancelDatabaseObservation() }
         invalidateStatusCheck()
@@ -1038,9 +1276,14 @@ final class DashboardModel: ObservableObject {
             }
             // Capture even short operations and keep the result until status() returns.
             await refreshServiceProgress()
-            await refreshConfiguration(selecting: siteToSelect)
+            let refreshed = await refreshConfiguration(selecting: siteToSelect, immediate: entry != nil || configuration == nil || immediateRefresh,
+                                                       recheckHtaccess: recheckHtaccess)
+            await inspectRecoveries()
             operation = nil
             task = nil
+            if let entry, refreshed, configuration != nil, alertText == nil, quitState == .idle {
+                openBackup(entry)
+            }
             if observeDatabaseAfter && dashboardObservesDatabase { databaseObservationAfterOperation = true }
             resumeRequestedDatabaseObservation()
             if configuration != nil { checkStatus(retryDatabaseObservation: false) }
@@ -1048,11 +1291,13 @@ final class DashboardModel: ObservableObject {
     }
 
     @discardableResult
-    private func refreshConfiguration(selecting id: String? = nil) async -> Bool {
+    func refreshConfiguration(selecting id: String? = nil, imported: BackupCreatedSite? = nil,
+                              immediate: Bool = false, recheckHtaccess: Bool = false) async -> Bool {
         do {
             let hadConfiguration = configuration != nil
-            let (dashboard, savesDatabase) = try await Self.background(stack) { [failedSaves] stack in
-                (try stack.dashboard(), stack.stopSavesDatabase(retrying: failedSaves))
+            let (dashboard, savesDatabase) = try await Self.background(stack) { [failedSaves, configuration] stack in
+                (try stack.dashboard(deadline: immediate ? .now : nil, recheckHtaccess: recheckHtaccess, previous: configuration),
+                 stack.stopSavesDatabase(retrying: failedSaves))
             }
             stopSavesDatabase = savesDatabase
             configuration = dashboard
@@ -1067,13 +1312,28 @@ final class DashboardModel: ObservableObject {
                 branchRequest = nil
                 branchErrors[request.site] = appText("dashboardView.branch-recheck-required")
             }
-            if let id, dashboard?.sites.contains(where: { $0.id == id }) == true {
+            if let imported {
+                guard dashboard?.sites.contains(where: {
+                    $0.id == imported.id && $0.backupReview?.creationId == imported.creationId
+                }) == true else {
+                    if selected == imported.id { selected = nil }
+                    return false
+                }
+                selected = imported.id
+                requestedMode = .site
+                launchChoice.mode = .site
+                saveLaunchChoice()
+            } else if let id, dashboard?.sites.contains(where: { $0.id == id }) == true {
                 selected = id
                 if selectedSite != nil { selectLaunchMethod(.site) }
             } else if (!hadConfiguration || selected != nil), configuration?.sites.contains(where: { $0.id == selected }) != true {
                 selected = configuration?.sites.first?.id
             }
             return true
+        } catch is LocalLockTimeout {
+            message = appText("backup.busy")
+            messageNeedsAttention = true
+            return false
         } catch {
             if let request = branchRequest {
                 branchRequest = nil
@@ -1088,19 +1348,98 @@ final class DashboardModel: ObservableObject {
         }
     }
 
+    var backupRunning: Bool { backup.operationID != nil }
+
+    func refreshAfterResolution(_ outcome: ResolutionOutcome) async {
+        if outcome.restored { failedSaves.remove(outcome.site) }
+        if outcome.started && !outcome.closed { requestedMode = .site }
+        if !(await refreshConfiguration(selecting: outcome.started && !outcome.closed ? outcome.site : nil, immediate: true)) {
+            backup.result = [appText("backup.stale")]
+            backup.needsAttention = true
+        }
+    }
+
+    var recoveryBlocked: Bool { !recoveries.isEmpty || recoveryError != nil }
+
+    func blocksSite(_ id: String) -> Bool {
+        recoveryError != nil || recoveries.contains { $0.site == nil || $0.site == id }
+            || resolutionRecords.contains { $0.record.siteID == id }
+            || configuration?.sites.first { $0.id == id }?.startBlocker == .interruptedResolution
+    }
+
+    func canReviewDeletion(_ id: String) -> Bool { !blocksSite(id) }
+
+    func canManageSite(_ id: String) -> Bool {
+        guard !blocksSite(id) else { return false }
+        guard let site = configuration?.sites.first(where: { $0.id == id }) else { return true }
+        return site.secondaryBlockers.isEmpty && StartPresentation(site)?.mismatch != true
+    }
+
+    func inspectRecoveries(_ selection: BackupVaultSelection = .init()) async {
+        await inspectResolutions()
+        do {
+            let records = try await Self.background(stack) { try $0.fullRestoreRecoveries(vault: selection) }
+            guard !Task.isCancelled else { return }
+            if records.isEmpty && resolutionRecords.isEmpty && !backup.needsAttention { quitReviewShown = false }
+            recoveries = records
+            recoveryError = nil
+        } catch let failure as BackupFailure {
+            if !Task.isCancelled { recoveryError = failure }
+        } catch { assertionFailure("Unexpected recovery error") }
+    }
+
+    // Keep the worker in the same slot that requestQuit waits for. In particular,
+    // never fall through update's ordinary dashboard refresh on a lock conflict.
+    func startBackupWork(target: String, phase: String? = nil, work: @escaping (DashboardModel) async -> Void) {
+        guard !busy, panel == .backup, backupPicker == nil, !manualDatabaseOperation else { return }
+        recoveryObservation?.cancel()
+        cancelDatabaseObservation()
+        invalidateStatusCheck()
+        quitReviewShown = false
+        backup.operationID = UUID()
+        backup.target = target
+        backup.progress = nil
+        backup.cancellation = BackupCancellation()
+        operation = appText("backup.progress", target, phase ?? BackupPresentation.phase(.starting))
+        task = Task {
+            await work(self)
+            backup.operationID = nil
+            backup.progress = nil
+            operation = nil
+            task = nil
+            guard quitState == .idle else { return }
+            if backup.dismissAfterCleanup && !backup.needsAttention { closeBackup() }
+            if !backup.lockBusy && recoveryError?.kind != .busy {
+                databaseObservationAfterOperation = dashboardObservesDatabase
+                resumeRequestedDatabaseObservation()
+            }
+        }
+    }
+
+    func showBackupPhase(_ label: String) {
+        backup.progress = nil
+        operation = appText("backup.progress", backup.target, label)
+    }
+
+    func showBackupProgress(_ event: BackupProgress) {
+        guard event.operationID == backup.operationID else { return }
+        backup.progress = event
+        operation = appText("backup.progress", backup.target, BackupPresentation.phase(event.phase))
+    }
+
     func checkStatus(retryDatabaseObservation: Bool = true) {
         // dashboard() scans DB generations under the operation lock. Poll only runtime status.
-        guard !busy else { return }
+        guard !busy, panel != .backup else { return }
         if retryDatabaseObservation && databaseObservationRetryPending { requestDatabaseObservation(showChecking: true) }
         if let statusTask {
             if statusTask.isCancelled { statusRefreshRequested = true }
             return
         }
-        statusTask = Task.detached { [weak self, stack, readStatus, installations, failedSaves] in
+        statusTask = Task.detached { [weak self, stack, readStatus, installations, failedSaves, configuration] in
             do {
                 let result: StackStatus
                 if let readStatus { result = try await readStatus(stack) }
-                else { result = try await stack.status(checkPages: true, detectedPHP: installations) }
+                else { result = try await stack.status(checkPages: true, detectedPHP: installations, dashboard: configuration) }
                 let instance = stack.databaseAdminRunningTarget()
                 let legacyWeb = stack.adminWebBlockKey
                 await self?.setDatabaseAdminRuntime(instance: instance, legacyWeb: legacyWeb)
@@ -1219,15 +1558,29 @@ extension DashboardModel {
         DatabaseAdminPresentation.guidance(status: databaseAdminStatus)
     }
 
+    private func observeRestoreChanges(force: Bool = false) {
+        guard !busy, !manualDatabaseOperation, panel != .backup, recoveryObservation == nil else { return }
+        recoveryObservation = Task {
+            defer { recoveryObservation = nil }
+            if !force && recoveryError == nil {
+                let known = Set(recoveries.map(\.file))
+                let changed = await Task.detached { [stack] in stack.fullRestoreRecordsChanged(since: known) }.value
+                guard changed, !Task.isCancelled else { return }
+            }
+            await inspectRecoveries()
+        }
+    }
+
     func dashboardBecameActive() {
         dashboardObservesDatabase = true
+        observeRestoreChanges(force: true)
         guard databaseAdminRefresh == nil else { return }
         databaseObservationOnActivation = true
         resumeRequestedDatabaseObservation()
     }
 
-    private func resumeRequestedDatabaseObservation() {
-        guard !busy, !databaseAdminWorking, databaseAdminRefresh == nil,
+    func resumeRequestedDatabaseObservation() {
+        guard !busy, panel != .backup, !databaseAdminWorking, databaseAdminRefresh == nil,
               !databaseObservationRetryPending, databaseObservationAfterOperation || databaseObservationOnActivation else { return }
         let showChecking = databaseObservationAfterOperation
         databaseObservationAfterOperation = false
@@ -1236,7 +1589,7 @@ extension DashboardModel {
     }
 
     private func requestDatabaseObservation(showChecking: Bool = false) {
-        guard dashboardObservesDatabase, !busy, !databaseAdminWorking,
+        guard dashboardObservesDatabase, !busy, panel != .backup, !databaseAdminWorking,
               databaseAdminRefresh == nil else { return }
         databaseObservationOnActivation = false
         refreshDatabaseAdmin(target: databaseAdminSelection, automatic: true,

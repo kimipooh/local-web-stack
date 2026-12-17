@@ -12,20 +12,35 @@ struct SiteRegistry {
     }
 
     private let snapshot: Data
+    private let htdocs: URL
+    var digest: String { SiteBackupArchive.digest(snapshot) }
+
+    static func checked(_ settings: Settings, allowSharedDatabase: Bool = false) throws -> SiteRegistry {
+        let input = try SiteBackupArchive.input(settings.sites)
+        defer { try? input.close() }
+        let bytes = try input.readToEnd() ?? Data()
+        try requireUniqueJSONKeys(bytes)
+        return try SiteRegistry(settings, snapshot: bytes, allowSharedDatabase: allowSharedDatabase)
+    }
+
     private var rows: [Data]
     let sites: [Site]
 
     private let supportedRows: [Int]
-    private let unsupportedKinds: [String: String]
+    private let unsupportedRows: [String: (kind: String, index: Int)]
 
     init(_ settings: Settings, allowSharedDatabase: Bool = false) throws {
-        let snapshot = try Data(contentsOf: settings.sites)
+        try self.init(settings, snapshot: Data(contentsOf: settings.sites), allowSharedDatabase: allowSharedDatabase)
+    }
+
+    init(_ settings: Settings, snapshot: Data, allowSharedDatabase: Bool = false) throws {
         self.snapshot = snapshot
+        htdocs = settings.htdocs
         let decoded = try Self.classify(snapshot, in: settings, allowSharedDatabase: allowSharedDatabase)
         sites = decoded.sites
         rows = decoded.rows
         supportedRows = decoded.supportedRows
-        unsupportedKinds = decoded.unsupportedKinds
+        unsupportedRows = decoded.unsupportedRows
     }
 
     private struct RowHeader: Decodable {
@@ -43,8 +58,13 @@ struct SiteRegistry {
         }
     }
 
+    // Keep the original key for lookups and implicit database names.
+    private static func displayID(_ id: String, index: Int) -> String {
+        matches(id, #"^[a-z][a-z0-9_-]{0,31}\z"#) ? id : "#\(index + 1)"
+    }
+
     private static func classify(_ data: Data, in settings: Settings, allowSharedDatabase: Bool) throws
-        -> (sites: [Site], rows: [Data], supportedRows: [Int], unsupportedKinds: [String: String]) {
+        -> (sites: [Site], rows: [Data], supportedRows: [Int], unsupportedRows: [String: (kind: String, index: Int)]) {
         let decoder = JSONDecoder()
         let headers = try decoder.decode([RowHeader].self, from: data)
         let rows = try rawRows(data)
@@ -53,14 +73,14 @@ struct SiteRegistry {
         }
         var sites: [Site] = []
         var supportedRows: [Int] = []
-        var unsupportedKinds: [String: String] = [:]
+        var unsupportedRows: [String: (kind: String, index: Int)] = [:]
         var ids = Set<String>()
         for (index, header) in headers.enumerated() {
             guard !header.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !header.kind.isEmpty else {
                 throw LocalWebError(StoredMessage("siteRegistry.cannot-read-site-registry"))
             }
             guard ids.insert(header.id).inserted else {
-                throw LocalWebError(StoredMessage("siteRegistry.duplicate-site-id", header.id))
+                throw LocalWebError(StoredMessage("siteRegistry.duplicate-site-id", displayID(header.id, index: index)))
             }
             if SiteKind(rawValue: header.kind) != nil {
                 guard !header.hasRedmineMetadata else {
@@ -69,11 +89,11 @@ struct SiteRegistry {
                 sites.append(try decoder.decode(Site.self, from: rows[index]))
                 supportedRows.append(index)
             } else {
-                unsupportedKinds[header.id] = header.kind
+                unsupportedRows[header.id] = (header.kind, index)
             }
         }
         _ = try checkedSites(sites, in: settings, allowSharedDatabase: allowSharedDatabase)
-        return (sites, rows, supportedRows, unsupportedKinds)
+        return (sites, rows, supportedRows, unsupportedRows)
     }
 
     // JSONDecoder validates the array. Preserve the original objects so writes
@@ -150,11 +170,65 @@ struct SiteRegistry {
         return data
     }
 
-    func isReserved(_ id: String) -> Bool { unsupportedKinds[id] != nil }
+    func unsupportedRegistrationBlocker(for site: Site, schemas: Set<String>, duplicating: Bool = false) -> StartBlocker? {
+        guard !unsupportedRows.isEmpty else { return nil }
+        func referencesSchema(_ value: Any) -> Bool {
+            if let text = value as? String { return schemas.contains(text.lowercased()) }
+            if let array = value as? [Any] { return array.contains(where: referencesSchema) }
+            if let object = value as? [String: Any] { return object.values.contains(where: referencesSchema) }
+            return false
+        }
+
+        // Compare ancestors only if their remaining components also overlap.
+        // Sharing an ordinary parent (for example group/a and group/b) is fine.
+        func ancestors(_ parts: [Substring]) -> [(dev_t, ino_t, String)]? {
+            var result: [(dev_t, ino_t, String)] = []
+            var location = htdocs
+            for (index, part) in ([htdocs.lastPathComponent[...]] + parts).enumerated() {
+                if index > 0 { location.append(path: String(part)) }
+                var info = stat()
+                if lstat(location.path, &info) != 0 {
+                    if errno == ENOENT && index > 0 { break }
+                    return nil
+                }
+                let directory = info.st_mode & S_IFMT == S_IFDIR
+                guard directory || (index == parts.count && info.st_mode & S_IFMT == S_IFREG),
+                      access(location.path, directory ? R_OK | X_OK : R_OK) == 0 else { return nil }
+                if index > 0 { result.append((info.st_dev, info.st_ino, parts.dropFirst(index).joined(separator: "/"))) }
+            }
+            return result
+        }
+        let target = ancestors(site.path.split(separator: "/"))
+        for (id, entry) in unsupportedRows.sorted(by: { $0.value.index < $1.value.index }) {
+            let label = Self.displayID(id, index: entry.index)
+            guard let row = try? Self.row(from: rows[entry.index]) else { return .unrecognizedRegistration(label) }
+            if referencesSchema(row) || referencesSchema("lw_\(id)") { return .sharedDatabase }
+            // Local duplication also supports legacy ID reservations with no resource fields.
+            // requireUnusedID and the schema check above still apply to those rows.
+            if duplicating, row["path"] == nil, row["database"] == nil,
+               !row.values.contains(where: { $0 is [String: Any] || $0 is [Any] }) { continue }
+            guard let path = row["path"] as? String else { return .unrecognizedRegistration(label) }
+            let parts = path.split(separator: "/").filter { $0 != "." }
+            guard !path.hasPrefix("/"), !path.utf8.contains(0), !parts.isEmpty, !parts.contains(".."),
+                  let target, let peer = ancestors(parts) else { return .unrecognizedRegistration(label) }
+            if deletionPathsOverlap(parts.joined(separator: "/"), site.path, caseSensitive: false) ||
+                peer.contains(where: { a in target.contains { b in
+                    a.0 == b.0 && a.1 == b.1 && (a.2.isEmpty || b.2.isEmpty ||
+                        deletionPathsOverlap(a.2, b.2, caseSensitive: false))
+                } }) {
+                return .sharedFolder(label)
+            }
+            guard row["database"] is String || row["database"] is NSNull else { return .unrecognizedRegistration(label) }
+        }
+        return nil
+    }
+
+    func isReserved(_ id: String) -> Bool { unsupportedRows[id] != nil }
 
     func requireSupportedID(_ id: String) throws {
-        guard let kind = unsupportedKinds[id] else { return }
-        throw LocalWebError(StoredMessage(kind == "redmine" ? "siteRegistry.legacy-redmine-id" : "siteRegistry.unsupported-id", id))
+        guard let entry = unsupportedRows[id] else { return }
+        let key = entry.kind == "redmine" ? "siteRegistry.legacy-redmine-id" : "siteRegistry.unsupported-id"
+        throw LocalWebError(StoredMessage(key, Self.displayID(id, index: entry.index)))
     }
 
     // An interrupted legacy import can own an ID before it publishes a row.
@@ -204,16 +278,20 @@ struct SiteRegistry {
         try JSONSerialization.data(withJSONObject: row(from: JSONEncoder().encode(site)), options: [.sortedKeys])
     }
 
+    func registrationDigest(at index: Int) -> String {
+        SiteBackupArchive.digest(rows[supportedRows[index]])
+    }
+
     func registration(at index: Int) throws -> Data {
         try JSONSerialization.data(withJSONObject: Self.row(from: rows[supportedRows[index]]), options: [.sortedKeys])
     }
 
-    func requireRegistration(_ id: String, matching expected: Data) throws -> Int {
+    func requireRegistration(_ id: String, matching expected: Data, rawDigest: String? = nil) throws -> Int {
         try requireSupportedID(id)
         guard let index = sites.firstIndex(where: { $0.id == id }) else {
             throw LocalWebError(StoredMessage("siteRegistry.cannot-find-requested-site-registration", String(describing: id)))
         }
-        guard try registration(at: index) == expected else {
+        guard try registration(at: index) == expected, rawDigest == nil || registrationDigest(at: index) == rawDigest else {
             throw LocalWebError(StoredMessage("siteRegistry.requested-site-registration-changed-during-operation", String(describing: id)))
         }
         return supportedRows[index]
@@ -226,6 +304,9 @@ struct SiteRegistry {
     }
 
     struct Writer {
+        var checkImport: (() throws -> Void)?
+        var checkRemoval: ((SiteRegistry) throws -> Void)?
+        var checkRemovalPin: ((UInt64) throws -> Void)?
         #if DEBUG
         var beforeWrite: (() throws -> Void)?
         var beforeSwap: (() throws -> Void)?
@@ -237,7 +318,9 @@ struct SiteRegistry {
                    allowSharedDatabase: Bool = false) throws -> Int {
             for _ in 0..<5 {
                 let revision = try SiteRegistry.revision(of: settings.sites)
-                var current = try SiteRegistry(settings, allowSharedDatabase: allowSharedDatabase)
+                var current = try checkImport != nil || checkRemoval != nil
+                    ? SiteRegistry.checked(settings, allowSharedDatabase: allowSharedDatabase)
+                    : SiteRegistry(settings, allowSharedDatabase: allowSharedDatabase)
                 try current.requireSupportedID(id)
                 let index: Int
                 switch change {
@@ -267,6 +350,7 @@ struct SiteRegistry {
                     row["php"] = series
                     current.rows[index] = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
                 case let .remove(expected):
+                    try checkRemoval?(current)
                     index = try current.requireRegistration(id, matching: expected)
                     current.rows.remove(at: index)
                 case let .restore(registration, previousIndex, _):
@@ -296,9 +380,13 @@ struct SiteRegistry {
                               try backupJSON(decode(DeletionRecord.self, from: record.file(layout))) == backupJSON(record)
                         else { throw CreationMismatch() }
                         let folder = settings.htdocs.appending(path: record.path)
-                        guard record.folderIdentity.map({ (try? FolderIdentity(folder)) == $0 }) ?? entryIsMissing(folder)
+                        guard record.matchesDeletionTarget(folder)
                         else { throw CreationMismatch() }
-                    case .add, .restore: try SiteRegistry.requireNoLegacyData(id, in: settings, layout: layout)
+                    case .add, .restore:
+                        try SiteRegistry.requireNoLegacyData(id, in: settings, layout: layout)
+                        try checkImport?()
+                    case .remove:
+                        try checkRemovalPin?(revision)
                     default: break
                     }
                 }
@@ -330,6 +418,9 @@ struct SiteRegistry {
             try beforeSwap?()
             #endif
             try checkAdmission()
+            if checkRemoval != nil || checkImport != nil {
+                guard try unchanged() else { return false }
+            }
             guard renamex_np(tmp.path, file.path, UInt32(RENAME_SWAP)) == 0 else {
                 let code = errno
                 guard [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(code) else {
@@ -373,7 +464,7 @@ struct SiteRegistry {
         }
     }
 
-    private static func revision(of file: URL) throws -> UInt64 {
+    static func revision(of file: URL) throws -> UInt64 {
         var info = stat()
         guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
             throw LocalWebError(StoredMessage("siteRegistry.cannot-verify-sites-json"))

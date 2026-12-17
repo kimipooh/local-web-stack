@@ -8,6 +8,8 @@ Click **Add Site…** in the dashboard. Select **Empty PHP Site** or **Static si
 
 Static sites use Apache alone. PHP sites registered without a database use Apache and the selected PHP-FPM series. Neither requires or starts MariaDB. Starting a site registered with a database, such as WordPress, also starts MariaDB. MariaDB keeps running while another site or DB Administration uses it.
 
+To try changes on a separate site, choose **Duplicate Site…** in site details. A single-file PHP copy excludes neighboring files. Check the copy's database connections before starting it. See [backup and duplication steps](backup.md).
+
 ![Add Site form for an empty PHP site with Create a database unchecked](../screenshots/add-php-site-en.png)
 
 *Choose **Empty PHP Site**, a **PHP Series**, and **Create a database** if needed.*
@@ -59,7 +61,7 @@ To check status from the CLI, run `"$localweb" db-admin db-status --observe --js
 "$localweb" db-admin db-stop
 ```
 
-Open **Details…** and use **PHP for DB administration** to see the PHP-FPM series, exact version, and compatibility and choose a series for this Mac. Set serving PHP in each site’s settings. **Verified** means the login page responded. **Untested** means the series meets the requirements and has yet to be tested at startup. **Startup error** means the last attempt recorded an error. **Does not meet requirements** indicates a version or extension mismatch. **Requirements unavailable** means the app could not read the distribution’s requirements. Follow the guidance in the panel when phpMyAdmin is unavailable.
+Open **Details…** and use **PHP for DB administration** to see the PHP-FPM series, exact version, and compatibility and choose a series for this Mac. Set serving PHP in each site’s settings. **Verified** means the login page responded. **Untested** means the series meets the requirements and has yet to be tested at startup. **Startup error** means the last attempt recorded an error. **Requirements not met** indicates a version or extension mismatch. **Requirements unavailable** means the app could not read the distribution’s requirements. Follow the guidance in the panel when phpMyAdmin is unavailable.
 
 Install phpMyAdmin with `brew install phpmyadmin`.
 
@@ -69,7 +71,7 @@ In DB Administration, click Details… to see the phpMyAdmin version and the ver
 
 ![DB Administration showing MariaDB status, phpMyAdmin controls, and the account name](../screenshots/db-admin-en.png)
 
-*This example shows MariaDB stopped. Starting a WordPress site normally starts MariaDB too.*
+*Starting a WordPress site starts Apache, the selected PHP-FPM series and MariaDB. Check each service’s status on its tile.*
 
 When you quit from the app menu or press ⌘Q, the app shows **Preparing to quit…** at the top, or **Preparing to save databases…** if there are databases to save. When saving begins, it changes to **Saving databases…**, with the site name when available. If no database needs saving, the app proceeds to stop services.
 
@@ -136,24 +138,56 @@ DirectoryIndex welcome.html
 
 ## Delete a site
 
-Stop the site and click **Delete Site…** in the site details. Review **Items to Delete** and **Items to Keep**, then click **Delete**. The app removes the registration and the dedicated database, account, connection settings, and state on this Mac. It retains databases and accounts shared with other sites. Before deleting an existing local database, the app saves a dump to `backups/` in the local root. Saved generations move to `deleted-site-generations/` in the data folder.
+1. Check each Mac for unsaved work and stop external writes. Click **Delete Site…** in site details. If prompted, **Stop Site** performs a final database save and stops other sites being served too.
+2. Leave **Create a full site backup before deleting (recommended)** on. Check the vault and available space. Use **Choose Vault…** to change it or **Also Export to File…** for an extra `.lws` copy. A shared vault needs your approval for this operation. Restrict access to the vault and exported files because full backups are unencrypted.
+3. Review **Items to Delete** and **Items to Keep**, then click **Delete**. The app verifies the protected backup and rechecks the site before deleting it. Note the vault and generation in the result.
 
-The site folder stays by default. For WordPress, select **Also move the WordPress folder to the Trash** to see the absolute path. This option can include an existing folder when it is inside `htdocs`, has no symbolic links in its path, does not overlap another site, and contains a regular `wp-config.php` or `wp-load.php` directly inside it. An app-created folder whose identity still matches can also be moved. If the option is unavailable, the plan explains why. An invalid path or a conflicting registration prevents the deletion plan from opening.
+**Without a full backup you may be unable to rebuild the site.** SQL alone cannot recover files. If you remove only the registration with the checkbox off, the files remain, but you have no snapshot of the files and registration.
+
+If the backup is blocked, check the reason, permissions and disk space. Deletion stays disabled until the problem is resolved or you explicitly clear the checkbox. A backup or export failure stops deletion. If deletion itself is interrupted, the completed backup stays in the vault. Use **Finish Deletion** to review the remaining work. [Bring back a deleted site](backup.md#bring-back-a-deleted-site-or-restore-a-separate-copy)
+
+**Other Macs using the shared folder keep their local databases and state.** When they next open the folder after sync, the deleted site is gone from the list. If you recreated it with the same site ID, they may see [Check same-name site data](data-and-sync.md#check-same-name-site-data). Startup is blocked to protect the earlier database until you decide what to do with it.
+
+- The app removes the dedicated **local database** and account on this Mac, along with the site’s connection settings and state. Databases and accounts used by other sites stay in place. If the database is already gone, the app removes the dedicated account only if it can verify it using saved credentials. Otherwise it keeps the account and displays its name.
+- The app removes the **shared registration** from the data folder’s site list.
+- **Shared files** stay in the site folder under `htdocs/` by default. Moving it to the Trash also syncs that change to other Macs.
+- **Shared database generations** move to `deleted-site-generations/` in the data folder.
+- Before removing an existing dedicated database, the app saves a **separate SQL copy** as `backups/deleted-<id>-<UUID>.sql` in this Mac’s local environment folder. Look under [Archived data (this Mac)](backup.md#manage-archived-data). If an ordinary deletion fails and rolls back, confirming a new deletion plan saves fresh SQL and keeps the previous copy under a different name.
+
+For WordPress, select **Also move the WordPress folder to the Trash** to see the absolute path. This option can include an existing folder when it is inside `htdocs`, has no symbolic links in its path, does not overlap another site, and contains a regular `wp-config.php` or `wp-load.php` directly inside it. An app-created folder whose identity still matches can also be moved. If the option is unavailable, the plan explains why. An invalid path or a conflicting registration prevents the deletion plan from opening.
 
 For other sites, **Move the folder to Trash as well** is available for eligible app-created folders. The CLI uses the same checks with `--delete-folder`. To reuse a retained folder, select it when registering the site again. A new WordPress installation requires an empty folder.
 
+Deletion stops if the database contents or account change before the dedicated database is dropped. On the first attempt, the app tries to restore the registration and return the folder from Trash. On resume, the app also checks the database before moving the registration or folder. Once both are back, choose **Finish Deletion** and then **Review Deletion Again…** to retry with fresh SQL. If you included a full backup, choose **Discard Interruption Record** before starting over. The protected generation stays in the vault. If undo failed, keep the record and check the registration, Trash and archive location. If a pending dump is the only copy of its data, it is kept as `backups/deleted-<id>-<UUID>.sql.gz` in the local environment folder. This file does not appear under **Archived data (this Mac)**.
+
 Reopen the deletion plan if the registration or folder has changed. The app stops if the pending dump differs from its record or another site references it. If another registration using the same folder, a parent, or a child appears during deletion, further deletion stops. The app keeps the remaining folder, registration, and database and retains completed changes. For other failures during the initial deletion attempt, the app rereads the registry before restoring it. If there is a conflict, it saves the original registration to `backups/deleted-registration-*/deleted-registration.json` and reports **Restore incomplete** with the backup path. If a name or path conflict blocks a move back from the Trash, the folder stays at the archive location and the app shows that path. Shared storage can still deliver concurrent changes between the final check and write.
 
+The CLI creates a full backup only with `--full-backup`. Check the vault in the preview. For a different vault or an extra file, repeat the same `--vault DIR`, `--allow-shared-vault` (if shared) and `--output FILE` options as applicable in both commands. Check who can access the unencrypted backup and any exported copy.
+
 ```sh
-"$localweb" site delete --id demo --dry-run
-"$localweb" site delete --id demo --yes --plan-token "<UUID>"
+"$localweb" site delete --id demo --full-backup --dry-run
+"$localweb" site delete --id demo --full-backup --yes --plan-token "<UUID>"
 ```
 
 Use the token issued for the reviewed plan. Review again if the plan or registration changes.
 
-When the dashboard shows an interrupted deletion, click **Finish Deletion** to review it. Choose **Discard Interruption Record** to leave the remaining files and data in place, including when a conflicting registration blocks resuming. Completed deletion steps stay in effect. In the CLI, review the record and use the new plan token to discard it.
+### If deletion is interrupted
+
+Recover with the same version before [replacing the app](setup.md#replace-the-app). Avoid vault operations in older versions.
+
+On the dashboard, open **Finish Deletion** to review the interruption record. If you chose a full backup, reconnect the original vault and check the pre-delete generation. If it was unpinned, expand **Show Details** for that generation and choose **Pin Generation** before resuming.
+
+If you cannot reconnect the vault or decide to stop, choose **Discard Interruption Record** to keep the remaining files and data. Completed deletion steps stay in effect. You can discard a validated interruption record even if the site registry is unreadable or an unsupported registration has the same ID.
+
+In the CLI, review the record with `--dry-run` and use the new plan token to resume.
 
 ```sh
 "$localweb" site resume-delete --id demo --dry-run
+"$localweb" site resume-delete --id demo --yes --plan-token "<UUID>"
+```
+
+To discard the record instead of resuming, use the following command after the preview.
+
+```sh
 "$localweb" site resume-delete --id demo --yes --plan-token "<UUID>" --discard-record
 ```

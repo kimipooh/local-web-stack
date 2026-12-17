@@ -10,7 +10,7 @@ Download the prebuilt app for Apple silicon Macs (arm64) as a ZIP from GitHub Re
 
 To build and package the app from source, see the [development guide](development.md).
 
-## Requirements for Local Web Stack 1.2.0
+## Requirements for Local Web Stack 1.3.0
 
 Use an Apple silicon Mac with macOS 13 or later and [Homebrew](https://brew.sh/). For a fresh setup, install Apache, MariaDB 11.8, and standard PHP with the commands below. Run `brew install wp-cli` for WordPress creation or MAMP import. Homebrew also installs standard `php` as a dependency of `wp-cli`.
 
@@ -32,13 +32,13 @@ Use Homebrew to install or update the series that suits your site and CMS. For s
 
 ### MySQL for MAMP imports
 
-MAMP import uses the MySQL bundled with MAMP. The import process was tested using MAMP 7.6 for macOS. Results may vary depending on the MySQL configuration and the site. The importer starts a copy of the source database temporarily with the matching bundled MySQL and creates an SQL dump for MariaDB. The `mysql@8.4` entry in **Diagnostics** and `localweb doctor` reports Homebrew installation status for diagnostics. [MAMP migration requirements and preparation](mamp-migration.md#requirements-and-preparation)
+MAMP import uses the MySQL bundled with MAMP. Import has previously been tried with MAMP 7.6 for macOS. Results depend on the MySQL configuration and the site. The importer starts a copy of the source database temporarily with the matching bundled MySQL and creates an SQL dump for MariaDB. The `mysql@8.4` entry in **Diagnostics** and `localweb doctor` reports Homebrew installation status for diagnostics. [MAMP migration requirements and preparation](mamp-migration.md#requirements-and-preparation)
 
 ## Open the app
 
 Open `Local Web Stack.app` after installing the dependencies.
 
-If macOS blocks launch, review the app and follow Apple’s instructions for **System Settings → Privacy & Security → Open Anyway** when that option is available. [Apple’s instructions](https://support.apple.com/en-us/102445)
+The distributed app is ad-hoc signed and has not been notarized by Apple. If macOS blocks the first launch, verify the download source and follow [Apple’s instructions](https://support.apple.com/en-us/102445). Choose **System Settings → Privacy & Security → Open Anyway** if available.
 
 The app starts its own services.
 
@@ -135,6 +135,8 @@ localweb="/path/to/Local Web Stack.app/Contents/MacOS/localweb"
 ```
 
 ## Replace the app
+
+**While a site deletion or same-name site resolution is interrupted, do not downgrade the app or CLI or use an older version to manage the vault.** Version 1.2.0 cannot resume a deletion recorded by this version if it drops a dedicated database, has a pending dump, concerns a single PHP file or includes a full backup. Older versions may also miss a conflict resolution record or let you unpin or delete a generation needed for recovery. Follow the recovery steps shown in the same version before replacing the app.
 
 Choose **Stop** or **Stop and Save Database** under **Start and Stop**, then quit. Extract the new ZIP and replace `Local Web Stack.app` in `/Applications/` or `~/Applications/`, then open the new copy. Keep the data folder and per-Mac local root in place. If you use `LOCALWEB_HOME`, launch with the same path.
 

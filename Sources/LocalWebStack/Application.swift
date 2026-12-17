@@ -95,6 +95,14 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                 try? await Task.sleep(for: .milliseconds(16))
             }
             if !model.quitPreparationDrawn { quitLog.error("DB save preparation frame was not observed") }
+        }, confirmKeepingBackup: {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = appText("backup.quit")
+            alert.informativeText = appText("backup.quitBody")
+            alert.addButton(withTitle: appText("application.cancel"))
+            alert.addButton(withTitle: appText("backup.quitKeep"))
+            return alert.runModal() == .alertSecondButtonReturn
         }, choose: quitChoice)
         if sender.isHidden { sender.unhide(nil) }
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
@@ -144,9 +152,15 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     @objc private func showHelp() {
-        guard model.quitState == .idle else { return }
+        guard model.quitState == .idle, model.panel != .backup else { return }
         window?.makeKeyAndOrderFront(nil)
         model.showingHelp = true
+    }
+
+    @objc private func showBackups() {
+        guard model.canOpenBackup, window?.attachedSheet == nil, NSApp.modalWindow == nil else { return }
+        window?.makeKeyAndOrderFront(nil)
+        model.openBackup(.vault(nil))
     }
 
     @objc private func showSettings() {
@@ -181,6 +195,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                                    keyEquivalent: ",")
         settings.target = target
         settings.keyEquivalentModifierMask = .command
+        app.addItem(withTitle: appText("backup.open"), action: #selector(showBackups), keyEquivalent: "").target = target
         app.addItem(.separator())
         // Keep the macOS Hide shortcut with the app's compact visible menu.
         let hide = app.addItem(withTitle: "", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")

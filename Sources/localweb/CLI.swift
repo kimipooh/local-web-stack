@@ -56,7 +56,8 @@ struct CLI {
         catch {
             var arguments = Array(CommandLine.arguments.dropFirst())
             if arguments.first == "--home" { arguments = Array(arguments.dropFirst(2)) }
-            if arguments.first == "site-backup", arguments.contains("--json"),
+            let fullDelete = arguments.prefix(2).elementsEqual(["site", "delete"]) && arguments.contains("--full-backup")
+            if arguments.first == "site-backup" || fullDelete, arguments.contains("--json"),
                let json = try? JSONEncoder().encode(["error": error.localizedDescription]) {
                 FileHandle.standardError.write(json + Data([10]))
             } else {
@@ -289,8 +290,13 @@ struct CLI {
         case "pin", "unpin", "delete", "freeze", "unfreeze": values.insert("--generation")
         case "export": values.formUnion(["--generation", "--output"])
         case "import":
-            values = ["--from", "--site", "--path", "--schema"]
-            flags = ["--json", "--dry-run", "--confirm"]
+            if rest.contains("--generation") {
+                values.formUnion(["--generation", "--from", "--site", "--path", "--schema", "--name", "--php"])
+                flags.formUnion(["--dry-run", "--confirm"])
+            } else {
+                values = ["--from", "--site", "--path", "--schema"]
+                flags = ["--json", "--dry-run", "--confirm"]
+            }
         case "restore":
             values.formUnion(["--generation", "--site"])
             flags.formUnion(["--resume", "--rollback", "--confirm-shared-files"])
@@ -312,15 +318,23 @@ struct CLI {
         let recovery = options.flags.contains("--resume") ? "resume" : options.flags.contains("--rollback") ? "rollback" : nil
         if ["restore", "create"].contains(action) { _ = try options.require("--site") }
         if action == "restore", (generation != nil) == (recovery != nil) { throw UsageError(cliText("backup-usage")) }
-        if action == "import" { _ = try options.require("--from") }
+        if action == "import", generation == nil { _ = try options.require("--from") }
         if ["verify", "check"].contains(action), (generation != nil) == (url("--from") != nil) {
             throw UsageError(cliText("backup-usage"))
         }
-        let result = try stack.siteBackup(action: action, site: options.values["--site"], generation: generation,
+        let result: SiteBackupResult
+        if action == "import", let generation {
+            let vault = BackupVaultSelection(location: url("--vault"), allowShared: options.flags.contains("--allow-shared-vault"))
+            result = try stack.importGeneration(generation, vault: vault, site: options.values["--site"], name: options.values["--name"],
+                path: options.values["--path"], schema: options.values["--schema"], php: options.values["--php"],
+                confirm: options.flags.contains("--confirm"))
+        } else {
+            result = try stack.siteBackup(action: action, site: options.values["--site"], generation: generation,
             vault: url("--vault"), allowSharedVault: options.flags.contains("--allow-shared-vault"),
             file: url("--from") ?? url("--output"), path: options.values["--path"], schema: options.values["--schema"],
             confirm: options.flags.contains("--confirm"), confirmSharedFiles: options.flags.contains("--confirm-shared-files"),
-            recovery: recovery, retryCommand: retryCommand)
+                recovery: recovery, retryCommand: retryCommand)
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = options.flags.contains("--json") ? [.sortedKeys] : [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
         print(String(decoding: try encoder.encode(result), as: UTF8.self))
@@ -389,9 +403,16 @@ struct CLI {
         case "delete", "archive-local", "adopt-local", "resume-delete":
             let operation = args.first!
             var flags: Set<String> = ["--dry-run", "--yes"]
-            if operation == "delete" { flags.insert("--delete-folder") }
+            var values: Set<String> = ["--id", "--plan-token"]
+            if operation == "delete" {
+                flags.insert("--delete-folder")
+                if args.contains("--full-backup") {
+                    flags.formUnion(["--full-backup", "--allow-shared-vault", "--json"])
+                    values.formUnion(["--vault", "--output"])
+                }
+            }
             if operation == "resume-delete" { flags.insert("--discard-record") }
-            let options = try Options(args.dropFirst(), values: ["--id", "--plan-token"], flags: flags)
+            let options = try Options(args.dropFirst(), values: values, flags: flags)
             let id = try options.require("--id")
             siteID = id
             let dryRun = options.flags.contains("--dry-run")
@@ -400,6 +421,58 @@ struct CLI {
             }
             let deleteFolder = options.flags.contains("--delete-folder")
             let discardRecord = options.flags.contains("--discard-record")
+            if options.flags.contains("--full-backup") {
+                let vault = BackupVaultSelection(location: options.values["--vault"].map(fileURL),
+                                                 allowShared: options.flags.contains("--allow-shared-vault"))
+                let output = options.values["--output"].map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL }
+                let json = options.flags.contains("--json")
+                if dryRun {
+                    guard options.values["--plan-token"] == nil else { throw UsageError(cliText("token-with-yes")) }
+                    let review = try stack.rememberPreDelete(id: id, deleteFolder: deleteFolder, vault: vault, output: output)
+                    guard let token = review.token else { throw UsageError(cliText("token-from-plan")) }
+                    if json {
+                        var result: [String: Any] = ["site": id, "dryRun": true, "planToken": token.uuidString,
+                            "vault": review.vault.path, "shared": review.shared, "fileBytes": review.fileBytes,
+                            "removes": review.plan.removes, "keeps": review.plan.keeps]
+                        result["destination"] = output?.path
+                        result["notice"] = review.exportNotice
+                        result["neededBytes"] = review.neededBytes
+                        result["freeBytes"] = review.freeBytes
+                        print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: .sortedKeys), as: UTF8.self))
+                    } else {
+                        print(cliText("delete-items"))
+                        for item in review.plan.removes { print("  - " + item) }
+                        print(cliText("keep-items"))
+                        for item in review.plan.keeps { print("  - " + item) }
+                        print(cliText("delete-vault", review.vault.path))
+                        if review.shared { print(Localization.text("siteBackup.shared-vault", arguments: [])) }
+                        if let output { print(cliText("delete-output", output.path)) }
+                        if let notice = review.exportNotice { print(notice) }
+                        print(cliText("confirm-token", token.uuidString))
+                    }
+                } else {
+                    guard let token = UUID(uuidString: try options.require("--plan-token")) else {
+                        throw UsageError(cliText("token-from-plan"))
+                    }
+                    let result = try stack.deleteSiteWithBackup(id: id, deleteFolder: deleteFolder, planToken: token,
+                                                                vault: vault, output: output)
+                    let receipt = result.backup.receipt
+                    if json {
+                        var fields: [String: Any] = ["site": id, "dryRun": false, "vault": receipt.vault.folder.path,
+                            "archivePath": receipt.archive.path, "generation": receipt.generation.uuidString,
+                            "bytes": result.backup.bytes, "reused": result.reused, "pinned": true, "purpose": "pre-delete"]
+                        fields["creationId"] = receipt.creationId?.uuidString
+                        fields["destination"] = result.output?.path
+                        fields["notice"] = result.notice
+                        print(String(decoding: try JSONSerialization.data(withJSONObject: fields, options: .sortedKeys), as: UTF8.self))
+                    } else {
+                        print(cliText("site-deleted", id))
+                        print(cliText("delete-backup", receipt.archive.path, String(result.backup.bytes)))
+                        if let notice = result.notice { print(notice) }
+                    }
+                }
+                return
+            }
             if dryRun {
                 guard options.values["--plan-token"] == nil else { throw UsageError(cliText("token-with-yes")) }
                 let token: UUID?
@@ -425,6 +498,7 @@ struct CLI {
                     token = plan.token
                 default:
                     let plan = try stack.resumeDeletionPlan(id: id)
+                    if let backup = plan.fullBackup { print(cliText("delete-backup", backup.location.path, String(backup.bytes))) }
                     if let blocked = plan.blocked {
                         print(blocked)
                     } else {
@@ -452,8 +526,9 @@ struct CLI {
                         try stack.discardDeletionRecord(id: id, planToken: token)
                         print(cliText("discarded-deletion-record", id))
                     } else {
-                        try stack.resumeDeletion(id: id, planToken: token)
+                        let notice = try stack.resumeDeletionWithNotice(id: id, planToken: token)
                         print(cliText("deletion-resumed", id))
+                        if let notice { print(notice) }
                     }
                 }
             }
@@ -624,6 +699,8 @@ struct CLI {
             WordPress: [--locale <\(cliText("help.language-code"))>] --admin-user <\(cliText("help.username"))> --admin-email <\(cliText("help.email"))> --admin-password-stdin
           \(cliText("help.dry-run"))
           site delete --id <id> (--dry-run | --yes --plan-token <UUID>) [--delete-folder]
+            [--full-backup [--vault DIR [--allow-shared-vault]] [--output FILE] [--json]]
+            \(cliText("delete-full-help"))
           site archive-local --id <id> (--dry-run | --yes --plan-token <UUID>)
             \(cliText("help.archive"))
           site interrupted-deletions

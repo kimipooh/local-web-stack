@@ -10,7 +10,7 @@ Apple Silicon（arm64）向けのビルド済みアプリは、GitHub Releases �
 
 ソースからビルド・梱包する場合は、[開発ガイド](development.md)を参照してください。
 
-## Local Web Stack 1.2.0 の要件
+## Local Web Stack 1.3.0 の要件
 
 Apple Silicon Mac、macOS 13 以降、[Homebrew](https://brew.sh/ja/) が必要です。新規セットアップでは次のコマンドで Apache、MariaDB 11.8、標準の PHP を導入します。WordPress の新規作成と MAMP からの取り込みには、`brew install wp-cli` で WP-CLI も導入します。Homebrew は `wp-cli` の依存として標準の `php` も導入します。
 
@@ -32,13 +32,13 @@ brew install php
 
 ### MAMP 取り込み用の MySQL
 
-MAMP からの取り込みには、MAMP に同梱されている MySQL を使用します。macOS 版 MAMP 7.6 で取り込みを試しました。取り込みの可否は MySQL の構成やサイトによって異なります。取り込み元に対応する同梱 MySQL で DB のコピーを一時起動し、MariaDB に移すための SQL ダンプを作ります。「環境診断」や `localweb doctor` に表示される `mysql@8.4` は Homebrew の導入状況を示す診断項目です。[MAMP 取り込みの対象と準備](mamp-migration.md#対象と準備)
+MAMP からの取り込みには、MAMP に同梱されている MySQL を使用します。macOS 版 MAMP 7.6 での取り込み試行実績があります。取り込みの可否は MySQL の構成やサイトによって異なります。取り込み元に対応する同梱 MySQL で DB のコピーを一時起動し、MariaDB に移すための SQL ダンプを作ります。「環境診断」や `localweb doctor` に表示される `mysql@8.4` は Homebrew の導入状況を示す診断項目です。[MAMP 取り込みの対象と準備](mamp-migration.md#対象と準備)
 
 ## アプリを開く
 
 依存ソフトを導入したら、`Local Web Stack.app` を開きます。
 
-macOS が起動を止めた場合は、アプリを確認してから「システム設定」の「プライバシーとセキュリティ」を開きます。「このまま開く」が表示されていれば選択します。[Apple の手順](https://support.apple.com/ja-jp/102445)
+配布アプリは ad-hoc 署名済みで、Apple の公証を受けていません。macOS が初回起動を止めた場合は、入手元を確認し、[Apple の手順](https://support.apple.com/ja-jp/102445)に従ってください。「システム設定」→「プライバシーとセキュリティ」に「このまま開く」が表示されていれば選択します。
 
 サービスはアプリが起動します。
 
@@ -67,9 +67,9 @@ WordPress を作る前に、**Loaded Configuration File** に表示された主�
 
 ## DB 管理
 
-phpMyAdmin は `brew install phpmyadmin` で導入できます。PHP-FPM の導入後は「PHP を再検出」で候補を更新し、「DB 管理」の「詳細…」で系列を選びます。 [DB 管理](sites.md#db-admin)
+phpMyAdmin は `brew install phpmyadmin` で導入できます。PHP-FPM の導入後は「PHP を再検出」で候補を更新し、「DB 管理」の「詳細…」で系列を選びます。[DB 管理](sites.md#db-admin)
 
-phpMyAdmin 5.2.3 の公式要件は PHP 7.2.5 以上です。5.2.3 のリリースノートには PHP 8.4／8.5 の一部の非推奨警告への対応が記載されています。 [公式要件](https://docs.phpmyadmin.net/en/release_5_2_3/require.html) · [リリースノート](https://www.phpmyadmin.net/news/2025/10/8/phpmyadmin-523-is-released/)
+phpMyAdmin 5.2.3 の公式要件は PHP 7.2.5 以上です。5.2.3 のリリースノートには PHP 8.4／8.5 の一部の非推奨警告への対応が記載されています。[公式要件](https://docs.phpmyadmin.net/en/release_5_2_3/require.html) · [リリースノート](https://www.phpmyadmin.net/news/2025/10/8/phpmyadmin-523-is-released/)
 
 ⌘Q またはアプリメニューから終了すると、画面上部に「終了を準備中…」と表示されます。保存対象がある場合は「DB の保存を準備中…」と表示されます。保存が始まると「DB を保存中…」に変わり、分かる場合は対象サイト名も表示します。保存対象がなければサービス停止へ進みます。
 
@@ -137,6 +137,8 @@ localweb="/path/to/Local Web Stack.app/Contents/MacOS/localweb"
 ```
 
 ## アプリの入れ替え
+
+**サイトの削除や同名サイトの競合解決が中断している間は、アプリや CLI を旧版に戻したり、旧版で保管庫を操作したりしないでください。** 1.2.0 では、現行版が記録した専用 DB の削除、保留ダンプのある削除、単一 PHP ファイルのサイトの削除、完全バックアップ付きの削除は再開できません。また、競合解決の中断記録を認識できない場合があります。旧版の保管庫操作では、復旧に必要な世代でも保護を解除したり削除したりできてしまいます。入れ替える前に、同じバージョンで画面の案内に従って復旧を完了してください。
 
 「起動と停止」の「停止」または「停止してDBを保存」を押し、アプリを終了します。新しい ZIP を展開し、`/Applications/` または `~/Applications/` の `Local Web Stack.app` を入れ替えてから開きます。データ保存フォルダと各 Mac のローカル root はそのまま使えます。`LOCALWEB_HOME` を使う場合は同じパスを指定します。
 

@@ -1,5 +1,16 @@
 # 変更履歴
 
+## 1.3.0 (2026-12-17)
+
+1.2.0 からの変更点 / Changes since 1.2.0
+
+- サイト詳細の「このサイトのバックアップ…」で完全バックアップを作成し、元の Mac で同じサイトを復元できます。「サイトを複製…」でテスト用のコピーも作れます。 / Use **Site Backups…** in site details to make a full backup and restore the same site on the original Mac. Use **Duplicate Site…** for a test copy.
+- サイト削除前に、アプリは既定で完全バックアップを作成・検証し、保護して残します。CLI では `site delete --full-backup` を使います。DB の削除直前に変更を検出すると停止し、唯一のコピーである保留ダンプは失われません。 / By default, the app creates, verifies and pins a full backup before deleting a site. In the CLI, use `site delete --full-backup`. Deletion stops if the final database check detects changes and preserves any pending dump that is the only copy.
+- 登録が 0 件でも「バックアップと復元…」から保管庫の世代を別のサイトとして復元したり、別の Mac から `.lws` を取り込んだりできます。完全バックアップは暗号化されません。[バックアップガイド](docs/ja/backup.md) / Open **Back Up and Restore…** to restore a vault generation as another site or import a `.lws` file from another Mac, even with an empty site list. Full backups are unencrypted. See the [backup guide](docs/en/backup.md).
+- 元のサイトへの復元が中断した場合は「完全復元の復旧」で再開または巻き戻しができます。復旧まで再公開を防ぎ、ローカル環境の切り替えを延期します。 / **Full Restore Recovery** offers resume or rollback when available. Until recovery finishes, the app prevents the affected site from going live again and defers local environment switches.
+- 別の Mac で同じ ID のサイトを作り直すと、旧 DB を保護するため起動を止めます。旧 DB を退避するか、条件を満たせば削除できます。中断した削除や競合解決は同じバージョンで完了してください。 / If another Mac recreates a site with the same ID, startup stops to protect the earlier local database. Archive it or delete it when eligible. Finish interrupted deletions and conflict resolution with the same version.
+- 「退避データ（このMac）」で退避した DB やサイト削除時の SQL を確認し、SQL の書き出しや退避データの削除ができます。 / **Archived data (this Mac)** lets you inspect local archives and SQL saved at site deletion, export SQL and delete archives.
+
 ## 1.2.0 (2026-12-13)
 
 1.0.0 からの変更点 / Changes since 1.0.0

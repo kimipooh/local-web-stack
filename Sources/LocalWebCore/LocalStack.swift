@@ -3,7 +3,7 @@ import Darwin
 import OSLog
 
 public struct LocalStack: Sendable {
-    public static let version = "1.2.0"
+    public static let version = "1.3.0"
     let layout: Layout
     let pageMonitor = PageResponseMonitor()
     let databaseAdminRuntime = DatabaseAdminRuntime()
@@ -12,7 +12,11 @@ public struct LocalStack: Sendable {
     #if DEBUG
     var adminWebProcessCheck: (@Sendable (ProcessIdentity) -> RecordedProcessState)?
     var adminWebDirectoriesCreated: (@Sendable () throws -> Void)?
+    var importStagingDevice: dev_t?
     var backupCheckpoint: (@Sendable (String) -> Void)?
+    var resolutionCheckpoint: (@Sendable (ResolutionPhase, ResolutionBoundary) throws -> Void)?
+    var resolutionFault: (@Sendable (ResolutionFault) throws -> Void)?
+    var resolutionFreeSpace: (@Sendable () -> UInt64)?
     var deletionCheckpoint: (@Sendable (String) throws -> Void)?
     #endif
 
@@ -21,6 +25,10 @@ public struct LocalStack: Sendable {
     }
 
     public func initialize(sharedRoot: URL) throws {
+        try initialize(sharedRoot: sharedRoot, fromDashboard: false)
+    }
+
+    package func initialize(sharedRoot: URL, fromDashboard: Bool) throws {
         let shared = canonical(sharedRoot.standardizedFileURL)
         guard !inside(shared, layout.root), !inside(layout.root, shared), layout.root.path != "/" else {
             throw LocalWebError(StoredMessage("stack.use-separate-directories-local-root-data-folder"))
@@ -30,6 +38,7 @@ public struct LocalStack: Sendable {
         guard let brew = Discovery.brewPrefix() else { throw LocalWebError(StoredMessage("stack.homebrew-was-not-found")) }
         try directory(layout.root, privateAccess: true)
         try locked {
+            if fromDashboard { try requireNoFullRestoreJournals() }
             for name in ["config", "mariadb", "run", "logs", "state", "dumps-staging", "backups"] {
                 let folder = layout.root.appending(path: name)
                 try requireRealDirectory(folder, mayBeMissing: true)
@@ -112,7 +121,7 @@ public struct LocalStack: Sendable {
             try requireNoDeletion(sites[index])
             let original = try SiteRegistry.identified(sites[index], in: settings)
             let latest = try SiteRegistry(settings)
-            guard let row = latest.sites.firstIndex(of: original) else { throw CreationMismatch() }
+            guard let row = latest.sites.firstIndex(of: original) else { throw CreationMismatch(cause: .registrationChanged) }
             sites[index] = original
             sites[index].php = series
             try update(sites, changed: sites[index], settings: settings, available: available,
@@ -145,6 +154,7 @@ public struct LocalStack: Sendable {
             let store = GenerationStore(site: site, settings: settings, layout: layout)
             let state = try store.state()
             let backup = layout.backups.appending(path: "restore-\(UUID().uuidString)")
+            try requireNoResolution(site)
             try store.checkOwnership { try localDatabaseExists(site, in: settings) }
             try requireNoDeletion(site)
             let history = try store.scan()
@@ -169,22 +179,26 @@ public struct LocalStack: Sendable {
     func startLocked(site id: String?, expected: Site? = nil,
                      latestRecovery: (local: String, latest: String, fingerprint: String, backup: URL)? = nil,
                      reviewedBranch: (generation: String, fingerprint: String)? = nil,
-                     didRestore: () -> Void = {}) throws {
+                     resolution: ResolutionRun? = nil, didRestore: () -> Void = {}) throws {
         cleanComparisonFiles()
         let settings = try settings()
         let sites = try readSites(settings, selecting: id)
         let requested = try selectSites(sites, id: id)
-        for site in requested { try requireNoBackupRestore(site.id) }
-        if let expected, requested.first != expected { throw CreationMismatch() }
+        for site in requested {
+            try requireNoResolution(site, allowing: resolution?.record)
+            try requireNoBackupRestore(site.id)
+        }
+        if let expected, requested.first != expected { throw CreationMismatch(cause: .registrationChanged) }
         let available = installations(settings)
         let database = Database(settings: settings, layout: layout)
         var active = try publicationState()
         let candidates = id == nil ? requested : sites.filter { active.sites.contains($0.id) || $0.id == id }
         let publication = Publication(candidates, settings: settings, available: Set(available.keys))
         active.recordHtaccess(publication, checked: candidates)
-        let configuration = try validateStart(settings, publication: publication, available: available)
+        let configuration = try validateStart(settings, publication: publication, available: available,
+                                              initialize: resolution == nil)
         let needsDatabase = publication.sites.contains { $0.database != nil }
-        try recoverUnswappedRestores(checkDatabase: needsDatabase)
+        if resolution == nil { try recoverUnswappedRestores(checkDatabase: needsDatabase) }
         if active.currentMode != .site {
             active.mode = .site
             active.php = nil
@@ -193,13 +207,13 @@ public struct LocalStack: Sendable {
         var errors: [String] = []
         if needsDatabase {
             do {
-                try startDatabase(database, started: &started)
+                try startDatabase(database, started: &started, purpose: resolution == nil ? .allowInstallation : .saveExisting)
             } catch {
                 throw rollback(started, failure: "mariadb", error: error)
             }
         }
         for site in requested {
-            let saveFailed = active.recordedError(for: site.id)?.saveFailure != nil
+            let saveFailed = active.saveFailed(site.id) != false
             active.sites.remove(site.id)
             active.setError(nil, for: site.id)
             if let reason = site.multisitePortIssue(in: settings) {
@@ -208,13 +222,21 @@ public struct LocalStack: Sendable {
             }
             guard publication.problems[site.id] == nil else { continue }
             do {
-                try recoverRestore(for: site)
-                try requireNoDeletion(site)
-                if site.database == nil, needsIdentityCheck(site) { throw CreationMismatch() }
-                let site = try SiteRegistry.identified(site, in: settings)
+                if resolution == nil { try recoverRestore(for: site) }
+                try requireNoDeletion(site, allowing: resolution?.record)
+                if site.database == nil, needsIdentityCheck(site) { throw CreationMismatch(cause: .unknownOrigin) }
+                let site = try resolution == nil ? SiteRegistry.identified(site, in: settings) : site
                 if site.database != nil {
                     let store = GenerationStore(site: site, settings: settings, layout: layout)
-                    var state = try store.ownedState { try database.contains(site) }
+                    try resolution?.checkStart(store, database: database)
+                    var state: GenerationState
+                    if resolution != nil {
+                        try store.requireCurrentRegistration()
+                        try store.checkOwnership { try database.contains(site) }
+                        state = try store.state()
+                    } else {
+                        state = try store.ownedState { try database.contains(site) }
+                    }
                     if let recovery = latestRecovery {
                         let history = try store.scan()
                         guard state.generation == recovery.local, history.fingerprint == recovery.fingerprint, try database.contains(site),
@@ -237,6 +259,7 @@ public struct LocalStack: Sendable {
                         }
                         let protectBackup = state.unsaved || state.pending != nil || saveFailed
                         if let pending = state.pending {
+                            guard resolution == nil else { throw ResolutionFailureKind.reviewChanged }
                             guard (try? store.verified(pending.id).matchesPublication(pending)) == true else {
                                 throw LocalWebError(StoredMessage("stack.save-incomplete-retry-save"))
                             }
@@ -245,38 +268,45 @@ public struct LocalStack: Sendable {
                         }
                         let history = try store.scan()
                         let decision = history.decision(state, databaseExists: try database.contains(site))
+                        try resolution?.requireDecision(decision)
                         if let reviewedBranch {
                             guard state.generation == reviewedBranch.generation,
                                   state.selectedHistory == reviewedBranch.fingerprint,
-                                  history.fingerprint == reviewedBranch.fingerprint, decision == .local else {
+                                  history.fingerprint == reviewedBranch.fingerprint, decision == .local,
+                                  try store.startBlockers(state: state, history: history, ownershipError: nil, observed: true,
+                                                          journals: StartJournals(self), sites: sites).isEmpty else {
                                 throw LocalWebError(StoredMessage("stack.branch-selection-changed"))
                             }
                         }
                         switch decision {
                         case .local:
                             try store.requireCurrentRegistration()
-                            try database.prepare([site])
+                            if resolution == nil { try database.prepare([site]) }
                         case .blocked(let reason):
                             throw LocalWebError(reason)
                         case .restore(let generation):
                             try restoreGeneration(generation, store: store, database: database,
-                                                  protectBackup: protectBackup, automatic: true)
+                                                  protectBackup: protectBackup, automatic: true, resolution: resolution)
+                            try resolution?.didRestore(store)
                             state = try store.state()
                         }
                     }
+                    try resolution?.willStart(store)
                     state.unsaved = true
                     try store.write(state)
                 }
                 active.sites.insert(site.id)
             } catch {
+                if resolution != nil { throw error }
                 active.setError(StoredMessage(error), for: site.id)
                 errors.append("\(site.id): \(error.localizedDescription)")
             }
         }
+        if let resolution, !active.sites.contains(resolution.record.siteID) { throw ResolutionFailureKind.start }
         if id == nil { active.sites.formIntersection(Set(requested.map(\.id))) }
         do {
             try applyPublication(active, sites: sites, settings: settings, available: available,
-                                 started: &started, configuration: configuration, skipped: { errors.append($0) })
+                                 started: &started, configuration: configuration, resolution: resolution, skipped: { errors.append($0) })
         } catch {
             // A rejected generation must never keep serving through a previous Apache configuration.
             if !errors.isEmpty { try? stop("apache") }
@@ -290,6 +320,7 @@ public struct LocalStack: Sendable {
         try locked {
             let settings = try settings()
             let sites = try readSites(settings)
+            try requireNoResolutions()
             for site in sites { try requireNoBackupRestore(site.id) }
             var active = try publicationState()
             if owned(readRecord("apache", layout)) != nil, !active.sites.isEmpty {
@@ -340,21 +371,25 @@ public struct LocalStack: Sendable {
             let store = GenerationStore(site: site, settings: settings, layout: layout)
             var active = try publicationState()
             var report = DatabaseSaveReport()
+            let pending = active.saveFailed(id) == nil ? try store.state().pending : nil
+            var completedRetry = false
             do {
                 var cleanup: String?
-                if let generation = try saveSnapshotLocked(site: id, retrying: active.recordedError(for: id)?.saveFailure != nil,
+                if let generation = try saveSnapshotLocked(site: id, retrying: active.saveFailed(id) == true,
                                                           onCleanup: { cleanup = $0 }) {
+                    // The retry returned only after publishing and committing the local state.
+                    completedRetry = pending?.matchesPublication(generation) == true
                     recordSave(generation, store: store, in: &report)
                     if let cleanup { report.messages.append(cleanup) }
                 }
             } catch {
-                active.setError(.localized(SaveFailure.key, [StoredMessage(error)]), for: id)
+                active.setSaveError(StoredMessage(error), for: id)
                 try encode(active, to: publicationFile)
                 let detail = "\(site.name) (\(id)): \(error.localizedDescription)"
                 if error is MariaDBRestartRequired { throw MariaDBRestartRequired(detail) }
                 throw LocalWebError(detail)
             }
-            if active.recordedError(for: id)?.saveFailure != nil {
+            if active.saveFailed(id) == true || completedRetry {
                 active.setError(nil, for: id)
                 try encode(active, to: publicationFile)
             }
@@ -368,6 +403,7 @@ public struct LocalStack: Sendable {
         guard let selectedSite = try selectSites(readSites(settings, selecting: id), id: id).first, selectedSite.database != nil else {
             throw LocalWebError(StoredMessage("generations.specify-site-that-uses-database"))
         }
+        try requireNoResolution(selectedSite)
         try recoverUnswappedRestores()
         try requireNoBackupRestore(selectedSite.id)
         try recoverRestore(for: selectedSite)
@@ -420,9 +456,24 @@ public struct LocalStack: Sendable {
                             savingSite: (String) -> Void = { _ in }) throws -> DatabaseSaveReport {
         cleanComparisonFiles()
         let settings = try settings()
-        try recoverUnswappedRestores()
         let sites = try readSites(settings, selecting: id)
-        let selected = try selectSites(sites, id: id).filter { stoppingSites?.contains($0.id) ?? true }
+        guard let records = try? resolutionRecords() else { throw LocalWebError(StoredMessage("resolution.pending")) }
+        var report = DatabaseSaveReport()
+        let selected = try selectSites(sites, id: id).filter { site in
+            guard stoppingSites?.contains(site.id) ?? true else { return false }
+            if !entryIsMissing(try backupJournal(site.id)) {
+                if id != nil { try requireNoBackupRestore(site.id) }
+                report.skipFullRestore(site)
+                return false
+            }
+            if !resolutionBlocks(site, records: records) { return true }
+            if id != nil { throw LocalWebError(StoredMessage("resolution.pending")) }
+            report.skippedSave = true
+            report.messages.append(coreText("stack.skipped-save", site.name, site.id, coreText("resolution.pending")))
+            return false
+        }
+        if report.skippedSave && selected.isEmpty { return report }
+        try recoverUnswappedRestores()
         for site in selected { try requireNoBackupRestore(site.id) }
         let writable = try databaseSaveRegistrations()
         let managed = try !adminUsers("stack").isEmpty
@@ -434,17 +485,16 @@ public struct LocalStack: Sendable {
         let available = installations(settings)
         var started: [String] = []
         var errors: [String] = []
-        var report = DatabaseSaveReport()
         var needsRestart = false
         for site in selected where needsIdentityCheck(site) || (try? restoreEntry(id: site.id)) != nil {
             do {
                 try recoverRestore(for: site)
                 try requireNoDeletion(site)
-                guard site.database != nil else { throw CreationMismatch() }
+                guard site.database != nil else { throw CreationMismatch(cause: .unknownOrigin) }
                 let site = try SiteRegistry.identified(site, in: settings)
                 let store = GenerationStore(site: site, settings: settings, layout: layout)
                 var state = try store.ownedState { try localDatabaseExists(site, in: settings) }
-                let retrying = dashboard && active.recordedError(for: site.id)?.saveFailure != nil
+                let retrying = dashboard && active.saveFailed(site.id) == true
                 savingSite(site.name)
                 var saved: Generation?
                 var cleanupMessages: [String] = []
@@ -501,9 +551,7 @@ public struct LocalStack: Sendable {
                 report.messages.append(coreText("stack.skipped-save", site.name, site.id, mismatch.localizedDescription))
             } catch {
                 if error is MariaDBRestartRequired { needsRestart = true }
-                let failure = StoredMessage.localized(SaveFailure.key, [StoredMessage(error)])
-                let reason = failure.display
-                active.setError(failure, for: site.id)
+                let reason = active.setSaveError(StoredMessage(error), for: site.id).display
                 let label = dashboard ? "\(site.name) (\(site.id))" : site.id
                 errors.append("\(label): \(reason)")
             }
@@ -547,7 +595,7 @@ public struct LocalStack: Sendable {
                     if case .blocked(let reason) = history.decision(state, databaseExists: databaseExists) { line += "  \(reason.display)" }
                 } catch { line += "  \(error.localizedDescription)" }
                 for warning in history.uploadWarnings { line += "  \(warning)" }
-                if let error = active.recordedError(for: site.id)?.display, !line.contains(error) { line += "  \(error)" }
+                if let error = active.statusText(site.id), !line.contains(error) { line += "  \(error)" }
                 return line
             }
         }
@@ -566,6 +614,7 @@ public struct LocalStack: Sendable {
             guard let selectedSite = try selectSites(sites, id: id).first, selectedSite.database != nil else {
                 throw LocalWebError(StoredMessage("generations.specify-site-that-uses-database"))
             }
+            try requireNoResolution(selectedSite)
             try recoverUnswappedRestores()
             try requireNoBackupRestore(selectedSite.id)
             try recoverRestore(for: selectedSite)
@@ -590,7 +639,7 @@ public struct LocalStack: Sendable {
                 throw LocalWebError(StoredMessage("retention.pruned-generation", generation))
             }
             var active = try publicationState()
-            let protectBackup = local.unsaved || active.recordedError(for: id)?.saveFailure != nil
+            let protectBackup = local.unsaved || active.saveFailed(id) != false
             active.sites.remove(id)
             try drainApache()
             var started: [String] = []
@@ -717,7 +766,8 @@ public struct LocalStack: Sendable {
         guard let selectedSite = try selectSites(sites, id: id).first, let name = selectedSite.database else {
             throw LocalWebError(StoredMessage("generations.specify-site-that-uses-database"))
         }
-        if let expected, expected != selectedSite { throw CreationMismatch() }
+        if let expected, expected != selectedSite { throw CreationMismatch(cause: .registrationChanged) }
+        try requireNoResolution(selectedSite)
         try recoverUnswappedRestores()
         try requireNoBackupRestore(selectedSite.id)
         try recoverRestore(for: selectedSite)
@@ -781,7 +831,7 @@ public struct LocalStack: Sendable {
                         guard eventually(seconds: 12, {
                             serviceProcessState(expectedDatabase) == .stopped
                         }),
-                              readRecord(service, layout)?.process == expectedDatabase else { throw CreationMismatch() }
+                              readRecord(service, layout)?.process == expectedDatabase else { throw CreationMismatch(cause: .serviceUnavailable) }
                         try removeIfPresent(layout.record(service))
                     } else { try stop(service, expecting: expectedDatabase) }
                 } else { try stop(service) }
@@ -796,6 +846,12 @@ public struct LocalStack: Sendable {
     }
 
     public func status(checkPages: Bool = false, detectedPHP: [PHPInstallation]? = nil) async throws -> StackStatus {
+        try await status(checkPages: checkPages, detectedPHP: detectedPHP, dashboard: nil)
+    }
+
+    // Only the GUI may carry forward an explicit recheck of the same saved diagnostic.
+    package func status(checkPages: Bool, detectedPHP: [PHPInstallation]?,
+                        dashboard: DashboardConfiguration?) async throws -> StackStatus {
         let settings = try settings()
         let sites = try readSites(settings)
         let available = Set((detectedPHP ?? Discovery.php(in: settings.brewPrefix)).filter { $0.fpm != nil }.map(\.series))
@@ -818,8 +874,11 @@ public struct LocalStack: Sendable {
                 group.addTask {
                     await onBackground {
                         let missingPHP = site.php.flatMap { available.contains($0) ? nil : coreText("configuration.php-fpm-was-not-found", $0) }
-                        if let problem = site.multisitePortIssue(in: settings) ?? active.recordedError(for: site.id)?.display
-                            ?? missingPHP ?? active.htaccessProblems?[site.id]?.display(for: site) {
+                        let saved = active.htaccessProblems?[site.id]
+                        let cleared = dashboard?.sharedRoot == settings.sharedRoot &&
+                            dashboard?.sites.first { $0.id == site.id }?.clearedHtaccess == saved
+                        if let problem = site.multisitePortIssue(in: settings) ?? active.statusText(site.id)
+                            ?? missingPHP ?? (cleared ? nil : saved?.display(for: site)) {
                             return SiteStatus(id: site.id, php: site.php, version: nil, error: problem,
                                               requiresReview: site.multisitePortIssue(in: settings).map { _ in true })
                         }
@@ -901,45 +960,109 @@ public extension LocalStack {
 
     func startReviewedBranchForDashboard(site id: String, generation: String, fingerprint: String) throws {
         try locked {
-            try startLocked(site: id, reviewedBranch: (generation, fingerprint))
+            let settings = try settings()
+            let sites = try SiteRegistry(settings).sites
+            let site = try selectSites(sites, id: id)[0]
+            let store = GenerationStore(site: site, settings: settings, layout: layout)
+            let state = try store.state()
+            let history = try store.scan()
+            try store.checkOwnership { try localDatabaseExists(site, in: settings) }
+            guard try !databaseOperationIsActive(layout.root.appending(path: ".db-admin.lock")),
+                  state.generation == generation, state.selectedHistory == fingerprint, history.fingerprint == fingerprint,
+                  try store.startBlockers(state: state, history: history, ownershipError: nil, observed: nil,
+                                          journals: StartJournals(self), sites: sites).isEmpty,
+                  Publication([site], settings: settings, available: Set(installations(settings).keys)).problems.isEmpty
+            else { throw LocalWebError(StoredMessage("stack.branch-selection-changed")) }
+            try startLocked(site: id, expected: site, reviewedBranch: (generation, fingerprint))
         }
     }
 
     func dashboard() throws -> DashboardConfiguration? {
+        try dashboard(deadline: nil)
+    }
+
+    package func dashboard(deadline: ContinuousClock.Instant?, recheckHtaccess: Bool = false,
+                           previous: DashboardConfiguration? = nil) throws -> DashboardConfiguration? {
         guard fs.fileExists(atPath: layout.settings.path) else { return nil }
-        return try locked {
+        return try withLocalLock(at: layout.root.appending(path: ".lock"), deadline: deadline, existingOnly: true) {
             let settings = try settings()
             let active = try publicationState()
-            let interrupted = try interruptedRestores()
+            let journals = try StartJournals(self)
+            let interrupted = journals.restores.entries.map(\.record.site)
             let database = Database(settings: settings, layout: layout)
             let dbRunning = owned(readRecord("mariadb", layout)) != nil
-            // Dashboard refreshes must not start MariaDB just to inspect a site.
+            let busy = try databaseOperationIsActive(layout.root.appending(path: ".db-admin.lock"))
+            // Use the verified socket probe without creating a password options file.
             func observedDatabase(_ site: Site) -> Bool? {
-                guard site.database != nil else { return false }
-                guard dbRunning else { return nil }
-                return try? database.contains(site)
+                guard let schema = site.database else { return false }
+                guard dbRunning, !busy, let result = try? database.databaseAdminQuery(
+                    "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '\(schema)';"
+                ), result.ok else { return nil }
+                return result.text.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
             }
-            let registry = try SiteRegistry(settings, allowSharedDatabase: true)
-            try reconcileRemovedDatabaseGrants(registry.sites, settings: settings)
+            let registry: SiteRegistry
+            do { registry = try SiteRegistry(settings, allowSharedDatabase: true) }
+            catch where !journals.deletions.entries.isEmpty {
+                // Keep the record-only recovery action reachable without offering any sites.
+                return DashboardConfiguration(documentRoot: settings.htdocs, accessURL: settings.siteURL,
+                    sharedRoot: settings.sharedRoot, sitePort: settings.sitePort, healthPort: settings.healthPort,
+                    interruptedRestores: interrupted, recoveryProblems: journals.deletions.problems + journals.restores.problems
+                        + [coreText("siteRegistry.cannot-read-site-registry")],
+                    interruptedDeletions: journals.deletions.entries.map(\.record.siteID), sites: [])
+            }
+            let available = registry.sites.contains { $0.php != nil } ? Set(installations(settings).keys) : []
             let sites = registry.sites.map { site in
                 let url = URL(string: site.webPath(in: settings), relativeTo: settings.siteURL)!.absoluteURL
                 let store = GenerationStore(site: site, settings: settings, layout: layout)
+                let observed = observedDatabase(site)
                 let ownershipError: Error?
                 do {
-                    try store.checkOwnership { observedDatabase(site) == true }
+                    try store.checkOwnership { observed == true }
                     ownershipError = nil
                 } catch {
                     ownershipError = error
                 }
                 let canArchive = ownershipError is CreationMismatch
                 let canAdopt = site.isLegacyCreation && site.database != nil && (canArchive || interrupted.contains(site.id)) &&
-                    (try? adoptionTarget(site.id, proposed: UUID(), databaseExists: observedDatabase)) != nil
+                    (try? adoptionTarget(site.id, proposed: UUID(), databaseExists: { _ in observed })) != nil
+                let local = Result { try store.state() }
+                let shared = Result { try site.database == nil ? GenerationHistory() : store.scan() }
+                var state = try? local.get()
+                let saveKnown = state != nil
+                if !saveKnown, let mismatch = ownershipError as? CreationMismatch,
+                   case .differentCreations = mismatch.cause,
+                   let data = try? SiteBackupArchive.input(store.stateFile).readToEnd() {
+                    state = try? GenerationState.forReview(data).value
+                }
+                let history = try? shared.get()
+                var reasons = store.startBlockers(state: state, history: history, ownershipError: ownershipError,
+                                                  observed: observed, journals: journals, sites: registry.sites)
+                if !saveKnown, state != nil {
+                    reasons.removeAll { $0 == .unsaved }
+                    reasons.append(.unknownSaveState)
+                }
+                if busy { reasons.append(.busy) }
+                let saved = active.htaccessProblems?[site.id]
+                var cleared: HtaccessProblem?
+                if let saved, saved.display(for: site) != nil {
+                    if recheckHtaccess {
+                        if Publication([site], settings: settings, available: available).problems.isEmpty { cleared = saved }
+                    } else if previous?.sharedRoot == settings.sharedRoot,
+                              previous?.sites.first(where: { $0.id == site.id })?.clearedHtaccess == saved {
+                        cleared = saved
+                    }
+                }
+                if site.multisitePortIssue(in: settings) != nil || site.php.map({ !available.contains($0) }) == true ||
+                    (dbRunning && !busy && observed == nil) || (saved?.display(for: site) != nil && cleared == nil) {
+                    reasons.append(.serviceUnavailable)
+                }
+                let blockers = StartBlocker.ordered(reasons)
                 let generations: SiteGenerations?
                 if site.database != nil {
                     do {
                         if let ownershipError { throw ownershipError }
-                        let state = try store.state()
-                        let history = try store.scan()
+                        let state = try local.get()
+                        let history = try shared.get()
                         let decision = history.decision(state, databaseExists: state.generation != nil || state.unsaved)
                         let reason: String?
                         if case .blocked(let message) = decision { reason = message.display }
@@ -956,8 +1079,9 @@ public extension LocalStack {
                                 },
                             latest: history.heads.count == 1 ? history.heads.first.flatMap { history.records[$0] }.map(GenerationSummary.init) : nil,
                             heads: history.heads, fingerprint: history.fingerprint,
-                            canStartFromLatest: observedDatabase(site) != false && !interrupted.contains(site.id) &&
+                            canStartFromLatest: observed != false && !interrupted.contains(site.id) &&
                                 history.latestForUnsavedRecovery(state) != nil,
+                            canRetryPending: blockers == [.pendingDump, .missingManifest] && store.canRetryPending(state),
                             uploadWarnings: history.uploadWarnings,
                             adoptedBranch: history.heads.count > 1 && decision == .local
                                 ? state.generation.flatMap { history.records[$0] }.map(GenerationSummary.init) : nil)
@@ -969,17 +1093,26 @@ public extension LocalStack {
                 } else {
                     generations = nil
                 }
+                var restoreRefusal: String?
+                do { try requireRestoreDestination(site, settings: settings, registry: registry) }
+                catch { restoreRefusal = BackupFailure.safeMessage(error)?.display ?? StartBlocker.unverifiedIdentity.guidance }
                 return DashboardSite(id: site.id, name: site.name, php: site.php, usesDatabase: site.database != nil,
                                      url: url, published: active.sites.contains(site.id) && site.multisitePortIssue(in: settings) == nil,
                                      generations: generations,
                                      lastError: site.multisitePortIssue(in: settings) ?? active.recordedError(for: site.id).map { redacted($0.display) },
-                                     recordedSaveFailure: active.recordedError(for: site.id)?.saveFailure.map(redacted),
-                                     canAdoptLocalData: canAdopt, canArchiveLocalData: canArchive, kind: site.kind)
+                                     recordedSaveFailure: active.saveFailed(site.id) == true ? active.recordedError(for: site.id).map { redacted($0.display) } : nil,
+                                     canAdoptLocalData: canAdopt, canArchiveLocalData: canArchive, kind: site.kind,
+                                     restoreRefusal: restoreRefusal,
+                                     backupReview: try? BackupSiteReview(site: site, settings: settings),
+                                     startBlocker: blockers.first, secondaryBlockers: Array(blockers.dropFirst()),
+                                     comparison: RecreationComparison(site, state: state, history: history, saveStateKnown: saveKnown),
+                                     clearedHtaccess: cleared)
             }
             return DashboardConfiguration(documentRoot: settings.htdocs, accessURL: settings.siteURL,
                                           sharedRoot: settings.sharedRoot, sitePort: settings.sitePort,
                                           healthPort: settings.healthPort, interruptedRestores: interrupted,
-                                          recoveryProblems: try recoveryProblems(), interruptedDeletions: try deletionRecords().map(\.siteID),
+                                          recoveryProblems: journals.deletions.problems + journals.restores.problems,
+                                          interruptedDeletions: journals.deletions.entries.map(\.record.siteID),
                                           sites: sites)
         }
     }
@@ -1034,10 +1167,15 @@ public extension LocalStack {
     }
 
     func setPorts(site: UInt16, health: UInt16) throws {
+        try setPorts(site: site, health: health, fromDashboard: false)
+    }
+
+    package func setPorts(site: UInt16, health: UInt16, fromDashboard: Bool) throws {
         guard site >= 1024, health >= 1024, site != health else {
             throw LocalWebError(StoredMessage("stack.choose-different-ports-between-1024-65535"))
         }
         try locked {
+            if fromDashboard { try requireNoFullRestoreJournals() }
             let settings = try settings()
             guard owned(readRecord("apache", layout)) == nil else {
                 throw LocalWebError(StoredMessage("stack.stop-published-sites-before-changing-ports"))
@@ -1120,13 +1258,18 @@ public extension LocalStack {
     }
 
     private func shutdownSaveSites(_ settings: Settings, active: PublishedSites,
-                                   retrying failedSites: Set<String>) throws -> [Site] {
+                                   retrying failedSites: Set<String>, skipped: (Site) -> Void = { _ in }) throws -> [Site] {
         let writable = try databaseSaveRegistrations()
+        guard let records = try? resolutionRecords() else { throw LocalWebError(StoredMessage("resolution.pending")) }
         return try readSites(settings).filter { site in
-            guard let schema = site.database else { return false }
+            guard let schema = site.database, !resolutionBlocks(site, records: records) else { return false }
+            if !entryIsMissing(try backupJournal(site.id)) {
+                skipped(site)
+                return false
+            }
             if writable[schema] == site.id + ":" + (site.creationId?.uuidString ?? "") { return true }
             if active.sites.contains(site.id) || failedSites.contains(site.id) ||
-                active.recordedError(for: site.id)?.saveFailure != nil { return true }
+                active.saveFailed(site.id) == true { return true }
             let store = GenerationStore(site: site, settings: settings, layout: layout)
             // A state that cannot be read must reach the save path and report the error.
             guard let state = try? store.state() else { return true }
@@ -1157,20 +1300,25 @@ public extension LocalStack {
                 }
                 let legacyWeb = legacyDatabaseAdminNotice()
                 if quitting && hasAdminWebRecords && legacyWeb == nil { try stopDatabaseAdminLocked() }
-                var initialCandidates = try saveChanges ? shutdownSaveSites(settings(), active: publicationState(), retrying: failedSites) : []
+                var skipped: [Site] = []
+                func candidatesForShutdown() throws -> [Site] {
+                    skipped.removeAll()
+                    return try shutdownSaveSites(settings(), active: publicationState(), retrying: failedSites) { skipped.append($0) }
+                }
+                var initialCandidates = try saveChanges ? candidatesForShutdown() : []
                 var attempted = Set(initialCandidates.map(\.id))
                 let frozen: (lock: MariaDBReadLock, process: ProcessIdentity)?
                 do { frozen = try quitting && saveChanges ? freezeManagedWritesForShutdown() : nil }
                 catch { throw ShutdownSaveFailure(attemptedSites: attempted, errorDescription: error.localizedDescription, requiresDatabaseRestart: false) }
                 defer { frozen?.lock.release() }
                 if frozen != nil {
-                    initialCandidates = try shutdownSaveSites(settings(), active: publicationState(), retrying: failedSites)
+                    initialCandidates = try candidatesForShutdown()
                     attempted.formUnion(initialCandidates.map(\.id))
                 }
                 var confirmed: [Site] = []
                 var published: [String: Site] = [:]
                 let held = try quitting ? verifiedHeldDatabaseForQuit() : nil
-                if let held, let frozen, frozen.process != held { throw CreationMismatch() }
+                if let held, let frozen, frozen.process != held { throw CreationMismatch(cause: .serviceUnavailable) }
                 let expectedDatabase = frozen?.process ?? held
 
                 quitLog.info("Shutdown acquired stack lock")
@@ -1200,6 +1348,7 @@ public extension LocalStack {
                         }
                     }
                 }
+                for site in skipped { report.skipFullRestore(site) }
                 progress(.stopping)
                 quitLog.info("Stopping stack services")
                 do {
@@ -1211,7 +1360,12 @@ public extension LocalStack {
                 if quitting {
                     try removeIfPresent(databaseHoldFile)
                     if frozen != nil {
-                        let remaining = try acknowledgeDatabaseSaves(confirmed)
+                        // Retain the skipped owner's write marker on disk for the next save.
+                        let remaining = try acknowledgeDatabaseSaves(confirmed).filter { schema, owner in
+                            !skipped.contains { site in
+                                site.database == schema && site.creationId.map { owner == site.id + ":" + $0.uuidString } == true
+                            }
+                        }
                         guard remaining.isEmpty else {
                             throw ShutdownSaveFailure(attemptedSites: attempted, errorDescription: coreText("dbAdmin.unresolved-saves", remaining.keys.sorted().joined(separator: ", ")), requiresDatabaseRestart: false)
                         }
@@ -1271,7 +1425,6 @@ extension LocalStack {
             try SiteRegistry.requireNoLegacyData(id, in: settings, layout: layout)
         }
         if let target { try registry.requireSupportedID(target) }
-        try reconcileRemovedDatabaseGrants(registry.sites, settings: settings)
         return registry.sites
     }
 
@@ -1289,12 +1442,21 @@ extension LocalStack {
             .map { ($0.series, $0) })
     }
 
-    func locked<T>(wait: Bool = true, _ body: () throws -> T) throws -> T {
-        try withLocalLock(at: layout.root.appending(path: ".lock"), wait: wait, body)
+    func locked<T>(wait: Bool = true, deadline: ContinuousClock.Instant? = nil, _ body: () throws -> T) throws -> T {
+        try withLocalLock(at: layout.root.appending(path: ".lock"), wait: wait, deadline: deadline, body)
     }
 
-    func withLocalLock<T>(at file: URL, wait: Bool = true, deadline: ContinuousClock.Instant? = nil, _ body: () throws -> T) throws -> T {
-        let fd = open(file.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    func withLocalLock<T>(at file: URL, wait: Bool = true, deadline: ContinuousClock.Instant? = nil,
+                          existingOnly: Bool = false, _ body: () throws -> T) throws -> T {
+        // A dashboard read no longer creates the lock that subsequent read-only
+        // queries (including the vault destination) used to find in an empty root.
+        // Reject the snapshot if a writer appears. Never bypass a vault lock.
+        if existingOnly, file == layout.root.appending(path: ".lock"), entryIsMissing(file) {
+            do { return try observingDatabaseLocks([file]) { _ in try body() } }
+            catch is DatabaseObservationBusy { throw LocalLockTimeout() }
+        }
+        let mode = existingOnly ? O_RDONLY : O_CREAT | O_RDWR
+        let fd = open(file.path, mode | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw LocalWebError(StoredMessage("stack.cannot-open-local-root-run-init-set")) }
         defer { close(fd) }
         while flock(fd, LOCK_EX | (wait && deadline == nil ? 0 : LOCK_NB)) != 0 {
@@ -1322,12 +1484,16 @@ extension LocalStack {
     ) throws -> T {
         // An uninitialized root has no runtime directory or lock to inspect.
         guard !entryIsMissing(layout.run) || !entryIsMissing(layout.root.appending(path: ".lock")) else {
+            try requireNoFullRestoreJournals()
+            try requireNoResolutions()
             guard entryIsMissing(layout.settings) else {
                 throw LocalWebError(StoredMessage("environment.cannot-check-services"))
             }
             return try body()
         }
         let result = try locked(wait: false) {
+            try requireNoFullRestoreJournals()
+            try requireNoResolutions()
             let fpm: [String]
             if entryIsMissing(layout.run) {
                 guard entryIsMissing(layout.settings) else {
@@ -1374,15 +1540,15 @@ extension LocalStack {
             if isFPM(service), !pools.contains(service) { throw LocalWebError(StoredMessage("dbAdmin.shutdown-unverified", service)) }
         }
         for service in pools {
-            guard let record = readRecord(service, layout) else { throw CreationMismatch() }
+            guard let record = readRecord(service, layout) else { throw CreationMismatch(cause: .serviceUnavailable) }
             if let process = record.process {
                 switch checkRecordedProcess(process) {
                 case .running: try requireServiceOrigin(service, files: layout, process: process)
                 case .unknown: throw LocalWebError(StoredMessage("dbAdmin.shutdown-unverified", service))
                 case .stopped:
-                    if !entryIsMissing(layout.pid(service)) { throw CreationMismatch() }
+                    if !entryIsMissing(layout.pid(service)) { throw CreationMismatch(cause: .serviceUnavailable) }
                 }
-            } else if !entryIsMissing(layout.pid(service)) { throw CreationMismatch() }
+            } else if !entryIsMissing(layout.pid(service)) { throw CreationMismatch(cause: .serviceUnavailable) }
         }
         return pools
     }
@@ -1521,8 +1687,13 @@ extension LocalStack {
     }
 
     func applyApache(_ settings: Settings, publication: Publication, started: inout [String],
-                     htdocs: HtdocsPublication? = nil, sharedApache: Data? = nil,
-                     commit: () throws -> Void) throws {
+                     htdocs: HtdocsPublication? = nil, sharedApache: Data? = nil, admitting: String? = nil,
+                     resolution: ResolutionRun? = nil, commit: () throws -> Void) throws {
+        if htdocs != nil {
+            try requireNoFullRestoreJournals()
+            try requireNoResolutions()
+        }
+        try requireBackupPublication(publication.sites, admitting: admitting, allowing: resolution?.record)
         let previousProcess = owned(try verifiedStopRecord("apache"))
         if previousProcess == nil {
             try Endpoint.tcp(settings.sitePort).checkUnused()
@@ -1545,6 +1716,7 @@ extension LocalStack {
             if let previousProcess {
                 guard signalOwned(previousProcess, SIGUSR1) else { throw LocalWebError(StoredMessage("stack.cannot-reload-apache-gracefully")) }
             } else {
+                try resolution?.fault(.apache)
                 started.append("apache")
                 try spawn("apache", executable: settings.httpd, arguments: ["-f", layout.apache.path, "-DFOREGROUND"],
                           layout: layout, environment: serviceEnvironment, reapOnExit: true)
@@ -1597,7 +1769,7 @@ extension LocalStack {
     func verifiedStopRecord(_ service: String) throws -> ServiceRecord? {
         let observed = readRecord(service, layout)
         let process = owned(observed)
-        if observed == nil && (!entryIsMissing(layout.record(service)) || !entryIsMissing(layout.pid(service))) { throw CreationMismatch() }
+        if observed == nil && (!entryIsMissing(layout.record(service)) || !entryIsMissing(layout.pid(service))) { throw CreationMismatch(cause: .serviceUnavailable) }
         if let root = observed?.launchRoot, root != (try FolderIdentity(layout.root)) {
             throw LocalWebError(StoredMessage("stack.foreign-service-record", service))
         }
@@ -1624,8 +1796,8 @@ extension LocalStack {
     func stop(_ service: String, expecting expected: ProcessIdentity? = nil) throws {
         let observed = try verifiedStopRecord(service)
         let process = owned(observed)
-        if let child = observed?.process, process == nil, serviceProcessState(child) != .stopped { throw CreationMismatch() }
-        if let expected, process != expected { throw CreationMismatch() }
+        if let child = observed?.process, process == nil, serviceProcessState(child) != .stopped { throw CreationMismatch(cause: .serviceUnavailable) }
+        if let expected, process != expected { throw CreationMismatch(cause: .serviceUnavailable) }
         if var record = observed, let process {
             record.transition = .stopping
             record.error = nil
@@ -1636,7 +1808,7 @@ extension LocalStack {
                 throw LocalWebError(StoredMessage("stack.cannot-confirm-that-service-stopped"))
             }
         }
-        if let expected, readRecord(service, layout)?.process != expected { throw CreationMismatch() }
+        if let expected, readRecord(service, layout)?.process != expected { throw CreationMismatch(cause: .serviceUnavailable) }
         try removeIfPresent(layout.record(service))
     }
 
@@ -1684,7 +1856,8 @@ extension LocalStack {
         let record = readRecord(name, layout)
         let process = owned(record)
         let responding = process.map { candidate in
-            healthy(name, settings) && identity(candidate.pid) == candidate
+            let ok = name == "mariadb" ? Database(settings: settings, layout: layout).observedPing() : healthy(name, settings)
+            return ok && identity(candidate.pid) == candidate
         } ?? false
         let state: ServiceState
         if busy, record?.transition == .stopping { state = .stopping }
@@ -1735,12 +1908,6 @@ enum SaveFailure {
     // Keep the 0.7.1 marker readable in publication.json.
     static let prefix = "未保存（"
     static let suffix = "）"
-
-    static func display(_ record: String) -> String? {
-        guard record.hasPrefix(prefix), record.hasSuffix(suffix) else { return nil }
-        let detail = String(record.dropFirst(prefix.count).dropLast(suffix.count))
-        return StoredMessage(key, detail).display
-    }
 }
 
 struct PublishedSites: Codable {
@@ -1749,29 +1916,55 @@ struct PublishedSites: Codable {
     var mode: StackMode?
     var php: String?
     var errorMessages: [String: StoredMessage]?
+    enum ErrorKind: String, Codable { case save, other }
+    var errorKinds: [String: ErrorKind]?
 
     func recordedError(for id: String) -> StoredMessage? {
-        if let message = errorMessages?[id] { return message }
-        guard let error = errors[id] else { return nil }
-        if error.hasPrefix(SaveFailure.prefix), error.hasSuffix(SaveFailure.suffix) {
-            let detail = String(error.dropFirst(SaveFailure.prefix.count).dropLast(SaveFailure.suffix.count))
-            return StoredMessage(SaveFailure.key, detail)
-        }
-        return .text(error)
+        errorMessages?[id] ?? errors[id].map(StoredMessage.text)
     }
 
-    mutating func setError(_ message: StoredMessage?, for id: String) {
+    // Preserve the CLI's legacy bilingual rendering only. This value is never
+    // used for retry, backup protection or deletion eligibility.
+    func statusText(_ id: String) -> String? {
+        if let message = errorMessages?[id] { return message.display }
+        guard let text = errors[id], text.hasPrefix(SaveFailure.prefix), text.hasSuffix(SaveFailure.suffix)
+        else { return errors[id] }
+        let detail = text.dropFirst(SaveFailure.prefix.count).dropLast(SaveFailure.suffix.count)
+        return StoredMessage(SaveFailure.key, String(detail)).display
+    }
+
+    // A pre-typed record cannot establish that it was safe to discard a DB.
+    func saveFailed(_ id: String) -> Bool? {
+        if let kind = errorKinds?[id] { return kind == .save }
+        return recordedError(for: id) == nil ? false : nil
+    }
+
+    mutating func setError(_ message: StoredMessage?, for id: String, kind: ErrorKind? = .other) {
         errors[id] = message?.legacyText
         var messages = errorMessages ?? [:]
         messages[id] = message?.localizedRecord
         errorMessages = messages.isEmpty ? nil : messages
+        var kinds = errorKinds ?? [:]
+        kinds[id] = message == nil ? nil : kind
+        errorKinds = kinds.isEmpty ? nil : kinds
+    }
+
+    @discardableResult
+    mutating func setSaveError(_ detail: StoredMessage, for id: String) -> StoredMessage {
+        let failure = StoredMessage.localized(SaveFailure.key, [detail])
+        setError(failure, for: id, kind: .save)
+        errors[id] = SaveFailure.prefix + detail.legacyText + SaveFailure.suffix
+        return failure
     }
 
     var htaccessProblems: [String: HtaccessProblem]?
 
     mutating func recordHtaccess(_ publication: Publication, checked sites: [Site]) {
         var problems = htaccessProblems ?? [:]
-        for site in sites { problems[site.id] = publication.htaccessProblems[site.id] }
+        for site in sites {
+            problems[site.id] = publication.htaccessProblems[site.id]
+            problems[site.id]?.recordingID = UUID()
+        }
         htaccessProblems = problems.isEmpty ? nil : problems
     }
 
@@ -1799,6 +1992,7 @@ struct RestoreTransaction: Codable {
     var inheritedOriginalJournals: [String]?
     var backupDate: Date?
     var protectBackup: Bool?
+    var resolutionID: UUID?
 
     var allowsDiscardedCopy: Bool {
         if state.creationId != nil { return state.database != nil }
@@ -1818,7 +2012,7 @@ extension LocalStack {
     }
 
     // Interrupted comparisons own only these names. Recovery receipts refer to .sql.gz archives.
-    private func cleanComparisonFiles() {
+    func cleanComparisonFiles(includingDirectories: Bool = true) {
         guard (try? requireRealDirectory(layout.staging)) != nil,
               let names = try? fs.contentsOfDirectory(atPath: layout.staging.path) else { return }
         for name in names {
@@ -1828,7 +2022,7 @@ extension LocalStack {
             if info.st_mode & S_IFMT == S_IFREG, name.hasSuffix(".sql"),
                UUID(uuidString: String(name.dropLast(4))) != nil {
                 _ = unlink(file.path)
-            } else if info.st_mode & S_IFMT == S_IFDIR, UUID(uuidString: name) != nil,
+            } else if includingDirectories, info.st_mode & S_IFMT == S_IFDIR, UUID(uuidString: name) != nil,
                       let items = try? fs.contentsOfDirectory(atPath: file.path),
                       Set(items).isSubset(of: ["saved.sql", "saved.sql.gz"]) {
                 for item in items {
@@ -2024,10 +2218,27 @@ extension LocalStack {
         return [site]
     }
 
+    // A failed resolution never admits the target or recovers another site's journal.
+    func republishResolutionPeers(_ previous: PublishedSites, reviewed: [Site], settings: Settings) throws {
+        guard try self.settings() == settings else { throw ResolutionFailureKind.reviewChanged }
+        let available = installations(settings)
+        var started = [String]()
+        if reviewed.contains(where: { $0.database != nil }) {
+            try startDatabase(Database(settings: settings, layout: layout), started: &started, purpose: .saveExisting)
+        }
+        var skipped = false
+        try applyPublication(previous, sites: reviewed, settings: settings, available: available, started: &started,
+                             recoveringPeers: true, skipped: { _ in skipped = true })
+        guard !skipped, Set(reviewed.map(\.id)) == previous.sites,
+              try publicationState().sites == previous.sites,
+              Publication(reviewed, settings: settings, available: Set(available.keys)).problems.isEmpty,
+              owned(try verifiedStopRecord("apache")) != nil else { throw ResolutionFailureKind.start }
+    }
+
     func applyPublication(_ active: PublishedSites, sites: [Site], settings: Settings,
                           available: [String: PHPInstallation], started: inout [String],
                           configuration: StartConfiguration? = nil, preparingDatabaseFor: String? = nil, reviewedSites: [Site]? = nil,
-                          beforeCommit: () throws -> Void = {}, skipped: (String) -> Void = { _ in }) throws {
+                          resolution: ResolutionRun? = nil, recoveringPeers: Bool = false, beforeCommit: () throws -> Void = {}, skipped: (String) -> Void = { _ in }) throws {
         var active = active
         // Reapplying Apache also republishes sites other than the requested one.
         if active.currentMode == .site, !active.sites.isEmpty {
@@ -2037,10 +2248,14 @@ extension LocalStack {
                     guard let original = (reviewedSites ?? sites).first(where: { $0.id == id }),
                           let site = current.first(where: { $0.id == id }),
                           site.creationId == original.creationId || (original.creationId == nil && site.isLegacyCreation),
-                          site.path == original.path, site.database == original.database else { throw CreationMismatch() }
+                          site.path == original.path, site.database == original.database else { throw CreationMismatch(cause: .registrationChanged) }
+                    try requireNoResolution(site, allowing: resolution?.record)
                     try requireNoBackupRestore(site.id)
-                    try recoverRestore(for: site)
-                    try requireNoDeletion(site)
+                    if resolution != nil || recoveringPeers {
+                        if let reason = try StartJournals(self, allowing: resolution?.record)
+                            .blockers(for: site, local: site.database).first { throw reason }
+                    } else { try recoverRestore(for: site) }
+                    try requireNoDeletion(site, allowing: resolution?.record)
                     if needsIdentityCheck(site) {
                         let store = GenerationStore(site: site, settings: settings, layout: layout)
                         try store.checkOwnership { try localDatabaseExists(site, in: settings) }
@@ -2071,7 +2286,8 @@ extension LocalStack {
             }
             current = "apache"
             try applyApache(settings, publication: publication, started: &started, htdocs: htdocs,
-                            sharedApache: configuration?.apache) {
+                            sharedApache: configuration?.apache, resolution: resolution) {
+                try resolution?.checkPublication(publication)
                 try beforeCommit()
                 try encode(active, to: publicationFile)
             }
@@ -2081,9 +2297,9 @@ extension LocalStack {
         try stopUnusedFPM(keeping: series)
     }
 
-    private func validateStart(_ settings: Settings, publication: Publication, htdocs: HtdocsPublication? = nil,
-                       available: [String: PHPInstallation]) throws -> StartConfiguration {
-        try SharedConfiguration.initialize(in: settings)
+    func validateStart(_ settings: Settings, publication: Publication, htdocs: HtdocsPublication? = nil,
+                       available: [String: PHPInstallation], initialize: Bool = true) throws -> StartConfiguration {
+        if initialize { try SharedConfiguration.initialize(in: settings) }
         let apache = try SharedConfiguration.read(SharedConfiguration.apacheName, in: settings)
         try SharedConfiguration.validateApache(apache)
         try validateApache(settings, publication: publication, htdocs: htdocs, sharedApache: apache)
@@ -2140,8 +2356,7 @@ extension LocalStack {
         let main = Database(settings: settings, layout: layout)
         guard try main.verifiedDatadir(allowStopped: true) == nil else { throw LocalWebError(StoredMessage("stack.mariadb-running")) }
         let database = Database(settings: settings, layout: layout, service: snapshotDatabaseService)
-        let configuration = layout.config.appending(path: "my-save.cnf")
-        defer { try? removeIfPresent(configuration) }
+        defer { try? removeStoppedSnapshotConfiguration() }
         var started: [String] = []
         do {
             try startDatabase(database, started: &started, purpose: .saveExisting)
@@ -2250,7 +2465,20 @@ extension LocalStack {
     @discardableResult
     func restoreGeneration(_ id: String, store: GenerationStore, database: Database,
                            selection: String? = nil, backup: URL? = nil, protectBackup: Bool = false, automatic: Bool = false,
-                           beforeExchange: (Generation) throws -> Void = { _ in }) throws -> URL {
+                           resolution: ResolutionRun? = nil, beforeExchange: (Generation) throws -> Void = { _ in }) throws -> URL {
+        try withVerifiedRestore(id, store: store) { generation, sql in
+            try resolution?.checkInput(generation)
+            return try replaceDatabase(store, sql: sql, collation: generation.collation, database: database,
+                                       state: GenerationState(generation: id, selectedHistory: selection),
+                                       previousData: backup, protectBackup: protectBackup, automatic: automatic,
+                                       resolution: resolution) {
+                try beforeExchange(generation)
+                try resolution?.beforeExchange(store)
+            }
+        }
+    }
+
+    func withVerifiedRestore<T>(_ id: String, store: GenerationStore, _ body: (Generation, URL) throws -> T) throws -> T {
         let work = layout.staging.appending(path: UUID().uuidString)
         try directory(work, privateAccess: true)
         defer { try? removeIfPresent(work) }
@@ -2263,34 +2491,32 @@ extension LocalStack {
             throw LocalWebError(StoredMessage("stack.cannot-verify-database-product-or-gzip-dump"))
         }
         try checkDumpTrailer(sql)
-        return try replaceDatabase(store, sql: sql, collation: generation.collation, database: database,
-                                   state: GenerationState(generation: id, selectedHistory: selection),
-                                   previousData: backup, protectBackup: protectBackup, automatic: automatic) {
-            try beforeExchange(generation)
-        }
+        return try body(generation, sql)
     }
 
     @discardableResult
     func replaceDatabase(_ store: GenerationStore, sql: URL, collation: String?, database: Database,
                          state: GenerationState, mysql80Defaults: Bool = false, previousData: URL? = nil,
                          protectBackup: Bool = false, automatic: Bool = false,
-                         beforeExchange: () throws -> Void = {}) throws -> URL {
+                         resolution: ResolutionRun? = nil, beforeExchange: () throws -> Void = {}) throws -> URL {
         try requireDatabaseAdminReleased()
         try drainApache()
+        resolution?.didDrainApache()
         try stop("mariadb")
         // Stage against the real schema name and grants without modifying the active datadir.
         let candidate = previousData ?? layout.backups.appending(path: "restore-\(UUID().uuidString)")
         let held = try restoreFiles()
         guard held.problems.isEmpty else { throw LocalWebError(.joined(held.problemMessages, separator: "\n")) }
+        if resolution != nil, !held.entries.isEmpty { throw StartBlocker.interruptedRestore }
         var inherited: [String] = []
         var inheritedOriginals: [String] = []
         for (file, tx) in held.entries {
-            guard tx.site != store.site.id, let schema = tx.state.database, schema != store.site.database else { throw CreationMismatch() }
+            guard tx.site != store.site.id, let schema = tx.state.database, schema != store.site.database else { throw CreationMismatch(cause: .interruptedRestore) }
             if try restoreWasSwapped(tx, allowDiscardedCopy: tx.allowsDiscardedCopy) { inherited.append(file.lastPathComponent) }
             else { inheritedOriginals.append(file.lastPathComponent) }
         }
         let journal = entryIsMissing(restoreFile) ? restoreFile : layout.state.appending(path: ".\(candidate.lastPathComponent).json")
-        guard entryIsMissing(journal) else { throw CreationMismatch() }
+        guard entryIsMissing(journal) else { throw CreationMismatch(cause: .interruptedRestore) }
         var swapped = false
         var started: [String] = []
         func exchange() throws {
@@ -2308,7 +2534,8 @@ extension LocalStack {
                                                  originalInode: try inode(layout.data), candidateInode: try inode(candidate),
                                                  state: tagged, inheritedJournals: inherited,
                                                  inheritedOriginalJournals: inheritedOriginals,
-                                                 backupDate: Date(), protectBackup: managed || protectBackup || previousData != nil)
+                                                 backupDate: Date(), protectBackup: managed || protectBackup || previousData != nil,
+                                                 resolutionID: resolution?.record.operationID)
             try encode(transaction, to: journal)
             let staged = Database(settings: database.settings, layout: layout, target: .staging(transaction))
             try startDatabase(staged, started: &started)
@@ -2330,7 +2557,9 @@ extension LocalStack {
                     _ = try acknowledgeDatabaseSaves([store.site])
                 }
             }
-            try staged.prepare([store.site])
+            if let resolution { try staged.requireResolutionDestination(resolution.record.newSchema) }
+            try staged.prepare([store.site], resolution: resolution)
+            try resolution?.fault(.prepared)
             try staged.replace(store.site, sql: sql, collation: collation, mysql80Defaults: mysql80Defaults)
             try stop("mariadb")
             try store.requireCurrentRegistration()
@@ -2367,7 +2596,7 @@ extension LocalStack {
         let committed = try decode(RestoreTransaction.self, from: journal)
         try rebindInherited(committed)
         try removeIfPresent(journal)
-        automaticCleanup(store, afterPublication: false)
+        if resolution == nil { automaticCleanup(store, afterPublication: false) }
         return candidate
     }
 
@@ -2404,7 +2633,14 @@ extension LocalStack {
         try locked {
             try SiteRegistry(settings(), allowSharedDatabase: true).requireSupportedID(id)
             guard let (file, tx) = try restoreEntry(id: id) else { throw LocalWebError(StoredMessage("stack.cannot-identify-restore-record", String(describing: id))) }
+            try requireUnreservedRestore(tx)
             try recover(tx, file: file)
+        }
+    }
+
+    func requireUnreservedRestore(_ tx: RestoreTransaction) throws {
+        if try resolutionRecords().contains(where: { $0.conflicts(tx.site, tx.state.database) }) {
+            throw LocalWebError(StoredMessage("resolution.pending"))
         }
     }
 
@@ -2418,6 +2654,7 @@ extension LocalStack {
         guard !files.entries.isEmpty else { return }
         let registry = try SiteRegistry(settings(), allowSharedDatabase: true)
         for (file, tx) in files.entries where !registry.isReserved(tx.site) {
+            if (try? requireUnreservedRestore(tx)) == nil { continue }
             if try inode(layout.data) == tx.originalInode {
                 do { try recover(tx, file: file) }
                 catch is CreationMismatch { continue }
@@ -2435,9 +2672,10 @@ extension LocalStack {
         let registry = try SiteRegistry(settings(), allowSharedDatabase: true)
         for (file, tx) in files.entries where !registry.isReserved(tx.site) {
             if let site, site.id != tx.site {
-                if let db = site.database, db == tx.state.database { throw CreationMismatch() }
+                if let db = site.database, db == tx.state.database { throw CreationMismatch(cause: .interruptedRestore) }
                 continue
             }
+            try requireUnreservedRestore(tx)
             try recover(tx, file: file)
         }
     }
@@ -2448,26 +2686,26 @@ extension LocalStack {
         let switched = tx.inheritedJournals ?? []
         let original = tx.inheritedOriginalJournals ?? []
         guard !switched.isEmpty || !original.isEmpty else { return }
-        guard try restoreWasSwapped(tx), Set(switched).isDisjoint(with: original) else { throw CreationMismatch() }
+        guard try restoreWasSwapped(tx), Set(switched).isDisjoint(with: original) else { throw CreationMismatch(cause: .interruptedRestore) }
         let registry = try SiteRegistry(settings(), allowSharedDatabase: true)
         for name in switched + original {
             guard name == restoreFile.lastPathComponent || matches(name, #"^\.restore-[a-fA-F0-9-]{36}\.json\z"#) else {
-                throw CreationMismatch()
+                throw CreationMismatch(cause: .interruptedRestore)
             }
             // A predecessor already rebound on a previous attempt may itself have completed.
             if entryIsMissing(layout.state.appending(path: name)) { continue }
             guard let (file, held) = try restoreFiles().entries.first(where: { $0.file.lastPathComponent == name }),
-                  held.site != tx.site, let db = held.state.database, db != tx.state.database else { throw CreationMismatch() }
+                  held.site != tx.site, let db = held.state.database, db != tx.state.database else { throw CreationMismatch(cause: .interruptedRestore) }
             if registry.isReserved(held.site) { continue }
             let wasSwapped = switched.contains(name)
             let activeSide: WritableKeyPath<RestoreTransaction, UInt64> = wasSwapped ? \.candidateInode : \.originalInode
             let backupSide = wasSwapped ? held.originalInode : held.candidateInode
             let copy = layout.backups.appending(path: held.candidate)
             if wasSwapped || !held.allowsDiscardedCopy || !entryIsMissing(copy) {
-                guard try inode(copy) == backupSide else { throw CreationMismatch() }
+                guard try inode(copy) == backupSide else { throw CreationMismatch(cause: .interruptedRestore) }
             }
             if held[keyPath: activeSide] == tx.candidateInode { continue }
-            guard held[keyPath: activeSide] == tx.originalInode else { throw CreationMismatch() }
+            guard held[keyPath: activeSide] == tx.originalInode else { throw CreationMismatch(cause: .interruptedRestore) }
             var updated = held
             updated[keyPath: activeSide] = tx.candidateInode
             try encode(updated, to: file)
@@ -2508,7 +2746,7 @@ extension LocalStack {
         } else if entryIsMissing(restart) {
             return swapped
         }
-        guard try decode(UInt64.self, from: restart) == tx.candidateInode else { throw CreationMismatch() }
+        guard try decode(UInt64.self, from: restart) == tx.candidateInode else { throw CreationMismatch(cause: .interruptedRestore) }
         var started: [String] = []
         try startDatabase(recovery, started: &started)
         guard try recovery.verifiedDatadir()?.path == canonical(layout.data).path else {
@@ -2518,7 +2756,8 @@ extension LocalStack {
         return swapped
     }
 
-    private func recover(_ transaction: RestoreTransaction, file: URL) throws {
+    func recover(_ transaction: RestoreTransaction, file: URL, resolution: ResolutionJournal? = nil) throws {
+        if let resolution, !resolution.owns(transaction) { throw ResolutionFailureKind.restore }
         try requireDatabaseAdminReleased()
         let settings = try settings()
         try SiteRegistry(settings, allowSharedDatabase: true).requireSupportedID(transaction.site)
@@ -2528,11 +2767,11 @@ extension LocalStack {
         let sites = try readSites(settings)
         guard let site = sites.first(where: { $0.id == transaction.site }),
               site.accepts(transaction.state.creationId),
-              transaction.state.database == nil || transaction.state.database == site.database else { throw CreationMismatch() }
+              transaction.state.database == nil || transaction.state.database == site.database else { throw CreationMismatch(cause: .interruptedRestore) }
         let store = GenerationStore(site: site, settings: settings, layout: layout)
         if transaction.state.creationId == nil {
             let history = try store.scan()
-            guard transaction.state.generation.flatMap({ history.records[$0] }) != nil else { throw CreationMismatch() }
+            guard transaction.state.generation.flatMap({ history.records[$0] }) != nil else { throw CreationMismatch(cause: .interruptedRestore) }
         }
         if swapped {
             if !entryIsMissing(databaseRegistrationFile) { try registerVerifiedDatabase(db, replacing: FolderIdentity(candidate)) }
@@ -2542,13 +2781,13 @@ extension LocalStack {
             try store.write(transaction.state)
             try recordBackup(transaction)
         } else if !entryIsMissing(candidate) {
-            guard try inode(candidate) == transaction.candidateInode else { throw CreationMismatch() }
+            guard try inode(candidate) == transaction.candidateInode else { throw CreationMismatch(cause: .interruptedRestore) }
             try store.requireCurrentRegistration()
             try removeIfPresent(candidate)
         }
         try removeIfPresent(file)
-        if swapped { automaticCleanup(store, afterPublication: false) }
+        if swapped, resolution == nil { automaticCleanup(store, afterPublication: false) }
     }
 }
 
-struct LocalLockTimeout: Error {}
+package struct LocalLockTimeout: Error {}

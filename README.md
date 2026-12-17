@@ -4,11 +4,19 @@ English · [日本語](README.ja.md)
 
 I often test websites and WordPress plugins locally on my Mac. After trying several local development environments, I found that many of their features went unused in my workflow, so I built a tool that suited the way I work. Local Web Stack uses tools installed through Homebrew for the web server, PHP, and the database, which keeps the app itself simple.
 
-Use Apache, PHP-FPM, and MariaDB to run static sites, PHP sites, and WordPress single sites or multisite networks. Choose PHP for each site, import WordPress from MAMP, and save and restore database generations or create full site backups with the [bundled CLI](docs/en/backup.md). Click a service tile to see its status, version, and logs.
+Use Apache, PHP-FPM, and MariaDB to run static sites, PHP sites, and WordPress single sites or multisite networks. Choose PHP for each site, import WordPress from MAMP, and save and restore database generations or create [full site backups](docs/en/backup.md) in the app or bundled CLI. Click a service tile to see its status, version, and logs.
 
 Static sites use Apache alone. PHP sites registered without a database use Apache and the selected PHP-FPM series. Neither requires or starts MariaDB.
 
 The dashboard tracks Apache, MariaDB and each PHP-FPM series as they start or stop. To work without registering a site, select **Apache Only** or **Apache + PHP**. Use **Open Folder** to see the `htdocs` directory in Finder. After startup, **Open in Browser** opens the displayed URL.
+
+## Keep a full copy of a site
+
+**Stop and Save Database** saves daily database changes. For files, registration and any managed database, open **Site Backups…** in site details. You can restore the original site there or use **Duplicate Site…** in site details for testing.
+
+The app makes a protected full backup by default before deleting a site. Without one, you may lose the files needed to rebuild it. Open **Back Up and Restore…** from the app menu or main window, even with an empty site list. Choose [Restore as Another Site…](docs/en/backup.md#bring-back-a-deleted-site-or-restore-a-separate-copy) to bring back a deleted site. [If the app quits unexpectedly while creating a copy](docs/en/backup.md#if-the-app-quits-unexpectedly-while-creating-a-copy)
+
+To move between Macs, export a `.lws` file and use **Import from Backup File…** in the same window on the other Mac. Check connections before starting the copy. Keep backups private. They are unencrypted and can contain passwords, personal data and keys from `wp-config.php`.
 
 ## Database administration
 
@@ -32,7 +40,7 @@ When you quit from the app menu or press ⌘Q, the app shows **Preparing to quit
 
 ![Dashboard showing service status, the site list, and the PHP series for WordPress Demo](docs/screenshots/dashboard-en.png)
 
-*Check which sites are running, stop the selected site, or choose its PHP series. See [Static and PHP sites](docs/en/sites.md). This example shows MariaDB stopped. Starting a WordPress site normally starts MariaDB too.*
+*Check which sites are running, stop the selected site, or choose its PHP series. See [Static and PHP sites](docs/en/sites.md). Starting a WordPress site starts Apache, the selected PHP-FPM series and MariaDB. Check each service’s status on its tile.*
 
 ![Add Site form with WordPress selected, showing the PHP series and administrator fields](docs/screenshots/add-site-en.png)
 
@@ -48,7 +56,9 @@ Choose a data folder during setup. It holds site files (`htdocs/`), site registr
 
 Each Mac keeps its live MariaDB database, logs, runtime settings, and default full backup vault in its local environment folder. This folder defaults to `~/Documents/LocalWeb` and should stay outside synced storage. In **Settings…** (⌘,), you can choose the data folder again or schedule a local environment folder switch for the next app launch, when the app can confirm that services have stopped. See [folder settings](docs/en/setup.md#data-folder-and-local-environment-folder-local-root) and [switching local environments](docs/en/setup.md#switch-local-environment-folders).
 
-To resume a WordPress site on another Mac, click **Stop and Save Database** under **Start and Stop** or quit normally and check the save result. A DB that matches a saved generation does not create a new generation. If a newer shared generation is visible and the local DB has changed or cannot be compared, the save result shows the local backup path and says the site was not saved to shared storage. After confirming sync on both Macs in your sync app, select the site and use its named **Start** button on the next Mac. When the conditions are met, the app backs up the local DB, starts from the latest shared generation, and shows the generation and backup path. If the history has branched, selecting or starting the affected site opens its generation chooser when the history is ready for review. See [saving and restoring database generations](docs/en/data-and-sync.md#save-and-restore-database-generations).
+To resume a WordPress site on another Mac, click **Stop and Save Database** under **Start and Stop** or quit normally and check the save result. If the database matches a verifiable saved generation, no new generation is created unless the save needs to record a branch choice. If a newer shared generation is visible and the local DB has changed or cannot be compared, the save result shows the local backup path and says the site was not saved to shared storage. After confirming sync on both Macs in your sync app, select the site and use its named **Start** button on the next Mac. When the conditions are met, the app backs up the local DB, starts from the latest shared generation, and shows the generation and backup path. If the history has branched, selecting or starting the affected site opens its generation chooser when the history is ready for review. See [saving and restoring database generations](docs/en/data-and-sync.md#save-and-restore-database-generations).
+
+If another Mac reuses a site ID, sync updates the registration but leaves the earlier database on this Mac. Follow [Check same-name site data](docs/en/data-and-sync.md#check-same-name-site-data). If unsure, archive the earlier database. Its SQL stays under [Archived data (this Mac)](docs/en/backup.md#manage-archived-data) and cannot restore site files.
 
 ```mermaid
 flowchart LR
@@ -67,7 +77,7 @@ flowchart LR
 
 ## Requirements
 
-Use an Apple silicon Mac with macOS 13 or later and Homebrew. A new setup uses Apache, MariaDB 11.8, and PHP-FPM. WordPress creation and MAMP imports use WP-CLI. MAMP import uses the MySQL bundled with MAMP. The import process was tested using MAMP 7.6 for macOS. Results may vary depending on the MySQL configuration and the site. See the [requirements for Local Web Stack 1.2.0](docs/en/setup.md#requirements-for-local-web-stack-120) for software series and update instructions.
+Use an Apple silicon Mac with macOS 13 or later and Homebrew. A new setup uses Apache, MariaDB 11.8, and PHP-FPM. WordPress creation and MAMP imports use WP-CLI. MAMP import uses the MySQL bundled with MAMP. Import has previously been tried with MAMP 7.6 for macOS. Results depend on the MySQL configuration and the site. See the [requirements for Local Web Stack 1.3.0](docs/en/setup.md#requirements-for-local-web-stack-130) for software series and update instructions.
 
 ## Get the app
 
@@ -88,7 +98,7 @@ To build from source, see the [development guide](docs/en/development.md).
 | [Create and delete WordPress sites](docs/en/wordpress.md) | Create, register, update, and delete sites. Optionally move a verified WordPress folder to the Trash. |
 | [Migrate from MAMP](docs/en/mamp-migration.md) | Single-site imports and existing network migrations. |
 | [Save, restore, and share data](docs/en/data-and-sync.md) | Database generation backups and restores, and working across Macs. |
-| [Backup guide](docs/en/backup.md) | Export with `site-backup create --output`, import a new site or restore the original. |
+| [Backup guide](docs/en/backup.md) | Back up, restore, move or duplicate a site in the app. Includes CLI examples such as `site-backup create --output`. |
 | [Build, test, and package](docs/en/development.md) | Source builds, app packaging, and verification. |
 
 ## Development

@@ -103,22 +103,12 @@ extension Array where Element == StoredMessage {
 }
 
 extension StoredMessage {
-    var saveFailure: String? {
-        guard case .localized(SaveFailure.key, _) = self else { return nil }
-        return display
-    }
-
     var localizedRecord: Self? {
         if case .text = self { return nil }
         return self
     }
 
     var legacyText: String {
-        Localization.$languageOverride.withValue("ja") {
-            if case .localized(SaveFailure.key, let arguments) = self, let reason = arguments.first {
-                return SaveFailure.prefix + reason.display + SaveFailure.suffix
-            }
-            return display
-        }
+        Localization.$languageOverride.withValue("ja") { display }
     }
 }

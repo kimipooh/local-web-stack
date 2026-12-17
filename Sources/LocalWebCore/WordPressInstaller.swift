@@ -71,6 +71,17 @@ struct WordPressCLI {
 
     var folder: URL { settings.htdocs.appending(path: site.path) }
 
+    // Probe the selected interpreter outside the site, without loading WordPress.
+    var hasWorkingVersion: Bool {
+        var env = commandEnvironment
+        env["HOME"] = layout.root.path
+        env["WP_CLI_DISABLE_AUTO_CHECK_UPDATE"] = "1"
+        let executable = settings.brewPrefix.appending(path: "bin/wp")
+        let version = command(php, ["-d", "display_errors=stderr", executable.path, "--skip-packages", "--version"],
+                              environment: env, timeout: 5, captureErrors: false, workingDirectory: layout.root)
+        return version.ok && !version.timedOut && matches(version.text.trimmingCharacters(in: .newlines), #"^WP-CLI [0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?\z"#)
+    }
+
     func run(_ arguments: [String], input: String = "", timeout: Double = 30,
              discardOutput: Bool = false, captureErrors: Bool = true) throws -> CommandResult {
         let download = arguments.starts(with: ["core", "download"])

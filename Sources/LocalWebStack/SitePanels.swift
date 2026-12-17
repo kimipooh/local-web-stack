@@ -104,38 +104,6 @@ struct SiteCreationPanel: View {
     }
 }
 
-struct SiteDeletionPanel: View {
-    let review: DashboardModel.DeleteReview
-    @ObservedObject var model: DashboardModel
-    @State private var trashFolder = false
-
-    var body: some View {
-        let plan = (trashFolder ? review.trashFolder : nil) ?? review.keepFolder
-        DashboardPanel(title: appText("sitePanels.delete-site"), close: { model.deleteReview = nil }) {
-            if review.keepFolder.isWordPress {
-                Toggle(appText("sitePanels.move-wordpress-folder-to-trash"), isOn: $trashFolder)
-                    .disabled(review.trashFolder == nil || plan.blocked != nil)
-            } else if review.trashFolder != nil {
-                Toggle(appText("sitePanels.move-folder-trash-as-well"), isOn: $trashFolder)
-            }
-            Text(appText("sitePanels.items-delete")).font(.headline)
-            ForEach(plan.removes, id: \.self) { Text($0) }
-            if !plan.keeps.isEmpty {
-                Text(appText("sitePanels.items-keep")).font(.headline)
-                ForEach(plan.keeps, id: \.self) { Text($0) }
-            }
-            if let blocked = plan.blocked {
-                Label(blocked, systemImage: "exclamationmark.triangle")
-            }
-            HStack {
-                Spacer()
-                Button(appText("sitePanels.delete"), role: .destructive) { model.deleteSite(review, trashFolder: trashFolder) }
-                    .disabled(model.busy || plan.blocked != nil)
-            }
-        }
-    }
-}
-
 struct SiteConnectionPanel: View {
     let info: DashboardModel.ConnectionInfo
     let close: () -> Void

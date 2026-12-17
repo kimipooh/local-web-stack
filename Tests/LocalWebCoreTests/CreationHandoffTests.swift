@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import LocalWebCore
@@ -11,8 +12,140 @@ final class CreationHandoffTests: XCTestCase {
         let stack = LocalStack(home: root.appending(path: "local"))
         defer { try? stack.stop(); try? removeIfPresent(root) }
         try stack.initialize(sharedRoot: root.appending(path: "shared"))
-        try stack.setPorts(site: 38505, health: 38506)
+        let ports = (UInt16(48450)...48500).lazy.filter { (try? Endpoint.tcp($0).checkUnused()) != nil }
+        var available = ports.makeIterator()
+        try stack.setPorts(site: XCTUnwrap(available.next()), health: XCTUnwrap(available.next()))
         try body(stack, stack.settings(), php)
+    }
+
+    func testServiceFixtureChoosesAvailablePorts() throws {
+        try withServiceFixture { _, settings, _ in
+            XCTAssertNotEqual(settings.sitePort, settings.healthPort)
+            for port in [settings.sitePort, settings.healthPort] {
+                guard (48450...48500).contains(port) else { return XCTFail("Outside the fixture port range") }
+                try Endpoint.tcp(port).checkUnused()
+            }
+        }
+    }
+
+    func testBackupChecksTargetBeforeMaintenanceEvenWhenOffline() throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.start(site: "demo")
+            var target = store.site
+            target.creationId = UUID()
+            try encode([target], to: settings.sites)
+            for serving in [true, false] {
+                if !serving { try stack.stop() }
+                var began = false
+                XCTAssertThrowsError(try stack.withBackupMaintenance(target, settings: settings, begin: { began = true }) {}) {
+                    XCTAssertTrue($0.localizedDescription.contains("demo"))
+                }
+                XCTAssertFalse(began)
+            }
+        }
+    }
+
+    func testBackupRepublishesOnlyMatchingOwnersAfterBody() throws {
+        for failed in [false, true] {
+            try withServiceFixture { stack, settings, php in
+                let store = try makeSaveSite(stack, settings: settings, php: php)
+                try stack.createSite(id: "plain", kind: .staticSite)
+                try stack.start(site: "demo")
+                try stack.start(site: "plain")
+                let target = try failed ? store.site : stack.reviewBackupSite("plain").site
+                let run = BackupRun(.init())
+                // Change ownership after preflight, even if Apache draining itself fails.
+                XCTAssertThrowsError(try stack.withBackupMaintenance(target, settings: settings, run: run, begin: {
+                    var state = try store.state()
+                    state.creationId = UUID()
+                    try encode(state, to: store.stateFile)
+                }) {
+                    if failed { throw POSIXError(.EIO) }
+                }) {
+                    XCTAssertTrue($0.localizedDescription.contains("demo"))
+                    XCTAssertTrue(run.failure($0).safeDetail.contains("demo"))
+                }
+                XCTAssertEqual(try stack.publicationState().sites, ["plain"])
+                let config = try String(contentsOf: stack.layout.apache, encoding: .utf8)
+                XCTAssertFalse(config.contains(settings.htdocs.appending(path: "demo").path))
+                XCTAssertTrue(config.contains(settings.htdocs.appending(path: "plain").path))
+            }
+        }
+    }
+
+    func testBackupRefusesRecreatedPeerBeforeMaintenance() throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.createSite(id: "plain", kind: .staticSite)
+            try stack.start(site: "demo")
+            try stack.start(site: "plain")
+            let plain = try stack.reviewBackupSite("plain").site
+            var peer = store.site
+            peer.creationId = UUID()
+            try encode([peer, plain], to: settings.sites)
+            let publication = try Data(contentsOf: stack.publicationFile)
+            var began = false
+            XCTAssertThrowsError(try stack.withBackupMaintenance(plain, settings: settings, begin: { began = true }) {}) {
+                XCTAssertTrue($0.localizedDescription.contains("demo"))
+                XCTAssertTrue(BackupFailure.safeMessage($0)?.display.contains("demo") == true)
+            }
+            XCTAssertFalse(began)
+            XCTAssertEqual(try Data(contentsOf: stack.publicationFile), publication)
+        }
+    }
+
+    func testBatchSaveSkipsOnlyFullRestoreAndReportsIt() throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.createSite(id: "peer", kind: .php, php: php, database: true)
+            let peer = try XCTUnwrap(stack.readSites(settings).first { $0.id == "peer" })
+            let other = GenerationStore(site: peer, settings: settings, layout: stack.layout)
+            try stack.start(site: "demo")
+            try stack.stop()
+            let state = try Data(contentsOf: store.stateFile)
+            try writePrivateFile(Data(), to: stack.backupJournal("demo"))
+            XCTAssertThrowsError(try stack.save(site: "demo"))
+            for mode in ["quit", "stop", "save"] {
+                let before = try other.scan().heads
+                try stack.start(site: "peer")
+                _ = try Database(settings: settings, layout: stack.layout).serverValue(
+                    "CREATE TABLE lw_peer.marker_\(mode) (n INT)")
+                let text: String
+                if mode == "save" { text = try stack.save().joined() }
+                else {
+                    let report = try mode == "quit" ? stack.shutDown(saveChanges: true) : stack.stopAndSave()
+                    XCTAssertTrue(report.requiresAttention)
+                    text = try XCTUnwrap(report.text)
+                }
+                XCTAssertTrue(text.contains("demo") && text.contains(coreText("backupRecovery.pending")))
+                XCTAssertNotEqual(try other.scan().heads, before)
+                XCTAssertEqual(try Data(contentsOf: store.stateFile), state)
+                XCTAssertTrue(try store.state().unsaved)
+            }
+        }
+    }
+
+    func testQuitKeepsOnlyInterruptedOwnersManagedWriteMarker() throws {
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.createSite(id: "peer", kind: .php, php: php, database: true)
+            try stack.start()
+            try stack.setDatabaseAdminPassword(password: randomSecret())
+            let marks = try stack.databaseSaveRegistrations()
+            XCTAssertEqual(marks.count, 2)
+            let state = try Data(contentsOf: store.stateFile)
+            let site = store.site
+            let journal = BackupRestoreJournal(site: site, parent: try FolderIdentity(settings.htdocs),
+                folder: site.folderIdentity, vault: UUID(), candidate: UUID(), before: UUID(), workID: UUID(),
+                state: nil, rollingBack: false, phase: "quiescing")
+            try writePrivateFile(backupJSON(journal), to: stack.backupJournal(site.id))
+            XCTAssertEqual(try stack.databaseServiceStatus(target: "stack").state, .unverified)
+            let report = try stack.shutDown(saveChanges: true)
+            XCTAssertTrue(report.requiresAttention)
+            XCTAssertEqual(try stack.databaseSaveRegistrations(), marks.filter { $0.key == "lw_demo" })
+            XCTAssertEqual(try Data(contentsOf: store.stateFile), state)
+        }
     }
 
     func testRunningLegacyDatabaseRegistersBeforeAdminWrites() throws {
@@ -346,7 +479,7 @@ final class CreationHandoffTests: XCTestCase {
         try withRecoveryFixture { stack, _, store, old, latest in
             try store.write(GenerationState(generation: old))
             var active = try stack.publicationState()
-            active.setError(StoredMessage(SaveFailure.key, "fixture save failure"), for: store.site.id)
+            active.setSaveError(.text("fixture save failure"), for: store.site.id)
             try encode(active, to: stack.publicationFile)
             let original = try stack.inode(stack.layout.data)
 
@@ -1027,6 +1160,179 @@ final class CreationHandoffTests: XCTestCase {
     }
     #endif
 
+    func testArchiveLocalSealsBeforeDetach() throws {
+        guard ProcessInfo.processInfo.environment["LOCALWEB_SERVICE_TEST_DIR"] != nil else {
+            throw XCTSkip("An isolated service test directory is required")
+        }
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            _ = try stack.save(site: store.site.id)
+            let old = try store.state()
+            XCTAssertNotNil(old.generation)
+            var replacement = store.site
+            replacement.creationId = UUID()
+            try encode([replacement], to: settings.sites)
+            let plan = try stack.localArchivePlan(id: store.site.id)
+            #if DEBUG
+            var interrupted = stack
+            let id = UUID()
+            let reserved = stack.layout.backups.appending(path: "detached-demo-\(id)")
+            interrupted.backupCheckpoint = { phase in
+                if phase == "archiveBeforeSeal" {
+                    try? Data("changed\n-- Dump completed\n".utf8).write(to: reserved.appending(path: "database.sql"))
+                }
+            }
+            XCTAssertThrowsError(try interrupted.locked {
+                try interrupted.archiveLocalDataLocked(id: "demo", confirmedPlan: plan, archiveID: id)
+            })
+            XCTAssertEqual(try stack.listLocalArchives().first?.integrity, .mismatch)
+            XCTAssertEqual(try stack.localArchivePlan(id: "demo"), plan)
+            #endif
+            let backup = try stack.archiveLocalData(id: "demo", confirmedPlan: plan)
+            let record = try decodeUniqueRecord(LocalArchiveManifest.self, from: backup.appending(path: "archive.json"))
+            try requirePrivateFile(backup, mode: 0o700, type: S_IFDIR)
+            XCTAssertTrue(record.sealed)
+            XCTAssertEqual(record.formatVersion, 1)
+            XCTAssertEqual(record.purpose, .archiveLocal)
+            XCTAssertNil(record.operationID)
+            XCTAssertEqual(record.siteID, "demo")
+            XCTAssertEqual(record.creationId, store.site.creationId)
+            XCTAssertEqual(record.schema, store.site.database)
+            XCTAssertEqual(record.appliedGeneration, old.generation)
+            XCTAssertEqual(record.unsaved, old.unsaved)
+            XCTAssertEqual(record.pending, false)
+            XCTAssertEqual(backup.lastPathComponent, "detached-demo-\(record.archiveID)")
+            XCTAssertEqual(Set(record.members.map(\.name)), ["database.sql", "demo.json", "db-demo.php"])
+            XCTAssertEqual(try fs.contentsOfDirectory(atPath: backup.path).sorted(),
+                           (record.members.map(\.name) + ["archive.json"]).sorted())
+            for member in record.members {
+                let file = backup.appending(path: member.name)
+                try requirePrivateFile(file, mode: 0o600, type: S_IFREG)
+                let digest = try fileDigest(file)
+                XCTAssertEqual(member.bytes, digest.size)
+                XCTAssertEqual(member.sha256, digest.sha256)
+            }
+            XCTAssertTrue(entryIsMissing(store.stateFile))
+        }
+    }
+
+    func testArchiveLocalCLIOutput() throws {
+        guard ProcessInfo.processInfo.environment["LOCALWEB_SERVICE_TEST_DIR"] != nil else {
+            throw XCTSkip("An isolated service test directory is required")
+        }
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.stop()
+            var replacement = store.site
+            replacement.creationId = UUID()
+            try encode([replacement], to: settings.sites)
+            let cli = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appending(path: "localweb")
+            var isolated = commandEnvironment
+            isolated["LOCALWEB_PREFERENCES_FILE"] = stack.layout.root.appending(path: "test-preferences.json").path
+            let args = ["--home", stack.layout.root.path, "site", "archive-local", "--id", "demo"]
+            let dry = command(cli, args + ["--dry-run"], environment: isolated, timeout: 60)
+            XCTAssertEqual(dry.code, 0)
+            let file = stack.layout.state.appending(path: ".archive-plan-demo.json")
+            let token = try XCTUnwrap(decode(LocalArchivePlan.self, from: file).token).uuidString
+            // Byte fixtures from the pre-metadata CLI. Only the token and path are dynamic.
+            let ja = "この Mac の DB（lw_demo）、状態・保留中ダンプを backups/ に退避し、DB とアカウントを外します\n確認時に指定: --plan-token \(token)\n"
+            let en = "Archive the database (lw_demo), state, and pending dumps from this Mac to backups/, then remove the database and account\nTo confirm, specify: --plan-token \(token)\n"
+            let japanese = dry.text.utf8.elementsEqual(ja.utf8)
+            XCTAssertTrue(japanese || dry.text.utf8.elementsEqual(en.utf8))
+            let yes = command(cli, args + ["--yes", "--plan-token", token], environment: isolated, timeout: 60)
+            XCTAssertEqual(yes.code, 0)
+            let name = try XCTUnwrap(fs.contentsOfDirectory(atPath: stack.layout.backups.path)
+                .first { $0.hasPrefix("detached-demo-") })
+            let path = stack.layout.backups.appending(path: name).path
+            let expected = (japanese ? "退避先: " : "Archive location: ") + path + "\n"
+            XCTAssertTrue(yes.text.utf8.elementsEqual(expected.utf8))
+            XCTAssertEqual(try stack.listLocalArchives().first?.integrity, .verified)
+        }
+    }
+
+    func testReviewRecreationAcrossTwoRootsPreservesFilesAndStoppedDatabase() throws {
+        guard ProcessInfo.processInfo.environment["LOCALWEB_SERVICE_TEST_DIR"] != nil else {
+            throw XCTSkip("An isolated service test directory is required")
+        }
+        try withServiceFixture { a, settings, php in
+            let b = LocalStack(home: a.home.deletingLastPathComponent().appending(path: "b"))
+            defer { _ = try? b.stop() }
+            try b.initialize(sharedRoot: settings.sharedRoot)
+            try b.setPorts(site: 38503, health: 38504)
+            let id = "demo"
+            try a.createSite(id: id, kind: .php, php: php, database: true)
+            _ = try a.save(site: id)
+            try b.start(site: id)
+            _ = try b.stopAndSave()
+            let oldSite = try XCTUnwrap(SiteRegistry(settings).sites.first)
+            let oldStore = GenerationStore(site: oldSite, settings: settings, layout: b.layout)
+            let oldState = try oldStore.state()
+            XCTAssertFalse(oldState.unsaved)
+            let applied = try oldStore.verified(XCTUnwrap(oldState.generation))
+            try a.deleteSite(id: id)
+            try a.createSite(id: id, kind: .php, php: php, database: true, existingFolder: true)
+            _ = try a.save(site: id)
+            let current = try XCTUnwrap(SiteRegistry(settings).sites.first)
+            let store = GenerationStore(site: current, settings: settings, layout: b.layout)
+            let head = try store.verified(XCTUnwrap(store.scan().heads.first))
+            let oldID = try XCTUnwrap(oldSite.creationId)
+            let newID = try XCTUnwrap(current.creationId)
+            XCTAssertNotEqual(oldID, newID)
+
+            func inventory() throws -> [String: String] {
+                var result: [String: String] = [:]
+                func visit(_ file: URL, _ path: String) throws {
+                    let info = try file.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                    guard info.isSymbolicLink != true else { throw CreationMismatch() }
+                    if info.isDirectory == true {
+                        result[path] = "directory"
+                        for name in try fs.contentsOfDirectory(atPath: file.path) {
+                            try visit(file.appending(path: name), path + "/" + name)
+                        }
+                    } else { result[path] = try fileDigest(file).sha256 }
+                }
+                try visit(settings.sharedRoot, "shared")
+                try visit(b.layout.state, "state")
+                try visit(b.layout.config, "config")
+                try visit(b.layout.staging, "staging")
+                return result
+            }
+            let before = try inventory()
+            let passive = try XCTUnwrap(b.dashboard()?.sites.first)
+            XCTAssertEqual(passive.startBlocker, .differentCreations(local: oldID, shared: newID))
+            XCTAssertNil(passive.comparison?.applied)
+            XCTAssertEqual(try inventory(), before)
+            XCTAssertNil(owned(readRecord("mariadb", b.layout)))
+            let review = try b.reviewRecreation(id: id)
+            XCTAssertTrue(review.confirmed)
+            XCTAssertTrue(review.optionA.eligible, "\(review.optionA.reasons)")
+            XCTAssertTrue(review.optionB.eligible, "\(review.optionB.reasons)")
+            let facts = review.comparison
+            XCTAssertEqual(facts.siteID, id)
+            XCTAssertEqual(facts.name, current.name)
+            XCTAssertEqual(facts.localCreationID, oldID)
+            XCTAssertEqual(facts.localDatabase, oldSite.database)
+            XCTAssertEqual(facts.appliedID, applied.id)
+            XCTAssertEqual(facts.applied?.createdAt, applied.createdAt)
+            XCTAssertEqual(facts.applied?.host, applied.host)
+            XCTAssertEqual(facts.unsaved, false)
+            XCTAssertEqual(facts.pending, false)
+            XCTAssertEqual(facts.sharedCreationID, newID)
+            XCTAssertEqual(facts.sharedDatabase, current.database)
+            XCTAssertEqual(facts.head?.id, head.id)
+            XCTAssertEqual(facts.head?.createdAt, head.createdAt)
+            XCTAssertEqual(facts.head?.host, head.host)
+            XCTAssertEqual(try inventory(), before)
+            XCTAssertTrue(entryIsMissing(b.layout.record("mariadb")))
+            XCTAssertTrue(entryIsMissing(b.layout.record(b.snapshotDatabaseService)))
+            let token = try XCTUnwrap(review.token)
+            let snapshot = try token.consume()
+            XCTAssertEqual(snapshot.dumpSHA256, head.sha256)
+            XCTAssertEqual(snapshot.dumpSize, head.size)
+            XCTAssertThrowsError(try token.consume())
+        }
+    }
+
     func testRecreationAcrossTwoRootsAndNormalHandoff() throws {
         let root = try makeServiceTestDirectory()
         defer { try? removeIfPresent(root) }
@@ -1126,6 +1432,9 @@ final class CreationHandoffTests: XCTestCase {
             XCTAssertTrue(try String(contentsOf: backup.appending(path: "database.sql"), encoding: .utf8).contains("old-B"))
             XCTAssertEqual(try Data(contentsOf: backup.appending(path: "\(id).json")), originals[id])
             if id == "pending" {
+                let manifest = try decodeUniqueRecord(LocalArchiveManifest.self, from: backup.appending(path: "archive.json"))
+                XCTAssertEqual(manifest.pending, true)
+                XCTAssertTrue(manifest.members.contains { $0.role == .pending && $0.name == "\(draft.id).sql.gz" })
                 XCTAssertEqual(try Data(contentsOf: backup.appending(path: "\(draft.id).sql.gz")), draftBytes)
                 XCTAssertTrue(entryIsMissing(pending.staged(draft.id)))
             }
@@ -1163,5 +1472,90 @@ private extension CommandResult {
             throw LocalWebError("Write probe could not verify the database lock (exit \(code))")
         }
         return code == 0
+    }
+}
+
+// Keep the shared roots distinct even when both instances run on one volume.
+func withTwoMacs(_ body: (LocalStack, LocalStack) throws -> Void) throws {
+    guard ProcessInfo.processInfo.environment["LOCALWEB_SERVICE_TEST_DIR"] != nil,
+          let brew = Discovery.brewPrefix(), Discovery.php(in: brew).contains(where: { $0.fpm != nil }),
+          fs.isExecutableFile(atPath: brew.appending(path: "opt/httpd/bin/httpd").path),
+          fs.isExecutableFile(atPath: brew.appending(path: "opt/mariadb@11.8/bin/mariadbd").path)
+    else { throw XCTSkip("Requires isolated MariaDB, Apache and PHP-FPM") }
+    let root = try makeServiceTestDirectory()
+    let a = LocalStack(home: root.appending(path: "a"))
+    let b = LocalStack(home: root.appending(path: "b"))
+    defer {
+        do { _ = try a.stop(); _ = try b.stop(); try removeIfPresent(root) }
+        catch { XCTFail("Two-Mac fixture cleanup failed") }
+    }
+    let ports = (UInt16(48450)...48500).lazy.filter { (try? Endpoint.tcp($0).checkUnused()) != nil }
+    var available = ports.makeIterator()
+    for (stack, shared) in [(a, "sa"), (b, "sb")] {
+        try stack.initialize(sharedRoot: root.appending(path: shared))
+        try stack.setPorts(site: XCTUnwrap(available.next()), health: XCTUnwrap(available.next()))
+    }
+    try body(a, b)
+}
+
+func syncShared(from source: LocalStack, to destination: LocalStack, last: [URL] = [],
+                delivered: (URL) throws -> Void = { _ in }) throws {
+    let from = try source.settings().sharedRoot
+    let to = try destination.settings().sharedRoot
+    guard !inside(from, to), !inside(to, from) else { throw CreationMismatch() }
+    var delayed: [String: URL] = [:]
+    func copy(_ file: URL, _ target: URL, deferFiles: Bool) throws {
+        var info = stat()
+        guard lstat(file.path, &info) == 0 else { throw CreationMismatch() }
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR:
+            try requireRealDirectory(target, mayBeMissing: true)
+            try directory(target)
+            let names = try fs.contentsOfDirectory(atPath: file.path)
+            for obsolete in try fs.contentsOfDirectory(atPath: target.path) where !names.contains(obsolete) {
+                try removeIfPresent(target.appending(path: obsolete))
+            }
+            for name in names {
+                try copy(file.appending(path: name), target.appending(path: name), deferFiles: deferFiles)
+            }
+        case S_IFREG:
+            if deferFiles && last.contains(where: { $0.path == file.path }) {
+                delayed[file.path] = target
+                return
+            }
+            try removeIfPresent(target)
+            try Data(contentsOf: file).write(to: target, options: .withoutOverwriting)
+        default: throw CreationMismatch()
+        }
+        try attributes(info, target)
+    }
+    func attributes(_ info: stat, _ target: URL) throws {
+        var copied = stat()
+        guard chmod(target.path, info.st_mode & 0o777) == 0, lstat(target.path, &copied) == 0 else { throw CreationMismatch() }
+        // Setting an older mtime alone also backdates birth time on APFS.
+        var fields = attrlist()
+        fields.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        fields.commonattr = UInt32(ATTR_CMN_CRTIME | ATTR_CMN_MODTIME)
+        var times = [copied.st_birthtimespec, info.st_mtimespec]
+        let result = times.withUnsafeMutableBytes {
+            setattrlist(target.path, &fields, $0.baseAddress!, $0.count, numericCast(FSOPT_NOFOLLOW))
+        }
+        guard result == 0 else { throw CreationMismatch() }
+        XCTAssertEqual(lstat(target.path, &copied), 0)
+        XCTAssertNotEqual(copied.st_ino, info.st_ino)
+        XCTAssertTrue(copied.st_birthtimespec.tv_sec != info.st_birthtimespec.tv_sec ||
+                      copied.st_birthtimespec.tv_nsec != info.st_birthtimespec.tv_nsec)
+        XCTAssertEqual(copied.st_mtimespec.tv_sec, info.st_mtimespec.tv_sec)
+        XCTAssertEqual(copied.st_mtimespec.tv_nsec, info.st_mtimespec.tv_nsec)
+        XCTAssertEqual(copied.st_mode, info.st_mode)
+    }
+    try copy(from, to, deferFiles: true)
+    for file in last {
+        let target = try XCTUnwrap(delayed.removeValue(forKey: file.path))
+        try copy(file, target, deferFiles: false)
+        var parent = stat()
+        guard lstat(file.deletingLastPathComponent().path, &parent) == 0 else { throw CreationMismatch() }
+        try attributes(parent, target.deletingLastPathComponent())
+        try delivered(target)
     }
 }

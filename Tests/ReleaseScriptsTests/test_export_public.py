@@ -62,6 +62,22 @@ class PublicExportTests(unittest.TestCase):
         return subprocess.run([self.source / "scripts/export-public.sh", destination or self.destination],
                               env=self.env, capture_output=True, text=True, check=False)
 
+    def test_tracked_public_files_are_accounted_for(self):
+        root = SCRIPTS.parent
+        if not (root / ".git").exists() or not shutil.which("git"):
+            self.skipTest("Git inventory unavailable in an exported copy")
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "Sources/", "Tests/", "docs/", "scripts/"], cwd=root
+        )
+        manifest = {line.strip() for line in (root / export_public.MANIFEST).read_text(encoding="utf-8").splitlines()
+                    if line.strip() and not line.startswith("#")}
+        internal = {
+            "Tests/ReleaseScriptsTests/test_shared_release.py",
+            "docs/development.md", "docs/setup-new-mac.md",
+            "scripts/release.sh", "scripts/sign-release.swift",
+        }
+        self.assertEqual(set(os.fsdecode(tracked).split("\0")[:-1]) - manifest - internal, set())
+
     def test_copies_only_allowed_files_and_preserves_executable(self):
         for name in ("private.txt", "docs/unlisted-guide.md", "." + "codex/task-local.md", "." + "claude/settings.json",
                      "docs/task-local.md", "docs/keep.zip", "docs/debug.log",

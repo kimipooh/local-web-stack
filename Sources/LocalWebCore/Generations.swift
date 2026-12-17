@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-struct Generation: Codable {
+struct Generation: Codable, Equatable {
     let site: String
     let database: String
     let id: String
@@ -32,6 +32,10 @@ struct Generation: Codable {
     }
 }
 
+func validGenerationID(_ id: String) -> Bool {
+    matches(id, #"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}\z"#)
+}
+
 struct GenerationState: Codable {
     var generation: String?
     var unsaved = false
@@ -42,8 +46,14 @@ struct GenerationState: Codable {
     var database: String?
 }
 
-private struct ForeignGeneration: MessageError {
-    let message = StoredMessage("generations.generation-belongs-another-creation-id")
+struct GenerationIssue: MessageError {
+    let kind: StartBlocker
+    let message: StoredMessage
+
+    init(_ kind: StartBlocker, _ message: StoredMessage) {
+        self.kind = kind
+        self.message = message
+    }
 }
 
 struct PublicationConflict: MessageError {
@@ -58,9 +68,12 @@ struct GenerationHistory {
     var uploadWarnings: [String] {
         staleUploads.sorted().map { coreText("generations.stale-upload", $0) }
     }
-    var hasForeignGenerations = false
     var records: [String: Generation] = [:]
-    var issueMessages: [StoredMessage] = []
+    var scanIssues: [GenerationIssue] = []
+    var hasForeignGenerations: Bool { scanIssues.contains { $0.kind == .foreignGeneration } }
+    // Foreign records are excluded silently from ordinary start and CLI decisions.
+    var blockingIssues: [GenerationIssue] { scanIssues.filter { $0.kind != .foreignGeneration } }
+    var issueMessages: [StoredMessage] { blockingIssues.map(\.message) }
     var issues: [String] { issueMessages.map(\.display) }
 
     var heads: [String] {
@@ -84,14 +97,14 @@ struct GenerationHistory {
             var next: String? = id
             while let current = next {
                 guard let record = records[current], visited.insert(current).inserted else {
-                    issueMessages.append(StoredMessage("generations.parent-generation-missing-or-history-contains-cycle", String(describing: id)))
+                    scanIssues.append(GenerationIssue(.invalidHistory, StoredMessage("generations.parent-generation-missing-or-history-contains-cycle", String(describing: id))))
                     break
                 }
                 next = record.parent
             }
             for target in records[id]?.supersedes ?? [] {
                 if records[target] == nil || visited.contains(target) {
-                    issueMessages.append(StoredMessage("generations.invalid-supersedes-reference", String(describing: id), String(describing: target)))
+                    scanIssues.append(GenerationIssue(.invalidHistory, StoredMessage("generations.invalid-supersedes-reference", String(describing: id), String(describing: target))))
                 }
             }
         }
@@ -111,7 +124,9 @@ struct GenerationHistory {
                 if references[target] == 0 { remainingHeads.append(target) }
             }
         }
-        if removed != records.count { issueMessages.append(StoredMessage("generations.history-contains-cycle-involving-supersedes")) }
+        if removed != records.count {
+            scanIssues.append(GenerationIssue(.invalidHistory, StoredMessage("generations.history-contains-cycle-involving-supersedes")))
+        }
     }
 
     func supersededHeads(for state: GenerationState) -> [String] {
@@ -138,30 +153,34 @@ struct GenerationHistory {
     }
 
     func decision(_ state: GenerationState, databaseExists: Bool) -> Decision {
-        if !issues.isEmpty { return .blocked(issueMessages.joinedForDisplay) }
+        assessment(state, databaseExists: databaseExists).decision
+    }
+
+    func assessment(_ state: GenerationState, databaseExists: Bool) -> (decision: Decision, blockers: [StartBlocker]) {
+        if !blockingIssues.isEmpty { return (.blocked(issueMessages.joinedForDisplay), blockingIssues.map(\.kind)) }
         if let local = state.generation, records[local] != nil, databaseExists,
-           state.selectedHistory == fingerprint, !pruned.contains(local) { return .local }
-        if heads.count > 1 { return .blocked(StoredMessage("generations.generation-history-has-branched")) }
+           state.selectedHistory == fingerprint, !pruned.contains(local) { return (.local, []) }
+        if heads.count > 1 { return (.blocked(StoredMessage("generations.generation-history-has-branched")), [.multipleHeads]) }
         if let local = state.generation, records[local] == nil {
-            return .blocked(StoredMessage("generations.local-generation-missing-from-shared-history"))
+            return (.blocked(StoredMessage("generations.local-generation-missing-from-shared-history")), [.missingApplied])
         }
-        guard let head = heads.first else { return .local }
-        if state.generation == head, databaseExists { return .local }
+        guard let head = heads.first else { return (.local, []) }
+        if state.generation == head, databaseExists { return (.local, []) }
         if state.unsaved {
-            return .blocked(StoredMessage("generations.there-are-unsaved-local-changes"))
+            return (.blocked(StoredMessage("generations.there-are-unsaved-local-changes")), [.unsaved])
         }
         if databaseExists, state.generation == nil {
-            return .blocked(StoredMessage("generations.generation-existing-local-database-unknown"))
+            return (.blocked(StoredMessage("generations.generation-existing-local-database-unknown")), [.unknownOrigin])
         }
         // A valid history with one head connects every saved generation through its predecessors.
-        return .restore(head)
+        return (.restore(head), [])
     }
 
     func latestForUnsavedRecovery(_ state: GenerationState) -> Generation? {
         guard issues.isEmpty, heads.count == 1, let head = heads.first,
               let local = state.generation, local != head, records[local] != nil,
               state.pending == nil,
-              decision(state, databaseExists: true) == .blocked(StoredMessage("generations.there-are-unsaved-local-changes"))
+              assessment(state, databaseExists: true).blockers == [.unsaved]
         else { return nil }
         // Only the parent chain represents the database lineage. A superseded head may come from a different branch.
         var ancestor = records[head]?.parent
@@ -251,7 +270,7 @@ struct GenerationStore {
         let registry = try SiteRegistry(settings, allowSharedDatabase: true)
         guard let current = registry.sites.first(where: { $0.id == site.id }),
               current.creationId == site.creationId, current.database == site.database,
-              current.path == site.path else { throw CreationMismatch() }
+              current.path == site.path else { throw CreationMismatch(cause: .registrationChanged) }
     }
 
     // Read just the ownership fields, including older pending references without a digest.
@@ -299,21 +318,25 @@ struct GenerationStore {
 
     func checkOwnership(databaseExists: () throws -> Bool) throws {
         if site.database == nil, !entryIsMissing(stateFile) || !entryIsMissing(siteConfig(site.id, layout: layout)) {
-            throw CreationMismatch()
+            throw CreationMismatch(cause: .unknownOrigin)
         }
         let metadata: Ownership?
         if entryIsMissing(stateFile) { metadata = nil }
         else {
-            guard let decoded = try? decode(Ownership.self, from: stateFile) else { throw CreationMismatch() }
+            guard let decoded = try? decode(Ownership.self, from: stateFile) else { throw CreationMismatch(cause: .unreadableState) }
             metadata = decoded
         }
-        if let db = metadata?.database, db != site.database { throw CreationMismatch() }
-        if let id = metadata?.creationId, id != site.creationId { throw CreationMismatch() }
+        if let id = metadata?.creationId, id != site.creationId {
+            guard let shared = site.creationId else { throw CreationMismatch(cause: .missingSharedID) }
+            guard !site.isLegacyCreation else { throw CreationMismatch(cause: .legacyRegistration) }
+            throw CreationMismatch(cause: .differentCreations(local: id, shared: shared))
+        }
+        if let db = metadata?.database, db != site.database { throw CreationMismatch(cause: .databaseMismatch) }
         if let pending = metadata?.pending {
             try requireExclusivePending(pending.id, excludingOwnState: true)
             guard pending.site == site.id, pending.database == site.database,
                   UUID(uuidString: pending.id) != nil,
-                  pending.creationId == nil || pending.creationId == site.creationId else { throw CreationMismatch() }
+                  pending.creationId == nil || pending.creationId == site.creationId else { throw CreationMismatch(cause: .invalidPending) }
         }
         if let metadata, metadata.creationId != nil,
            metadata.pending == nil || metadata.pending?.creationId != nil { return }
@@ -330,7 +353,11 @@ struct GenerationStore {
         }
         guard (metadata?.creationId != nil || hasOrigin(metadata?.generation)),
               metadata?.pending == nil || metadata?.pending?.creationId != nil || hasOrigin(metadata?.pending?.parent)
-        else { throw CreationMismatch() }
+        else {
+            if site.isLegacyCreation { throw CreationMismatch(cause: .legacyRegistration) }
+            guard let metadata else { throw CreationMismatch(cause: .unknownOrigin) }
+            throw CreationMismatch(cause: metadata.creationId == nil ? .missingLocalID : .invalidPending)
+        }
     }
 
     func ownedState(databaseExists: () throws -> Bool) throws -> GenerationState {
@@ -407,10 +434,10 @@ struct GenerationStore {
                UInt64(parts[1]) != nil,
                matches(parts[2], #"^[0-9a-f]{64}\z"#) {
                 if markers.updateValue(name, forKey: parts[0]) != nil {
-                    history.issueMessages.append(StoredMessage("retention.invalid-marker", parts[0]))
+                    history.scanIssues.append(GenerationIssue(.invalidHistory, StoredMessage("retention.invalid-marker", parts[0])))
                 }
             } else if name.hasSuffix(".icloud") {
-                history.issueMessages.append(StoredMessage("generations.sync-incomplete", name))
+                history.scanIssues.append(GenerationIssue(.syncIncomplete, StoredMessage("generations.sync-incomplete", name)))
             } else if name.hasSuffix(".upload") || name.hasSuffix(".upload.manifest") {
                 guard !ignoringUploads.contains(name) else { continue }
                 let upload = folder.appending(path: name)
@@ -419,7 +446,7 @@ struct GenerationStore {
                     history.unexpectedFiles.append(name)
                     history.staleUploads.append(name)
                 } else {
-                    history.issueMessages.append(StoredMessage("generations.sync-incomplete", name))
+                    history.scanIssues.append(GenerationIssue(.syncIncomplete, StoredMessage("generations.sync-incomplete", name)))
                 }
             } else { history.unexpectedFiles.append(name) }
         }
@@ -430,7 +457,8 @@ struct GenerationStore {
                 continue
             }
             guard manifests.contains(id), archives.contains(id) || markers[id] != nil else {
-                history.issueMessages.append(StoredMessage("generations.sync-incomplete", String(describing: id)))
+                let kind: StartBlocker = manifests.contains(id) ? .missingDump : .missingManifest
+                history.scanIssues.append(GenerationIssue(kind, StoredMessage("generations.sync-incomplete", id)))
                 continue
             }
             do {
@@ -438,7 +466,7 @@ struct GenerationStore {
                 if let marker = markers[id] {
                     guard marker == record.pruningMarker,
                           try fileDigest(folder.appending(path: marker)).size == 0 else {
-                        throw LocalWebError(StoredMessage("retention.invalid-marker", id))
+                        throw GenerationIssue(.invalidHistory, StoredMessage("retention.invalid-marker", id))
                     }
                     if archives.contains(id) { history.awaitingRemoval.insert(id) }
                     else { history.pruned.insert(id) }
@@ -446,12 +474,14 @@ struct GenerationStore {
                 if archives.contains(id) { try verifyArchive(record, in: folder, cache: cache) }
                 history.records[id] = record
             }
-            catch is ForeignGeneration { history.hasForeignGenerations = true }
-            catch { history.issueMessages.append(.joined([.text(id), StoredMessage(error)], separator: ": ")) }
+            catch {
+                let kind = (error as? GenerationIssue)?.kind ?? .syncIncomplete
+                history.scanIssues.append(GenerationIssue(kind, .joined([.text(id), StoredMessage(error)], separator: ": ")))
+            }
         }
         history.checkAncestry()
         for id in history.heads where history.pruned.contains(id) {
-            history.issueMessages.append(StoredMessage("retention.pruned-head", id))
+            history.scanIssues.append(GenerationIssue(.invalidHistory, StoredMessage("retention.pruned-head", id)))
         }
         return history
     }
@@ -463,7 +493,7 @@ struct GenerationStore {
         let hasArchive = !entryIsMissing(folder.appending(path: "\(id).sql.gz"))
         if !entryIsMissing(folder.appending(path: record.pruningMarker)) {
             guard try fileDigest(folder.appending(path: record.pruningMarker)).size == 0 else {
-                throw LocalWebError(StoredMessage("retention.invalid-marker", id))
+                throw GenerationIssue(.invalidHistory, StoredMessage("retention.invalid-marker", id))
             }
             names.append(record.pruningMarker)
         }
@@ -471,7 +501,7 @@ struct GenerationStore {
             try verifyArchive(record, in: folder)
             names.append("\(id).sql.gz")
         }
-        guard names.count >= 2 else { throw LocalWebError(StoredMessage("generations.sync-incomplete", id)) }
+        guard names.count >= 2 else { throw GenerationIssue(.missingDump, StoredMessage("generations.sync-incomplete", id)) }
         return (record, names)
     }
 
@@ -480,38 +510,50 @@ struct GenerationStore {
         let record = try manifest(id, in: folder)
         if entryIsMissing(folder.appending(path: "\(id).sql.gz")),
            !entryIsMissing(folder.appending(path: record.pruningMarker)) {
-            throw LocalWebError(StoredMessage("retention.pruned-generation", id))
+            throw GenerationIssue(.invalidHistory, StoredMessage("retention.pruned-generation", id))
         }
         try verifyArchive(record, in: folder, copy: copy)
         return record
     }
 
     func manifest(_ id: String, in folder: URL) throws -> Generation {
-        guard matches(id, #"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}\z"#) else {
-            throw LocalWebError(StoredMessage("generations.invalid-generation-id"))
+        guard validGenerationID(id) else {
+            throw GenerationIssue(.invalidManifest, StoredMessage("generations.invalid-generation-id"))
         }
         try requireRealDirectory(settings.dumps)
         try requireRealDirectory(folder)
         let manifest = folder.appending(path: "\(id).json")
-        let info = try manifest.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        let info: URLResourceValues
+        do { info = try manifest.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) }
+        catch { throw GenerationIssue(entryIsMissing(manifest) ? .missingManifest : .syncIncomplete, StoredMessage(error)) }
         guard info.isRegularFile == true, info.isSymbolicLink != true,
               let generation = try? decode(Generation.self, from: manifest),
-              generation.id == id, generation.site == site.id else { throw LocalWebError(StoredMessage("generations.inconsistent-manifest")) }
-        guard site.accepts(generation.creationId) else { throw ForeignGeneration() }
-        guard generation.database == site.database, generation.complete, generation.parent != id, generation.size > 0,
+              generation.id == id, generation.site == site.id else {
+            throw GenerationIssue(.invalidManifest, StoredMessage("generations.inconsistent-manifest"))
+        }
+        guard site.accepts(generation.creationId) else {
+            throw GenerationIssue(.foreignGeneration, StoredMessage("generations.generation-belongs-another-creation-id"))
+        }
+        guard generation.complete else {
+            throw GenerationIssue(.incompleteGeneration, StoredMessage("generations.inconsistent-manifest"))
+        }
+        guard generation.database == site.database, generation.parent != id, generation.size > 0,
               matches(generation.sha256, #"^[0-9a-f]{64}\z"#),
               generation.collation.map({ matches($0, #"^[a-zA-Z0-9_]+\z"#) }) ?? true else {
-            throw LocalWebError(StoredMessage("generations.inconsistent-manifest"))
+            throw GenerationIssue(.invalidManifest, StoredMessage("generations.inconsistent-manifest"))
         }
         return generation
     }
 
     private func verifyArchive(_ generation: Generation, in folder: URL, copy: URL? = nil, cache: ArchiveDigestCache? = nil) throws {
         let source = folder.appending(path: "\(generation.id).sql.gz")
-        if let copy { try fs.copyItem(at: source, to: copy) }
-        let digest = try cache?.digest(copy ?? source) ?? fileDigest(copy ?? source)
+        let digest: (size: UInt64, sha256: String)
+        do {
+            if let copy { try fs.copyItem(at: source, to: copy) }
+            digest = try cache?.digest(copy ?? source) ?? fileDigest(copy ?? source)
+        } catch { throw GenerationIssue(entryIsMissing(source) ? .missingDump : .syncIncomplete, StoredMessage(error)) }
         guard digest.size == generation.size, digest.sha256 == generation.sha256 else {
-            throw LocalWebError(StoredMessage("generations.dump-s-size-or-sha-256-does"))
+            throw GenerationIssue(.corruptDump, StoredMessage("generations.dump-s-size-or-sha-256-does"))
         }
     }
 
@@ -577,14 +619,14 @@ struct GenerationStore {
 
     func requireExclusivePending(_ id: String, excludingOwnState: Bool) throws {
         if try pendingIsReferenced(id, excludingOwnState: excludingOwnState) {
-            throw CreationMismatch(StoredMessage("generations.another-site-references-same-pending-dump"))
+            throw CreationMismatch(StoredMessage("generations.another-site-references-same-pending-dump"), cause: .invalidPending)
         }
     }
 
     func pendingIsReferenced(_ id: String, excludingOwnState: Bool) throws -> Bool {
         struct Ref: Decodable { let id: String }
         struct State: Decodable { let pending: Ref? }
-        guard let uuid = UUID(uuidString: id) else { throw CreationMismatch() }
+        guard let uuid = UUID(uuidString: id) else { throw CreationMismatch(cause: .invalidPending) }
         for name in try fs.contentsOfDirectory(atPath: layout.state.path)
             where matches(name, #"^[a-z][a-z0-9_-]{0,31}\.json\z"#) {
             if excludingOwnState && name == stateFile.lastPathComponent { continue }
@@ -679,6 +721,10 @@ struct ComparableDump: Equatable {
     let sql: Data
 }
 
+func dumpCompletionComment(_ line: String) -> Bool {
+    matches(line, #"^-- Dump completed(?: on [0-9]{4}-[0-9]{2}-[0-9]{2} {1,2}[0-9]{1,2}:[0-9]{2}:[0-9]{2})?\r?\z"#)
+}
+
 func comparableDump(_ sql: URL) throws -> ComparableDump {
     try checkDumpTrailer(sql)
     let bytes = try Data(contentsOf: sql, options: .mappedIfSafe)
@@ -702,7 +748,7 @@ func comparableDump(_ sql: URL) throws -> ComparableDump {
     let end = bytes.last == 10 ? bytes.endIndex - 1 : bytes.endIndex
     let last = bytes[..<end].lastIndex(of: 10).map { $0 + 1 } ?? 0
     let trailer = String(decoding: bytes[last..<end], as: UTF8.self)
-    let dated = matches(trailer, #"^-- Dump completed(?: on [0-9]{4}-[0-9]{2}-[0-9]{2} {1,2}[0-9]{1,2}:[0-9]{2}:[0-9]{2})?\z"#)
+    let dated = dumpCompletionComment(trailer)
     return ComparableDump(prefix: prefix, sql: bytes[cursor..<(dated ? last : bytes.endIndex)])
 }
 
@@ -712,6 +758,6 @@ func checkDumpTrailer(_ sql: URL) throws {
     try file.seek(toOffset: size > 4096 ? size - 4096 : 0)
     let tail = String(decoding: try file.readToEnd() ?? Data(), as: UTF8.self)
     guard tail.split(whereSeparator: \.isNewline).last?.hasPrefix("-- Dump completed") == true else {
-        throw LocalWebError(StoredMessage("generations.dump-missing-its-completion-line"))
+        throw GenerationIssue(.corruptDump, StoredMessage("generations.dump-missing-its-completion-line"))
     }
 }

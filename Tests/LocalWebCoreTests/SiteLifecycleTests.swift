@@ -117,6 +117,10 @@ final class SiteLifecycleTests: XCTestCase {
 
             let plan = try stack.siteDeletionPlan(id: site.id)
             XCTAssertTrue(plan.canTrashFolder)
+            XCTAssertEqual(plan.databaseImpact?.shared, false)
+            XCTAssertEqual(plan.databaseImpact?.generations, true)
+            XCTAssertEqual(plan.databaseImpact?.trash, false)
+            XCTAssertEqual(plan.selectingFolderForTrash()?.databaseImpact?.trash, true)
             XCTAssertTrue(plan.keeps.contains { $0.contains("deleted-site-generations/") })
             XCTAssertTrue(plan.keeps.contains { $0.contains("backups/") })
             XCTAssertTrue(plan.keeps.contains { $0.contains("group/demo（アプリが作成。チェックするとゴミ箱へ移動）") })
@@ -153,6 +157,7 @@ final class SiteLifecycleTests: XCTestCase {
             try save("fixture", to: index)
             try stack.createSite(id: "example", path: "existing", kind: .staticSite, existingFolder: true)
             let plan = try stack.siteDeletionPlan(id: "example", deleteFolder: true)
+            XCTAssertNil(plan.databaseImpact)
             XCTAssertFalse(plan.canTrashFolder)
             XCTAssertTrue(plan.keeps.contains { $0.contains("existing（利用者が指定したフォルダのため残します）") })
             try stack.deleteSite(id: "example", deleteFolder: true) { _ in
@@ -560,6 +565,7 @@ final class SiteLifecycleTests: XCTestCase {
 
             let plan = try stack.siteDeletionPlan(id: "demo")
             XCTAssertNotNil(plan.blocked)
+            XCTAssertEqual(plan.databaseImpact?.shared, true)
             XCTAssertTrue(plan.keeps.contains { $0.contains("他サイトでも使用中") })
             XCTAssertThrowsError(try stack.deleteSite(id: "demo"))
             try removeIfPresent(stack.layout.record("apache"))
@@ -772,6 +778,40 @@ final class SiteLifecycleTests: XCTestCase {
         }
     }
 
+    func testPendingDeletionKeepsOnlyUnmatchedContentAcrossResume() throws {
+        for copy in ["generation", "sql", "different"] {
+            try withFixture { stack, settings in
+                try stack.createSite(id: "demo", kind: .php, database: true)
+                let site = try XCTUnwrap(stack.readSites(settings).first)
+                let store = GenerationStore(site: site, settings: settings, layout: stack.layout)
+                let id = UUID().uuidString.lowercased()
+                let sql = stack.layout.root.appending(path: "held.sql")
+                try save((copy == "sql" ? "" : "SELECT 1;\n") + "-- Dump completed\n", to: sql)
+                let dump = store.staged(id)
+                XCTAssertTrue(command(URL(fileURLWithPath: "/usr/bin/gzip"), ["-c", sql.path], outputFile: dump).ok)
+                let hash = try fileDigest(dump)
+                let draft = Generation(site: site.id, database: "lw_demo", id: id, parent: nil, sha256: hash.sha256,
+                    size: hash.size, createdAt: Date(), host: "", product: "", version: "", appVersion: "",
+                    complete: true, creationId: site.creationId)
+                try store.write(GenerationState(pending: draft))
+                if copy == "generation" {
+                    try directory(store.folder)
+                    try encode(draft, to: store.folder.appending(path: id + ".json"))
+                    try fs.copyItem(at: dump, to: store.archive(id))
+                }
+                var stopping = stack
+                stopping.deletionCheckpoint = { if $0 == "before-cleanup" { throw DeletionInterruption() } }
+                XCTAssertThrowsError(try stopping.deleteSite(id: site.id)) { XCTAssertTrue($0 is DeletionInterruption) }
+                let record = try XCTUnwrap(stack.deletionRecords().first)
+                let retained = record.backup(stack.layout).appendingPathExtension("gz")
+                try stack.resumeDeletion(id: site.id)
+                XCTAssertEqual(entryIsMissing(retained), copy != "different", copy)
+                if copy == "different" { XCTAssertEqual(try fileDigest(retained).sha256, hash.sha256) }
+                XCTAssertTrue(entryIsMissing(dump))
+            }
+        }
+    }
+
     func testDeletionVerifiesPendingFileAndOtherLocalStateBeforeMovingIt() throws {
         try withFixture { stack, settings in
             let site = Site(id: "demo", name: "Demo", path: "demo", kind: .php, database: "lw_demo", php: "8.3")
@@ -831,6 +871,10 @@ final class SiteLifecycleTests: XCTestCase {
             try stack.deleteSite(id: site.id)
             XCTAssertTrue(entryIsMissing(dump))
             XCTAssertTrue(try stack.readSites(settings).isEmpty)
+            let saved = try XCTUnwrap(fs.contentsOfDirectory(at: stack.layout.backups, includingPropertiesForKeys: nil)
+                .first { $0.lastPathComponent.hasPrefix("deleted-demo-") && $0.lastPathComponent.hasSuffix(".sql.gz") })
+            XCTAssertEqual(try fileDigest(saved).sha256, digest.sha256)
+            try requirePrivateFile(saved, mode: 0o600, type: S_IFREG)
         }
     }
 
@@ -1506,6 +1550,31 @@ final class SiteLifecycleTests: XCTestCase {
         }
     }
 
+    func testDatabaseDeletionGuardsFirstSaveAndLegacyReplay() throws {
+        struct OldRecord: Decodable { let step: DeletionStep }
+        try withFixture { stack, _ in
+            try stack.createSite(id: "demo", kind: .php, database: true)
+            var stopping = stack
+            stopping.deletionCheckpoint = { if $0 == "before-backup" { throw DeletionInterruption() } }
+            XCTAssertThrowsError(try stopping.deleteSite(id: "demo")) { XCTAssertTrue($0 is DeletionInterruption) }
+            let file = try XCTUnwrap(stack.deletionRecords().first).file(stack.layout)
+            XCTAssertThrowsError(try decode(OldRecord.self, from: file))
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            json["guardedStep"] = nil
+            json["step"] = "backup"
+            try JSONSerialization.data(withJSONObject: json).write(to: file, options: .atomic)
+            XCTAssertEqual(try decode(OldRecord.self, from: file).step, .backup)
+            stopping.deletionCheckpoint = { if $0 == "after-backup" { throw DeletionInterruption() } }
+            let plan = try stack.resumeDeletionPlan(id: "demo")
+            XCTAssertThrowsError(try stopping.resumeDeletion(id: "demo", planToken: plan.token)) {
+                XCTAssertTrue($0 is DeletionInterruption)
+            }
+            XCTAssertThrowsError(try decode(OldRecord.self, from: file))
+            try stack.resumeDeletion(id: "demo", planToken: stack.resumeDeletionPlan(id: "demo").token)
+            XCTAssertTrue(entryIsMissing(file))
+        }
+    }
+
     func testDeletionResumesOnlyWithConfirmedRegistrationStateAcrossJournalFormats() throws {
         for oldFormat in [false, true] {
             for point in ["before-publication", "before-registration", "after-registration"] {
@@ -1526,7 +1595,8 @@ final class SiteLifecycleTests: XCTestCase {
                         if oldFormat {
                             var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [String: Any])
                             json.removeValue(forKey: "registrationNotStarted")
-                            if record.step == .registrationRemoving { json["step"] = "registration" }
+                            json["guardedStep"] = nil
+                            json["step"] = record.step == .registrationRemoving ? "registration" : record.step.rawValue
                             try JSONSerialization.data(withJSONObject: json).write(to: journal, options: .atomic)
                         }
                         if restoreRow { try registration.write(to: settings.sites, options: .atomic) }
@@ -1599,6 +1669,7 @@ final class SiteLifecycleTests: XCTestCase {
                         if stage == "legacy" {
                             var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [String: Any])
                             json.removeValue(forKey: "registrationNotStarted")
+                            json["guardedStep"] = nil
                             json["step"] = "registration"
                             try JSONSerialization.data(withJSONObject: json).write(to: journal, options: .atomic)
                         }
@@ -1906,6 +1977,52 @@ final class SiteLifecycleTests: XCTestCase {
     }
 
     #if DEBUG
+    func testReplayCanFinishWithoutSQLWhenNoDumpIsPending() throws {
+        try withFixture { stack, _ in
+            try stack.createSite(id: "demo", kind: .php, database: true)
+            var stopping = stack
+            stopping.deletionCheckpoint = { if $0 == "before-state" { throw DeletionInterruption() } }
+            XCTAssertThrowsError(try stopping.deleteSite(id: "demo"))
+            let record = try XCTUnwrap(stack.deletionRecords().first)
+            XCTAssertNil(record.pendingName)
+            try fs.removeItem(at: record.backup(stack.layout))
+            try stack.resumeDeletion(id: "demo")
+            XCTAssertTrue(try stack.deletionRecords().isEmpty)
+        }
+    }
+
+    func testReplayPreservesPendingWhenDeletionDumpIsLost() throws {
+        for point in ["before-state", "before-pending", "before-cleanup"] {
+            try withFixture { stack, settings in
+                try stack.createSite(id: "demo", kind: .php, database: true)
+                let site = try XCTUnwrap(stack.readSites(settings).first)
+                let store = GenerationStore(site: site, settings: settings, layout: stack.layout)
+                let id = UUID().uuidString.lowercased()
+                try save("keep", to: store.staged(id))
+                let hash = try fileDigest(store.staged(id))
+                try store.write(GenerationState(pending: Generation(site: "demo", database: "lw_demo", id: id,
+                    parent: nil, sha256: hash.sha256, size: hash.size, createdAt: Date(), host: "", product: "",
+                    version: "", appVersion: "", complete: true)))
+                var stopping = stack
+                stopping.deletionCheckpoint = { if $0 == point { throw DeletionInterruption() } }
+                XCTAssertThrowsError(try stopping.deleteSite(id: site.id))
+                let record = try XCTUnwrap(stack.deletionRecords().first)
+                let backup = record.backup(stack.layout)
+                let original = try Data(contentsOf: backup)
+                if point == "before-pending" { try fs.removeItem(at: backup) }
+                else { try save("damaged", to: backup) }
+                XCTAssertThrowsError(try stack.resumeDeletion(id: site.id))
+                XCTAssertFalse(entryIsMissing(record.file(stack.layout)))
+                XCTAssertFalse(entryIsMissing(record.work(stack.layout)))
+                let pending = point == "before-cleanup" ? record.work(stack.layout).appending(path: id + ".sql.gz") : store.staged(id)
+                XCTAssertEqual(try fileDigest(pending).sha256, hash.sha256)
+                try original.write(to: backup)
+                try stack.resumeDeletion(id: site.id)
+                XCTAssertTrue(try stack.deletionRecords().isEmpty)
+            }
+        }
+    }
+
     func testReplayLeavesPendingClaimedByAnotherSiteAfterStateMove() throws {
         try withFixture { stack, settings in
             try stack.createSite(id: "demo", kind: .php, database: true)
@@ -2023,6 +2140,29 @@ final class SiteLifecycleTests: XCTestCase {
         }
     }
     #endif
+
+    func testArchiveRetainsUnsupportedRegistrationDatabaseAndRechecksPlan() throws {
+        for database in [",\"database\":\"LW_DEMO\"", ""] {
+            try withFixture { stack, settings in
+                try stack.createSite(id: "demo", kind: .php, database: true)
+                var replacement = try XCTUnwrap(stack.readSites(settings).first)
+                replacement.creationId = UUID()
+                try encode([replacement], to: settings.sites)
+                let reviewed = try stack.localArchivePlan(id: "demo")
+                XCTAssertEqual(reviewed.database, "lw_demo")
+                let peer = "{\"id\":\"peer\",\"kind\":\"other\",\"path\":\"peer\"\(database)}"
+                let rows = try Data(contentsOf: settings.sites)
+                try (rows.dropLast() + Data((",\(peer)]").utf8)).write(to: settings.sites)
+                let retained = try stack.localArchivePlan(id: "demo")
+                XCTAssertNil(retained.database)
+                XCTAssertNotNil(retained.retainedReason)
+                XCTAssertThrowsError(try stack.archiveLocalData(id: "demo", confirmedPlan: reviewed))
+                if retained.database == nil { _ = try stack.archiveLocalData(id: "demo", confirmedPlan: retained) }
+                XCTAssertFalse(entryIsMissing(stack.layout.data.appending(path: "lw_demo")))
+                XCTAssertFalse(entryIsMissing(stack.layout.data.appending(path: "lw_demo-user")))
+            }
+        }
+    }
 
     func testArchiveRequiresExclusiveLocalConnectionOrState() throws {
         try withFixture { stack, settings in
@@ -2708,7 +2848,7 @@ final class SiteLifecycleTests: XCTestCase {
             XCTAssertThrowsError(try stack.archiveLocalData(id: a.id, confirmedPlan: plan))
             try fs.removeItem(at: copy)
             let backup = try stack.archiveLocalData(id: a.id, confirmedPlan: plan)
-            XCTAssertEqual(try fs.contentsOfDirectory(atPath: backup.path), [stack.restoreFile.lastPathComponent])
+            XCTAssertEqual(try fs.contentsOfDirectory(atPath: backup.path).sorted(), [stack.restoreFile.lastPathComponent, "archive.json"])
             XCTAssertEqual(try Data(contentsOf: backup.appending(path: stack.restoreFile.lastPathComponent)), journal)
             XCTAssertEqual(try kept.map { try Data(contentsOf: $0) }, bytes)
             XCTAssertTrue(entryIsMissing(stack.restoreFile))
@@ -2736,7 +2876,7 @@ final class SiteLifecycleTests: XCTestCase {
             XCTAssertThrowsError(try stack.localArchivePlan(id: site.id))
             try original.write(to: stack.restoreFile)
             let backup = try stack.archiveLocalData(id: site.id, confirmedPlan: plan)
-            XCTAssertEqual(try fs.contentsOfDirectory(atPath: backup.path), [stack.restoreFile.lastPathComponent])
+            XCTAssertEqual(try fs.contentsOfDirectory(atPath: backup.path).sorted(), [stack.restoreFile.lastPathComponent, "archive.json"])
             XCTAssertEqual(try Data(contentsOf: backup.appending(path: stack.restoreFile.lastPathComponent)), original)
             XCTAssertTrue(entryIsMissing(stack.restoreFile))
             XCTAssertEqual(try stack.inode(stack.layout.data), normal)

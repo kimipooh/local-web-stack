@@ -120,6 +120,14 @@ struct FolderIdentity: Codable, Equatable, Sendable {
         self.volumeUUID = volumeUUID
     }
 
+    enum Relation { case same, replaced, notComparable }
+
+    func relation(to current: Self) -> Relation {
+        if self == current { return .same }
+        guard let volumeUUID, volumeUUID == current.volumeUUID else { return .notComparable }
+        return .replaced
+    }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         guard lhs.inode == rhs.inode, lhs.birthSeconds == rhs.birthSeconds,
               lhs.birthNanoseconds == rhs.birthNanoseconds else { return false }
@@ -356,8 +364,12 @@ public struct StackStatus: Codable, Sendable {
 }
 
 struct CreationMismatch: MessageError {
+    // Other identity guards (e.g. service receipts) never imply a site was recreated.
+    let cause: StartBlocker
     let message: StoredMessage
-    init(_ message: StoredMessage = StoredMessage("model.creation-id-does-not-match-or-origin")) {
+    init(_ message: StoredMessage = StoredMessage("model.creation-id-does-not-match-or-origin"),
+         cause: StartBlocker = .unverifiedIdentity) {
+        self.cause = cause
         self.message = message
     }
 }

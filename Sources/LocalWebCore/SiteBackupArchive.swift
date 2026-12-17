@@ -63,8 +63,9 @@ struct SiteBackupManifest: Codable {
     let purpose: String
     var multisite: BackupMultisite? = nil
 
-    func site(id: String, path: String, creation: UUID?, schema: String?) -> Site {
-        Site(id: id, name: name, path: path, kind: kind, database: schema, php: php, multisiteDomain: multisite?.domain, creationId: creation)
+    func site(id: String, path: String, creation: UUID?, schema: String?, target: BackupImportTarget? = nil) -> Site {
+        Site(id: id, name: target?.name ?? name, path: path, kind: kind, database: schema, php: target?.php ?? php,
+             multisiteDomain: multisite?.domain, creationId: creation)
     }
 }
 
@@ -85,11 +86,20 @@ enum SiteBackupArchive {
     // Darwin also returns /var and /tmp for its own per-user temporary
     // directories. Keep O_NOFOLLOW_ANY on every user-supplied component.
     static func noFollowPath(_ url: URL) -> String {
-        let path = url.path
+        noFollowPath(url.path)
+    }
+
+    static func noFollowPath(_ path: String) -> String {
         if ["/var", "/tmp", "/etc"].contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
             return "/private" + path
         }
         return path
+    }
+
+    // Foundation can spell /private/tmp as /tmp after resolving a path.
+    // Normalize only the fixed system aliases on both sides of the check.
+    static func isCanonical(_ url: URL) -> Bool {
+        noFollowPath(canonical(url)) == noFollowPath(url)
     }
 
     static func input(_ url: URL) throws -> FileHandle {
@@ -125,7 +135,7 @@ enum SiteBackupArchive {
         return data
     }
 
-    private static func transfer(_ handle: FileHandle, size: UInt64, into destination: FileHandle?) throws -> String {
+    private static func transfer(_ handle: FileHandle, size: UInt64, into destination: FileHandle?, run: BackupRun?) throws -> String {
         var left = size
         var hash = SHA256()
         while left > 0 {
@@ -133,25 +143,32 @@ enum SiteBackupArchive {
             hash.update(data: data)
             try destination?.write(contentsOf: data)
             left -= UInt64(data.count)
+            run?.advance(bytes: data.count)
+            try run?.checkCancellation()
         }
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    static func inventory(_ source: URL, named name: String = "site") throws -> [BackupMember] {
+    static func inventory(_ source: URL, named name: String = "site", run: BackupRun? = nil,
+                          observe: ((stat) -> Void)? = nil) throws -> [BackupMember] {
+        run?.begin(.inventory, count: 0, bytes: 0, cancellable: observe != nil && run?.progress.cancellable == true)
         var result: [BackupMember] = []
         var total: UInt64 = 0
         func visit(_ url: URL, _ path: String) throws {
+            try run?.checkCancellation()
             var info = stat()
             guard lstat(url.path, &info) == 0 else { throw backupError("file", path) }
             guard result.count < 249_998 else { throw backupError("count-limit", path) }
             guard path.utf8.count <= 4096, validMemberPath(path) else {
                 throw backupError("member-path", path)
             }
+            observe?(info)
             let mode = info.st_mode & S_IFMT
             let bits = info.st_mode & 0o111
             if mode == S_IFDIR {
-                guard canonical(url).path == url.path else { throw backupError("file", path) }
+                guard isCanonical(url) else { throw backupError("file", path) }
                 result.append(.init(path: path, kind: .directory, size: 0, sha256: emptyHash, executeBits: bits))
+                run?.advance(count: 1)
                 for child in try fs.contentsOfDirectory(atPath: url.path).sorted() {
                     let childPath = path + "/" + child
                     try visit(url.appending(path: child), childPath)
@@ -164,8 +181,9 @@ enum SiteBackupArchive {
                 total += UInt64(info.st_size)
                 let file = try input(url)
                 defer { try? file.close() }
-                let hash = try transfer(file, size: UInt64(info.st_size), into: nil)
+                let hash = try transfer(file, size: UInt64(info.st_size), into: nil, run: run)
                 result.append(.init(path: path, kind: .file, size: UInt64(info.st_size), sha256: hash, executeBits: bits))
+                run?.advance(count: 1)
             }
         }
         try visit(source, name)
@@ -205,8 +223,9 @@ enum SiteBackupArchive {
         guard paths.contains("database.sql") == m.hasDatabase else { throw backupError("invalid") }
     }
 
-    static func write(_ manifest: SiteBackupManifest, source: URL, sql: URL?, to url: URL) throws {
+    static func write(_ manifest: SiteBackupManifest, source: URL, sql: URL?, to url: URL, run: BackupRun? = nil) throws {
         try validate(manifest)
+        run?.startTransfer(.writing, manifest)
         let data = try backupJSON(manifest)
         guard data.count <= maxManifest else { throw backupError("file", "manifest.json") }
         let file = try output(url)
@@ -220,8 +239,9 @@ enum SiteBackupArchive {
             else { path = source.appending(path: String(entry.path.dropFirst(5))) }
             let content = try input(path)
             defer { try? content.close() }
-            guard try transfer(content, size: entry.size, into: file) == entry.sha256,
+            guard try transfer(content, size: entry.size, into: file, run: run) == entry.sha256,
                   (try content.read(upToCount: 1) ?? Data()).isEmpty else { throw backupError("changed", entry.path) }
+            run?.advance(count: 1)
         }
         try file.synchronize()
     }
@@ -232,16 +252,25 @@ enum SiteBackupArchive {
                 .allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
     }
 
-    static func copy(_ source: URL, to destination: URL) throws {
+    static func copy(_ source: URL, to destination: URL, run: BackupRun? = nil,
+                     created: (FileHandle) -> Void) throws {
         let source = try input(source)
         defer { try? source.close() }
         let size = try source.seekToEnd()
         guard size <= payloadLimit + UInt64(maxManifest) + 64 else { throw backupError("size-limit") }
         try source.seek(toOffset: 0)
         let target = try output(destination)
-        defer { try? target.close() }
+        // The caller owns the exclusive handle through validation, placement and cleanup.
+        created(target)
+        run?.begin(.copying, bytes: 0, totalBytes: size, cancellable: true)
+        try run?.checkCancellation()
         do {
-            _ = try transfer(source, size: size, into: target)
+            #if DEBUG
+            if let code = run?.context.copyError { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+            #endif
+            _ = try transfer(source, size: size, into: target, run: run)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let error as NSError {
             let cause = error.userInfo[NSUnderlyingErrorKey] as? NSError ?? error
             if cause.domain == NSPOSIXErrorDomain { throw backupOutputError(Int32(cause.code), destination) }
@@ -288,10 +317,15 @@ enum SiteBackupArchive {
         }
     }
 
-    static func read(_ url: URL, into folder: URL? = nil) throws -> (SiteBackupManifest, String) {
+    static func read(_ url: URL, into folder: URL? = nil, run: BackupRun? = nil,
+                     cancellable: Bool = false, phase: BackupPhase = .reading) throws -> (SiteBackupManifest, String) {
+        run?.begin(phase, cancellable: cancellable)
+        try run?.checkCancellation()
         let file = try input(url)
         defer { try? file.close() }
         let (m, hash) = try supportedManifest(file)
+        run?.startTransfer(phase, m, cancellable: cancellable)
+        try run?.checkCancellation()
         if let folder {
             try requirePrivateFile(folder, mode: 0o700, type: S_IFDIR)
             guard try fs.contentsOfDirectory(atPath: folder.path).isEmpty else { throw backupError("destination", folder.path) }
@@ -303,7 +337,9 @@ enum SiteBackupArchive {
             } else {
                 let target = try path.map(output)
                 defer { try? target?.close() }
-                guard try transfer(file, size: entry.size, into: target) == entry.sha256 else { throw backupError("invalid") }
+                guard try transfer(file, size: entry.size, into: target, run: run) == entry.sha256 else { throw backupError("invalid") }
+                run?.advance(count: 1)
+                try run?.checkCancellation()
                 if let target, fchmod(target.fileDescriptor, 0o600 | entry.executeBits) != 0 { throw backupError("file", entry.path) }
             }
         }

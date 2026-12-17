@@ -234,6 +234,9 @@ def one(name, ext, has_db=False):
     assert body.read_bytes() == (b.folder(name) / page).read_bytes()
     assert any(row["purpose"] == "pre-restore" for row in a.backup("list", "--site", name)["generations"])
     assert before == (inventory(a.shared / "sites.json"), inventory(a.shared / "db-dumps"), inventory(a.folder("peer")))
+    # Serving only static or DB-free PHP sites leaves MariaDB stopped.
+    if not has_db:
+        a.call("start", "control")
     assert a.sql("control", "SELECT n FROM sentinel") == "314159"
     if has_db:
         assert a.sql(name, "SELECT n FROM bk_view") == "41"

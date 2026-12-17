@@ -4,6 +4,36 @@ import XCTest
 @testable import LocalWebStack
 
 final class PresentationTests: XCTestCase {
+    func testReviewActionNamesAndSingleUnavailableReason() {
+        for language in ["ja", "en"] {
+            Localization.$languageOverride.withValue(language) {
+                for key in ["backup.open", "backup.export", "backup.import"] {
+                    XCTAssertTrue(appText("backup.otherMac").contains(appText(key)), key)
+                }
+                if language == "ja" { XCTAssertTrue(appText("archives.filtered").contains(appText("archives.all"))) }
+                let message = appText("resolution.restoreBlocked", appText("resolution.unusable", appText("backup.unsupported")))
+                let prefix = language == "ja" ? "3 は選べません" : "Option 3 is unavailable"
+                XCTAssertEqual(message.components(separatedBy: prefix).count, 2)
+            }
+        }
+    }
+
+    func testConflictGuidanceShowsEachReasonOnceAndNumbersMissingBackup() {
+        for language in ["ja", "en"] {
+            Localization.$languageOverride.withValue(language) {
+                let messages = ResolutionGuidance.warnings(archive: [.serviceUnavailable, .serviceUnavailable],
+                    delete: [.serviceUnavailable, .pendingDump, .unsaved, .pendingDump])
+                XCTAssertEqual(messages, [
+                    appText("resolution.bothBlocked", StartBlocker.serviceUnavailable.guidance),
+                    appText("resolution.deleteBlocked", StartBlocker.pendingDump.guidance + "\n" + StartBlocker.unsaved.guidance)
+                ])
+                let absent = ResolutionGuidance.unavailableRestore(EarlierBackups())
+                XCTAssertTrue(absent.hasPrefix(language == "ja" ? "3 は選べません。" : "Option 3 is unavailable. "))
+                XCTAssertTrue(absent.hasSuffix(appText("backup.noFull")))
+            }
+        }
+    }
+
     func testStopLabelsInBothLanguages() {
         for (language, stop, save) in [("ja", "停止", "停止してDBを保存"), ("en", "Stop", "Stop and Save Database")] {
             Localization.$languageOverride.withValue(language) {
@@ -23,7 +53,8 @@ final class PresentationTests: XCTestCase {
                 let menu = ApplicationDelegate.makeApplicationMenu(target: nil)
                 let items = menu.items.filter { !$0.isHidden }
                 XCTAssertEqual(menu.title, "Local Web Stack")
-                XCTAssertEqual(items.map { $0.isSeparatorItem ? "" : $0.title }, [about, "", settings, "", quit])
+                XCTAssertEqual(items.map { $0.isSeparatorItem ? "" : $0.title }, [about, "", settings, appText("backup.open"), "", quit])
+                XCTAssertEqual(items.filter { $0.action == NSSelectorFromString("showBackups") }.count, 1)
                 let settingsItem = items.first { $0.title == settings }
                 XCTAssertEqual(settingsItem?.keyEquivalent, ",")
                 XCTAssertEqual(settingsItem?.keyEquivalentModifierMask, .command)
@@ -144,5 +175,39 @@ final class PresentationTests: XCTestCase {
         XCTAssertEqual(SitePresentation.generationLabels(
             usesDatabase: true, saving: true, failed: true, unsaved: true, saved: true,
             pending: true, newer: true, branched: false, hasIssues: true), ["保存中"])
+    }
+}
+
+extension PresentationTests {
+    func testFullBackupEntriesPhasesAndPositionalFormats() throws {
+        let phases: [BackupPhase] = [.starting, .locking, .preflight, .reconcile, .listing, .maintenance, .inventory,
+            .database, .dump, .testRestore, .writing, .reading, .publishing, .copying, .placing, .protection, .deleting,
+            .quiescing, .evacuating, .prepared, .switchingFiles, .switchingDatabase, .checked, .rollingBack,
+            .unchanged, .databaseRelease, .admission, .unpacking, .restoringDatabase, .updatingWordPress, .deletingSite]
+        var formats: [String: [String]]?
+        for language in ["ja", "en"] {
+            try Localization.$languageOverride.withValue(language) {
+                let bundle = try XCTUnwrap(Localization.resourceBundle(in: AppLocalization.bundle))
+                let url = try XCTUnwrap(bundle.url(forResource: "Localizable", withExtension: "strings"))
+                let values = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: url),
+                    format: nil) as? [String: String])
+                let backup = values.filter { $0.key.hasPrefix("backup.") }
+                XCTAssertFalse(backup.isEmpty)
+                let comparison = appText("backup.restoreURLs", "localhost:49201", "localhost:49202")
+                XCTAssertTrue(comparison.contains("localhost:49201") && comparison.contains("localhost:49202"))
+                XCTAssertTrue(comparison.contains(language == "ja" ? "書き換え" : "rewrite"))
+                let signature = backup.mapValues { $0.matches(of: /%\d+\$@/).map { String($0.output) }.sorted() }
+                if let formats { XCTAssertEqual(signature, formats) }
+                formats = signature
+                for phase in phases {
+                    XCTAssertFalse(BackupPresentation.phase(phase).hasPrefix("backup."))
+                }
+                XCTAssertEqual(appText("backup.open"), language == "ja" ? "バックアップと復元…" : "Back Up and Restore…")
+                XCTAssertEqual(appText("backup.import"), language == "ja" ? "バックアップファイルから取り込む…" : "Import from Backup File…")
+                XCTAssertTrue(appText("backup.summary", "%2$@ %s", "date", "size").contains("%2$@ %s"))
+                XCTAssertNotEqual(BackupPresentation.date("2026-12-13T02:03:04Z"), appText("backup.unknown"))
+                XCTAssertNotNil(BackupPresentation.filename("site").wholeMatch(of: /site-\d{8}-\d{4}\.lws/))
+            }
+        }
     }
 }

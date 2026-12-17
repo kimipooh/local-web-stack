@@ -15,13 +15,31 @@ struct BackupRestoreJournal: Codable {
 }
 
 extension LocalStack {
+    func requireRestoreRegistration(_ site: Site, registry: SiteRegistry) throws {
+        guard registry.sites.contains(site) else { throw CreationMismatch() }
+        if let blocker = registry.unsupportedRegistrationBlocker(for: site, schemas: Set([site.database].compactMap { $0 })) {
+            throw LocalWebError(blocker.guidanceMessage)
+        }
+    }
+
+    func requireRestoreDestination(_ site: Site, settings: Settings, registry: SiteRegistry) throws {
+        try requireRestoreRegistration(site, registry: registry)
+        let live = settings.htdocs.appending(path: site.path)
+        try requireImportVolume(live, switchingChildren: !site.isSingleFile(in: settings))
+    }
+
     func backupJournal(_ id: String) throws -> URL {
         guard matches(id, #"^[a-z][a-z0-9_-]{0,31}\z"#) else { throw backupError("invalid") }
         return layout.state.appending(path: ".full-restore-" + id + ".json")
     }
 
     func requireNoBackupRestore(_ id: String) throws {
-        guard entryIsMissing(try backupJournal(id)) else { throw backupError("journal", id) }
+        let file = try backupJournal(id)
+        guard !entryIsMissing(file) else { return }
+        if (try? decodeUniqueRecord(BackupRestoreJournal.self, from: file))?.phase == "checked" {
+            throw backupError("finish-checked", id)
+        }
+        throw backupError("journal", id)
     }
 
     func requireBackupReadyForAdmission(_ id: String) throws {
@@ -45,21 +63,42 @@ extension LocalStack {
         return config.site
     }
 
-    private func restoreMatches(_ manifest: SiteBackupManifest, _ site: Site) throws {
+    func restoreMatches(_ manifest: SiteBackupManifest, _ site: Site) throws {
         guard let creation = site.creationId, creation == manifest.creationId, manifest.siteID == site.id,
               manifest.path == site.path, manifest.kind == site.kind, manifest.php == site.php,
               manifest.database?.schema == site.database else { throw backupError("identity", site.id) }
     }
 
-    func beginBackupRestore(_ site: Site, settings: Settings, vault: BackupVault, id: UUID?, recovery: String?) throws {
+    func beginBackupRestore(_ site: Site, settings: Settings, vault: BackupVault, id: UUID?, recovery: String?, run: BackupRun? = nil) throws {
+        try requireNoResolution(site)
         let file = try backupJournal(site.id)
         let live = settings.htdocs.appending(path: site.path)
+        func checkReview() throws {
+            guard let review = run?.reviewedSite else { return }
+            let current = try self.settings()
+            guard current == settings, try SiteRegistry(current).sites.contains(site),
+                  (try? BackupSiteReview(site: site, settings: current)) == review else {
+                throw backupError("identity", site.id)
+            }
+        }
         if let recovery {
+            try checkReview()
             try requirePrivateFile(file, mode: 0o600, type: S_IFREG)
+            if let review = run?.recovery {
+                guard try SiteBackupArchive.digest(Data(contentsOf: file)) == review.journalDigest else {
+                    throw backupError("identity", site.id)
+                }
+            }
             let journal = try decode(BackupRestoreJournal.self, from: file)
             guard ["resume", "rollback"].contains(recovery), id == nil, journal.site == site, journal.vault == vault.marker,
                   try FolderIdentity(live.deletingLastPathComponent()) == journal.parent,
                   journal.folder == (try? FolderIdentity(live)) else { throw backupError("identity", site.id) }
+            try requireRestoreOwner(journal, settings: settings)
+            if let result = journal.checkedResult {
+                guard recovery == "resume" else { throw backupError("finish-checked", site.id) }
+                try vault.requireSupported(result)
+                return
+            }
             try vault.requireSupported(journal.candidate)
             if !["quiescing", "evacuating", "unchanged"].contains(journal.phase) ||
                 !entryIsMissing(vault.generation(journal.before)) {
@@ -69,7 +108,10 @@ extension LocalStack {
         }
         try requireNoBackupRestore(site.id)
         guard site.creationId != nil, let id else { throw backupError("identity", site.id) }
-        try restoreMatches(vault.read(id), site)
+        try restoreMatches(vault.read(id, run: run), site)
+        run?.begin(.quiescing)
+        try checkReview()
+        try requireRestoreDestination(site, settings: settings, registry: SiteRegistry(settings))
         let journal = BackupRestoreJournal(site: site, parent: try FolderIdentity(live.deletingLastPathComponent()),
             folder: try? FolderIdentity(live), vault: vault.marker, candidate: id, before: UUID(), workID: UUID(),
             state: nil, rollingBack: false, phase: "quiescing")
@@ -79,17 +121,42 @@ extension LocalStack {
         #endif
     }
 
-    func restoreFullBackup(_ site: Site, settings: Settings, vault: BackupVault, recovery: String?, db: Database?,
-                           onBeforeGeneration: (UUID) -> Void = { _ in }) throws -> SiteBackupRecord {
+    func restoreFullBackup(_ site: Site, settings: Settings, vault: BackupVault, recovery: String?, db: Database?, run: BackupRun? = nil,
+                           onVerified: () -> Void = {}, onBeforeGeneration: (UUID) -> Void = { _ in }) throws -> SiteBackupRecord {
+        try requireNoResolution(site)
         let file = try backupJournal(site.id)
         let live = settings.htdocs.appending(path: site.path)
         let store = GenerationStore(site: site, settings: settings, layout: layout)
         var journal = try decode(BackupRestoreJournal.self, from: file)
         guard journal.site == site, journal.vault == vault.marker else { throw backupError("identity", site.id) }
-        if recovery == "rollback" { journal.rollingBack = true }
+        // A crash between DROP and CREATE can leave only the schema absent.
+        // Never use its absence as a substitute for local ownership.
+        var allowMissing = ["switching-database", "rolling-back"].contains(journal.phase)
+        var ownershipFailed = false
+        func checkOwner() throws {
+            ownershipFailed = true
+            try requireRestoreOwner(journal, settings: settings)
+            if let db, !allowMissing, try !db.contains(site) { throw CreationMismatch() }
+            ownershipFailed = false
+        }
+        if recovery != nil { try checkOwner() }
+        if journal.phase == "checked" {
+            guard recovery == "resume" else { throw backupError("finish-checked", site.id) }
+        } else if recovery == "rollback" { journal.rollingBack = true }
         func checkpoint(_ phase: String) throws {
             journal.phase = phase
             try writePrivateFile(backupJSON(journal), to: file)
+            run?.committed.rollingBack = journal.rollingBack
+            switch phase {
+            case "checked": run?.begin(.checked)
+            case "unchanged": run?.begin(.unchanged)
+            case "evacuating": run?.begin(.evacuating)
+            case "prepared": run?.begin(.prepared)
+            case "rolling-back": run?.begin(.rollingBack)
+            case "switching-files": run?.begin(.switchingFiles)
+            case "switching-database": run?.begin(.switchingDatabase)
+            default: break
+            }
             #if DEBUG
             backupCheckpoint?(phase)
             #endif
@@ -97,19 +164,21 @@ extension LocalStack {
         if ["quiescing", "evacuating", "unchanged"].contains(journal.phase) {
             if journal.rollingBack || journal.phase == "unchanged" {
                 try checkpoint("unchanged")
+                run?.committed.effect = .unchanged
+                onVerified()
                 return try vault.record(journal.candidate)
             }
             try checkpoint("evacuating")
             if entryIsMissing(vault.generation(journal.before)) {
-                _ = try captureBackup(site, settings: settings, vault: vault, db: db, purpose: "pre-restore", id: journal.before)
+                _ = try captureBackup(site, settings: settings, vault: vault, db: db, purpose: "pre-restore", id: journal.before, run: run)
             }
-            let before = try vault.read(journal.before)
+            let before = try vault.read(journal.before, run: run)
             try restoreMatches(before, site)
             _ = try vault.change(journal.before, action: "freeze")
             journal.state = try db.map { database in try store.ownedState { try database.contains(site) } }
             try checkpoint("prepared")
-        } else {
-            try checkpoint(journal.phase)
+        } else if journal.rollingBack && journal.phase != "checked" {
+            try checkpoint("rolling-back")
         }
         onBeforeGeneration(journal.before)
         let work = layout.staging.appending(path: "restore-full-" + journal.workID.uuidString)
@@ -121,19 +190,29 @@ extension LocalStack {
                 BackupVault.Reservation(vault: journal.workID, directory: try FolderIdentity(work)) else { throw CreationMismatch() }
             try fs.removeItem(at: work)
         }
+        // Serving may have resumed after the last checkpoint. Later edits belong to the user.
+        if let result = journal.checkedResult {
+            let row = try vault.record(result)
+            try clearWork()
+            try checkOwner()
+            run?.committed.rollingBack = journal.rollingBack
+            run?.committed.effect = journal.rollingBack ? .rolledBack : .restored
+            onVerified()
+            return row
+        }
         func apply() throws -> SiteBackupRecord {
             guard try FolderIdentity(live.deletingLastPathComponent()) == journal.parent,
                   journal.folder == (try? FolderIdentity(live)), try SiteRegistry(settings).sites.contains(site)
             else { throw backupError("identity", site.id) }
             let target = journal.rollingBack ? journal.before : journal.candidate
             let other = journal.rollingBack ? journal.candidate : journal.before
-            let previous = try vault.read(other)
+            let previous = try vault.read(other, run: run)
             try clearWork()
             guard mkdir(work.path, 0o700) == 0 else { throw backupError("destination", work.path) }
             try writePrivateFile(backupJSON(BackupVault.Reservation(vault: journal.workID, directory: try FolderIdentity(work))), to: reservation)
             let materialized = work.appending(path: "materialized")
             try directory(materialized, privateAccess: true)
-            let manifest = try vault.read(target, into: materialized)
+            let manifest = try vault.read(target, into: materialized, run: run)
             try restoreMatches(manifest, site)
             try restoreMatches(previous, site)
             try manifest.multisite?.requireDestination(port: settings.sitePort, path: site.path)
@@ -141,18 +220,28 @@ extension LocalStack {
             guard wordpress?.mode == manifest.multisite?.mode else { throw backupError("network-config", site.id) }
             let sql = materialized.appending(path: "database.sql")
             if let metadata = manifest.database, let db {
+                run?.begin(.testRestore)
                 try checkDumpTrailer(sql)
                 try db.verifyRestoreCandidate(site, sql: sql, expected: metadata) { candidate in
                     guard try wordpress?.networkMetadata(in: candidate) == manifest.multisite else { throw backupError("network-config", site.id) }
                 }
             }
-            try checkpoint("switching-files")
+            // Preserve a recoverable phase if the interrupted DB is still absent.
+            if let db, allowMissing, try !db.contains(site) {
+                run?.begin(.switchingFiles)
+            } else {
+                allowMissing = false
+                try checkpoint("switching-files")
+            }
             try switchBackupFiles(live: live, staged: materialized.appending(path: "site"), other: previous.members,
-                                  desired: manifest.members, work: work)
+                                  desired: manifest.members, work: work, run: run, beforeSwitch: checkOwner)
             try checkpoint("switching-database")
             if let db, let metadata = manifest.database {
                 try db.requireBackupDatabaseQuiet(metadata.schema)
+                try checkOwner()
+                allowMissing = true
                 try db.replace(site, sql: sql, collation: metadata.collation)
+                allowMissing = false
                 guard try db.backupMetadata(metadata.schema).inventory == metadata.inventory else { throw backupError("database", site.id) }
                 guard try wordpress?.networkMetadata(in: db) == manifest.multisite else { throw backupError("network-config", site.id) }
                 guard var state = journal.state else { throw CreationMismatch() }
@@ -162,42 +251,55 @@ extension LocalStack {
                     state.generation = history.heads.first
                     state.unsaved = true
                 }
-                try store.requireCurrentRegistration()
+                try checkOwner()
                 try store.write(state)
             }
+            try checkOwner()
             try checkpoint("checked")
+            run?.committed.effect = journal.rollingBack ? .rolledBack : .restored
+            onVerified()
             let row = try vault.record(target)
             try clearWork()
             return row
         }
         do { return try apply() }
         catch {
-            guard !journal.rollingBack else { throw error }
+            guard !ownershipFailed, !journal.rollingBack, journal.phase != "checked" else { throw error }
+            try checkOwner()
             let failure = error
+            run?.remember(error)
             journal.rollingBack = true
             try checkpoint("rolling-back")
             try rethrowAfterCleanup(failure) { _ = try apply() }
         }
     }
 
+    func backupChildren(_ members: [BackupMember]) -> [String: [BackupMember]] {
+        Dictionary(grouping: members.dropFirst(), by: { String($0.path.split(separator: "/")[1]) })
+    }
+
     // Preserve the site's directory identity in sites.json. Replace one direct child
     // atomically and accept only complete old/new subtrees when recovering a crash.
-    private func switchBackupFiles(live: URL, staged: URL, other: [BackupMember], desired: [BackupMember], work: URL) throws {
-        let current = try SiteBackupArchive.inventory(live)
+    private func switchBackupFiles(live: URL, staged: URL, other: [BackupMember], desired: [BackupMember],
+                                   work: URL, run: BackupRun?, beforeSwitch: () throws -> Void) throws {
+        let current = try SiteBackupArchive.inventory(live, run: run)
         let next = desired.filter { $0.path != "database.sql" }
         let old = other.filter { $0.path != "database.sql" }
         guard let root = next.first, root.kind == old.first?.kind, root.kind == current.first?.kind else { throw backupError("changed", live.path) }
         if root.kind == .file {
+            run?.begin(.switchingFiles, count: 0, totalCount: 1)
             guard current == old || current == next else { throw backupError("changed", live.path) }
+            try beforeSwitch()
             if current != next, renamex_np(staged.path, live.path, UInt32(RENAME_SWAP)) != 0 { throw backupError("volume", live.path) }
+            run?.advance(count: 1)
         } else {
-            func children(_ members: [BackupMember]) -> [String: [BackupMember]] {
-                Dictionary(grouping: members.dropFirst(), by: { String($0.path.split(separator: "/")[1]) })
-            }
-            let have = children(current), want = children(next), prior = children(old)
-            for name in Set(have.keys).union(want.keys).sorted() {
+            let have = backupChildren(current), want = backupChildren(next), prior = backupChildren(old)
+            let names = Set(have.keys).union(want.keys).sorted()
+            run?.begin(.switchingFiles, count: 0, totalCount: names.count)
+            try beforeSwitch()
+            for name in names {
                 guard have[name] == want[name] || have[name] == prior[name] else { throw backupError("changed", name) }
-                if have[name] == want[name] { continue }
+                if have[name] == want[name] { run?.advance(count: 1); continue }
                 let dest = live.appending(path: name)
                 let src = staged.appending(path: name)
                 let result: Int32
@@ -207,10 +309,11 @@ extension LocalStack {
                     result = renamex_np(src.path, dest.path, UInt32(have[name] == nil ? RENAME_EXCL : RENAME_SWAP))
                 }
                 guard result == 0 else { throw backupError("volume", dest.path) }
+                run?.advance(count: 1)
             }
             var info = stat()
             guard lstat(live.path, &info) == 0, chmod(live.path, (info.st_mode & 0o666) | root.executeBits) == 0 else { throw backupError("file", live.path) }
         }
-        guard try SiteBackupArchive.inventory(live) == next else { throw backupError("changed", live.path) }
+        guard try SiteBackupArchive.inventory(live, run: run) == next else { throw backupError("changed", live.path) }
     }
 }

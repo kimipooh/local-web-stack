@@ -11,11 +11,15 @@ final class FolderIdentityTests: XCTestCase {
         legacy.removeValue(forKey: "volumeUUID")
         legacy["device"] = current.device ^ 1
         XCTAssertEqual(try decodeIdentity(legacy), current)
+        XCTAssertEqual(try decodeIdentity(legacy).relation(to: current), .same)
 
         for field in ["inode", "birthSeconds", "birthNanoseconds"] {
             var replaced = legacy
             replaced[field] = try XCTUnwrap(legacy[field] as? NSNumber).uint64Value ^ 1
             XCTAssertNotEqual(try decodeIdentity(replaced), current, field)
+            XCTAssertEqual(try decodeIdentity(replaced).relation(to: current), .notComparable, field)
+            replaced["volumeUUID"] = current.volumeUUID?.uuidString
+            XCTAssertEqual(try decodeIdentity(replaced).relation(to: current), .replaced, field)
         }
     }
 
@@ -34,6 +38,8 @@ final class FolderIdentityTests: XCTestCase {
         XCTAssertEqual(try decodeIdentity(record), current)
         record["volumeUUID"] = "00000000-0000-0000-0000-000000000000"
         XCTAssertNotEqual(try decodeIdentity(record), current)
+        XCTAssertEqual(try decodeIdentity(record).relation(to: current), .notComparable)
+        XCTAssertEqual(decoded.relation(to: current), .same)
     }
 
     private func fields(of identity: FolderIdentity) throws -> [String: Any] {

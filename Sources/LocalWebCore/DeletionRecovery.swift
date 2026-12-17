@@ -72,7 +72,31 @@ struct DeletionRecord: Codable {
     let references: References
     var detachedGeneration: String?
     var backupHash: String?
-    var step = DeletionStep.backup
+    var fullBackup: PreDeleteBackup?
+    var retainedFile: BackupFileIdentity?
+    // Version 1.2.0 requires "step". Withhold that key for operations it cannot
+    // safely replay. Its decoder must stop before it rewrites this record.
+    private var legacyStep: DeletionStep? = .backup
+    private var guardedStep: DeletionStep?
+    private var requiresGuard: Bool { database != nil || pendingName != nil || fullBackup != nil || retainedFile != nil }
+    var needsGuardedStep: Bool { requiresGuard && legacyStep != nil }
+    var accountDigest: String?
+    var accountRetained: Bool?
+    var step: DeletionStep {
+        get { guardedStep ?? legacyStep ?? .backup }
+        set {
+            let guarded = requiresGuard
+            guardedStep = guarded ? newValue : nil
+            legacyStep = guarded ? nil : newValue
+        }
+    }
+    private enum CodingKeys: String, CodingKey {
+        case transaction, creationId, originalRegistration, registration, index, sharedRoot, path, folderIdentity
+        case generationFolder, trash, wordpressTrashReviewed, database, account, stateHash, connectionHash
+        case pendingName, pendingHash, siteID, references, detachedGeneration, backupHash, fullBackup, retainedFile
+        case legacyStep = "step", guardedStep, accountDigest, accountRetained, mayReviewAgain, registrationNotStarted
+    }
+
     var mayReviewAgain = false
     // Absent in old journals, whose .registration step straddled the registry write.
     var registrationNotStarted: Bool? = true
@@ -110,18 +134,35 @@ struct DeletionRecord: Codable {
         generationFolder = entryIsMissing(store.folder) ? nil : try FolderIdentity(store.folder)
         stateHash = try Self.hash(store.stateFile)
         connectionHash = try Self.hash(siteConfig(site.id, layout: layout))
+        step = .backup
     }
 
     func validatedSite(in settings: Settings) throws -> Site {
         let site = try JSONDecoder().decode(Site.self, from: registration)
         try site.validate(in: settings)
-        guard settings.sharedRoot.path == sharedRoot.path, siteID == site.id, index >= 0,
+        guard (legacyStep == nil) != (guardedStep == nil),
+              guardedStep == nil || requiresGuard,
+              settings.sharedRoot.path == sharedRoot.path, siteID == site.id, index >= 0,
               references == References(site: siteID, suffix: suffix, pendingName: pendingName),
               site.path == path, database == nil || database == site.database, account == database,
               site.creationId == creationId || (site.creationId == nil && step == .backup && registration == originalRegistration),
               pendingName.map({ $0.hasSuffix(".sql.gz") && UUID(uuidString: String($0.dropLast(7))) != nil }) ?? true
         else { throw LocalWebError(StoredMessage("deletionRecovery.site-creation-id-path-or-database-name")) }
+        if let retainedFile {
+            guard folderIdentity == nil, !trash, site.kind == .php,
+                  path.hasSuffix(".php"), !path.contains("/"),
+                  settings.htdocs.appending(path: path).path == retainedFile.realPath else { throw CreationMismatch() }
+        }
+        if let fullBackup {
+            guard fullBackup.receipt.site == siteID, fullBackup.receipt.creationId == creationId,
+                  fullBackup.bytes > 0 else { throw CreationMismatch() }
+        }
         return site
+    }
+
+    func matchesDeletionTarget(_ url: URL) -> Bool {
+        if let retainedFile { return (try? BackupFileIdentity(url)) == retainedFile }
+        return folderIdentity.map { (try? FolderIdentity(url)) == $0 } ?? entryIsMissing(url)
     }
 
     static func hash(_ url: URL) throws -> String? {
@@ -135,6 +176,15 @@ struct RecoveryFiles<Record> {
     var problems: [String] { problemMessages.map(\.display) }
 }
 
+// Decode just the record-bound fields of the existing confirmation file.
+// Discard never needs authority over the current registration or vault.
+private struct DiscardDeletionPlan: OperationPlan {
+    let id: String
+    let transaction: UUID
+    let journalHash: String
+    var token: UUID?
+}
+
 public struct ResumeDeletionPlan: OperationPlan, Identifiable, Sendable {
     public let id: String
     public let creationId: UUID
@@ -142,9 +192,18 @@ public struct ResumeDeletionPlan: OperationPlan, Identifiable, Sendable {
     let currentRegistration: Data?
     let journalHash: String
     let blockingRegistrations: [Site]
+    let registryDigest: String
+    var unsupported: StoredMessage?
+    package var mayReviewAgain: Bool?
+    package var backupPinned: Bool?
+    package var fullBackup: PreDeleteBackup?
     public var token: UUID?
 
     public var blocked: String? {
+        if let fullBackup, backupPinned != true {
+            return coreText(backupPinned == false ? "preDelete.repin" : "preDelete.reconnect", fullBackup.receipt.vault.folder.path)
+        }
+        if let unsupported { return unsupported.display }
         guard !blockingRegistrations.isEmpty else { return nil }
         return Self.blockedMessage(id, registrations: blockingRegistrations).display
     }
@@ -194,7 +253,8 @@ extension LocalStack {
         try locked { try deletionRecords().map(\.siteID) }
     }
 
-    func requireNoDeletion(_ site: Site) throws {
+    func requireNoDeletion(_ site: Site, allowing owner: ResolutionJournal? = nil) throws {
+        try requireNoResolution(site, allowing: owner)
         try requireNoBackupRestore(site.id)
         let deletions = try deletionFiles()
         let restores = try restoreFiles()
@@ -208,17 +268,36 @@ extension LocalStack {
         }) else { throw LocalWebError(StoredMessage("deletionRecovery.deletion-was-interrupted-choose-finish-deletion-first")) }
     }
 
-    private func resumeTarget(_ id: String) throws -> (DeletionRecord, ResumeDeletionPlan) {
+    private func deletionRecord(_ id: String) throws -> DeletionRecord {
         let records = try deletionRecords().filter { $0.siteID == id }
         guard records.count == 1, let record = records.first else { throw LocalWebError(StoredMessage("deletionRecovery.cannot-identify-deletion-record", String(describing: id))) }
+        return record
+    }
+
+    private func resumeTarget(_ id: String) throws -> (DeletionRecord, ResumeDeletionPlan) {
+        let record = try deletionRecord(id)
         let settings = try settings()
-        let current = try SiteRegistry(settings, allowSharedDatabase: true)
-        try current.requireSupportedID(id)
+        try requireNoResolution(record.validatedSite(in: settings))
+        let current: SiteRegistry
+        do {
+            current = try SiteRegistry.checked(settings, allowSharedDatabase: true)
+            try current.requireSupportedID(id)
+        } catch {
+            let plan = try ResumeDeletionPlan(id: id, creationId: record.creationId, transaction: record.transaction,
+                                              currentRegistration: nil, journalHash: fileDigest(record.file(layout)).sha256,
+                                              blockingRegistrations: [], registryDigest: "",
+                                              unsupported: StoredMessage("deletionRecovery.registry-unavailable", id),
+                                              fullBackup: record.fullBackup)
+            return (record, plan)
+        }
         let row = try current.sites.firstIndex { $0.id == id }.map { try current.registration(at: $0) }
         let blockers = try blockingDeletionRegistrations(record, current: current, settings: settings)
+        let site = try record.validatedSite(in: settings)
+        let unsupported = current.unsupportedRegistrationBlocker(for: site, schemas: Set([site.database].compactMap { $0 }))
         let plan = try ResumeDeletionPlan(id: id, creationId: record.creationId, transaction: record.transaction,
                                           currentRegistration: row, journalHash: fileDigest(record.file(layout)).sha256,
-                                          blockingRegistrations: blockers)
+                                          blockingRegistrations: blockers, registryDigest: current.digest,
+                                          unsupported: unsupported?.guidanceMessage, fullBackup: record.fullBackup)
         return (record, plan)
     }
 
@@ -285,14 +364,48 @@ extension LocalStack {
         return (try? FolderIdentity(folder)) == expectedIdentity ? .eligible : .changed
     }
 
+    private func withDeletionBackup<T>(_ saved: PreDeleteBackup, settings: Settings,
+                                       _ body: (Bool, VaultGenerationPin) throws -> T) throws -> T {
+        let receipt = saved.receipt
+        let selection = BackupVaultSelection(location: receipt.vault.folder, allowShared: receipt.vault.shared,
+                                             marker: receipt.vault.marker)
+        var verified = false
+        do {
+            return try withReadOnlyVault(selection, settings: settings) { vault in
+                let pin = try VaultGenerationPin(receipt, vault: vault)
+                let row = try vault.requireSupported(receipt.generation)
+                guard row.purpose == "pre-delete", pin.file.stamp.size == saved.bytes,
+                      try vault.read(receipt.generation, readOnly: true).purpose == "pre-delete" else { throw CreationMismatch() }
+                try pin.check(vault)
+                verified = true
+                return try body(row.pinned, pin)
+            }
+        } catch where !verified {
+            throw LocalWebError(StoredMessage("preDelete.reconnect", receipt.vault.folder.path))
+        }
+    }
+
     public func resumeDeletionPlan(id: String) throws -> ResumeDeletionPlan {
-        try locked {
-            let plan = try resumeTarget(id).1
-            return try remember(plan, at: layout.state.appending(path: ".resume-plan-\(id).json"))
+        try withDatabaseAdminLock {
+            try locked {
+                let (record, plan) = try resumeTarget(id)
+                var review = try remember(plan, at: layout.state.appending(path: ".resume-plan-\(id).json"))
+                // Like the pin status, this is presentation data only, outside the saved plan.
+                review.mayReviewAgain = record.mayReviewAgain && record.fullBackup == nil
+                    && plan.currentRegistration == record.registration && plan.blocked == nil
+                if let saved = record.fullBackup {
+                    review.backupPinned = try? withDeletionBackup(saved, settings: settings()) { pinned, _ in pinned }
+                }
+                return review
+            }
         }
     }
 
     public func resumeDeletion(id: String, planToken: UUID? = nil) throws {
+        _ = try resumeDeletionWithNotice(id: id, planToken: planToken)
+    }
+
+    package func resumeDeletionWithNotice(id: String, planToken: UUID?) throws -> String? {
         try resumeDeletion(id: id, planToken: planToken) { folder in
             var result: NSURL?
             try fs.trashItem(at: folder, resultingItemURL: &result)
@@ -300,18 +413,30 @@ extension LocalStack {
         }
     }
 
-    func resumeDeletion(id: String, planToken: UUID? = nil, trash: (URL) throws -> URL?) throws {
-        try locked {
-            let (record, plan) = try resumeTarget(id)
-            if let token = planToken { try consume(plan, token: token, at: layout.state.appending(path: ".resume-plan-\(id).json")) }
-            if let blocked = plan.blocked { throw DeletionFolderConflict(message: .text(blocked)) }
-            try completeDeletion(record, initial: false, trash: trash)
+    @discardableResult
+    func resumeDeletion(id: String, planToken: UUID? = nil, trash: (URL) throws -> URL?) throws -> String? {
+        try withDatabaseAdminLock {
+            try locked {
+                let (record, plan) = try resumeTarget(id)
+                func resume(_ pinned: Bool?, _ pin: VaultGenerationPin?) throws -> String? {
+                    var checked = plan
+                    checked.backupPinned = pinned
+                    if let blocked = checked.blocked { throw DeletionFolderConflict(message: .text(blocked)) }
+                    if let token = planToken { try consume(plan, token: token, at: layout.state.appending(path: ".resume-plan-\(id).json")) }
+                    return try completeDeletion(record, initial: false, pin: pin, trash: trash)
+                }
+                if let saved = record.fullBackup {
+                    return try withDeletionBackup(saved, settings: settings()) { try resume($0, $1) }
+                } else { return try resume(nil, nil) }
+            }
         }
     }
 
     public func discardDeletionRecord(id: String, planToken: UUID) throws {
         try locked {
-            let (record, plan) = try resumeTarget(id)
+            let record = try deletionRecord(id)
+            let plan = try DiscardDeletionPlan(id: id, transaction: record.transaction,
+                                               journalHash: fileDigest(record.file(layout)).sha256)
             try consume(plan, token: planToken, at: layout.state.appending(path: ".resume-plan-\(id).json"))
             try fs.removeItem(at: record.file(layout))
         }
@@ -322,18 +447,41 @@ extension LocalStack {
         else { _ = try deliveryPools() }
     }
 
-    func completeDeletion(_ saved: DeletionRecord, initial: Bool, trash: (URL) throws -> URL?) throws {
+    @discardableResult
+    func completeDeletion(_ saved: DeletionRecord, initial: Bool, pin: VaultGenerationPin? = nil,
+                          trash: (URL) throws -> URL?) throws -> String? {
         var record = saved
-        record.mayReviewAgain = false
         let settings = try settings()
         var site = try record.validatedSite(in: settings)
+        // Upgrade a legacy journal before replay can change any resource.
+        if record.needsGuardedStep {
+            record.step = saved.step
+            try encode(record, to: record.file(layout))
+        }
         try requireDeletionServicesReady(site)
         let db = Database(settings: settings, layout: layout)
         let id = site.id
 
-        func registry() throws -> SiteRegistry {
-            let current = try SiteRegistry(settings, allowSharedDatabase: true)
+        func checkPin() throws {
+            guard let backup = saved.fullBackup else { return }
+            let identity = backup.receipt.vault
+            guard let pin, pin.receipt == backup.receipt,
+                  let vault = try? BackupVault(stack: self, settings: settings, location: identity.folder,
+                                               allowShared: identity.shared, mode: .openExisting),
+                  (try? pin.check(vault)) != nil, (try? vault.record(pin.receipt.generation).pinned) == true else {
+                throw LocalWebError(StoredMessage("preDelete.reconnect", identity.folder.path))
+            }
+        }
+
+        func checkRegistrations(_ current: SiteRegistry) throws {
             try current.requireSupportedID(id)
+            if let blocker = current.unsupportedRegistrationBlocker(for: site, schemas: Set([site.database].compactMap { $0 })) {
+                throw DeletionFolderConflict(message: blocker.guidanceMessage)
+            }
+        }
+        func registry() throws -> SiteRegistry {
+            let current = try SiteRegistry.checked(settings, allowSharedDatabase: true)
+            try checkRegistrations(current)
             return current
         }
         func registeredFolderOverlaps(_ current: SiteRegistry, excludingTarget: Bool) throws -> Bool {
@@ -365,7 +513,7 @@ extension LocalStack {
             #if DEBUG
             try deletionCheckpoint?("before-identify")
             #endif
-            let current = try SiteRegistry(settings, allowSharedDatabase: true).sites.first { $0.id == id }
+            let current = try registry().sites.first { $0.id == id }
             if let current, current.isLegacyCreation {
                 record.registration = try SiteRegistry.identify(record.originalRegistration, id: id, proposed: record.creationId,
                                                                in: settings, sharedDB: true)
@@ -394,9 +542,13 @@ extension LocalStack {
         var started: [String] = []
         defer { if started.contains("mariadb") { try? stop("mariadb") } }
         var undo: [() throws -> Void] = []
+        var comparisonFailed = false
         var trashFailed = false
 
         func deletionError(_ error: Error, detail: String) -> LocalWebError {
+            if let message = BackupFailure.safeMessage(error) {
+                return LocalWebError(.joined([message, .text(detail)], separator: ""))
+            }
             let reason = redacted(error.localizedDescription).trimmingCharacters(in: .whitespacesAndNewlines)
             // The localized recovery detail supplies the sentence separator.
             let reasonWithoutPeriod = reason.hasSuffix("。") || reason.hasSuffix(".") ? String(reason.dropLast()) : reason
@@ -435,20 +587,20 @@ extension LocalStack {
             guard current.database == site.database, current.path == record.path else { throw CreationMismatch() }
             return false
         }
-        func ownsLocal() throws -> Bool {
+        func ownsLocal(in current: SiteRegistry? = nil) throws -> Bool {
             let hash = try DeletionRecord.hash(store.stateFile)
             if hash != record.stateHash { return false }
-            if try replacement() {
+            if try replacement(in: current) {
                 guard hash != nil, try decode(GenerationStore.Ownership.self, from: store.stateFile).creationId == record.creationId
                 else { return false }
             }
             return true
         }
         func canDrop() throws -> Bool {
-            let canDropLocally = try record.database.map { schema in
-                try !entryIsMissing(layout.data.appending(path: "mysql")) && ownsLocal() && !store.otherLocalSiteUses(schema)
-            } ?? false
             let current = try registry()
+            let canDropLocally = try record.database.map { schema in
+                try !entryIsMissing(layout.data.appending(path: "mysql")) && ownsLocal(in: current) && !store.otherLocalSiteUses(schema)
+            } ?? false
             try requireUnsharedFolder(current)
             guard canDropLocally, let schema = record.database else { return false }
             return !current.sites.contains { candidate in
@@ -460,6 +612,71 @@ extension LocalStack {
                 guard try fileDigest(backup).sha256 == digest else { throw LocalWebError(StoredMessage("deletionRecovery.pre-deletion-dump-s-sha-256-does")) }
                 try checkDumpTrailer(backup)
             }
+        }
+        // The pending file can be the only surviving copy, even with a newer live DB.
+        // Also cover a replay that already moved it into work before interruption.
+        func preservePendingDump() throws {
+            guard let name = record.pendingName else { return }
+            try verifiedBackup()
+            let held = work.appending(path: name)
+            guard !entryIsMissing(held) else { return }
+            guard let hash = record.pendingHash, try fileDigest(held).sha256 == hash else {
+                throw LocalWebError(StoredMessage("generations.pending-dump-s-sha-256-does-not"))
+            }
+            for folder in [record.archive, store.folder] {
+                guard (try? requireRealDirectory(folder)) != nil,
+                      let names = try? fs.contentsOfDirectory(atPath: folder.path) else { continue }
+                for leaf in names where leaf.hasSuffix(".json") {
+                    let id = String(leaf.dropLast(5))
+                    guard (try? store.manifest(id, in: folder).sha256) == hash else { continue }
+                    if (try? store.verified(id, in: folder).sha256) == hash { return }
+                }
+            }
+            if record.backupHash != nil {
+                let expanded = work.appending(path: "\(UUID()).sql")
+                defer { try? removeIfPresent(expanded) }
+                if command(URL(fileURLWithPath: "/usr/bin/gzip"), ["-dc", held.path],
+                           timeout: 180, outputFile: expanded).ok,
+                   let pending = try? comparableDump(expanded), try comparableDump(backup) == pending {
+                    try verifiedBackup()
+                    return
+                }
+            }
+            let saved = backup.appendingPathExtension("gz")
+            if entryIsMissing(saved) {
+                try writePrivateFile(Data(contentsOf: held, options: .mappedIfSafe), to: saved,
+                                     privateParent: false, exclusive: true)
+            }
+            try requirePrivateFile(saved, mode: 0o600, type: S_IFREG)
+            try syncResolutionFile(saved)
+            try syncResolutionFile(layout.backups)
+            guard try fileDigest(saved).sha256 == hash else {
+                throw LocalWebError(StoredMessage("generations.pending-dump-s-sha-256-does-not"))
+            }
+        }
+        func verifyAccount(_ schema: String, afterDrop: Bool = true) throws -> Bool {
+            if afterDrop, try db.contains(site) { throw CreationMismatch() }
+            guard let sql = try db.deletionAccountSQL(schema) else {
+                if !afterDrop, record.accountDigest?.isEmpty == false {
+                    throw DeletionFolderConflict(message: StoredMessage("deletionRecovery.account-changed", schema))
+                }
+                return false
+            }
+            if record.accountDigest == nil {
+                guard record.fullBackup == nil, record.retainedFile == nil,
+                      (try? db.verifyLegacyDeletionAccount(record, schema: schema)) == true else {
+                    throw DeletionFolderConflict(message: StoredMessage("deletionRecovery.account-unverified", schema))
+                }
+            } else if SiteBackupArchive.digest(Data(sql.utf8)) != record.accountDigest {
+                throw DeletionFolderConflict(message: StoredMessage("deletionRecovery.account-changed", schema))
+            }
+            return true
+        }
+        func compareDatabase(_ schema: String) throws {
+            guard record.backupHash != nil, try db.matchesDeletionDump(site, backup: backup, in: work, verify: verifiedBackup) else {
+                throw DeletionFolderConflict(message: StoredMessage("deletionRecovery.database-changed", schema))
+            }
+            _ = try verifyAccount(schema, afterDrop: false)
         }
         func finishDetachedGeneration() throws {
             guard let generation = record.detachedGeneration else { return }
@@ -553,16 +770,44 @@ extension LocalStack {
             }
         }
         do {
+            if !initial, let full = record.fullBackup {
+                let mayHaveMoved = record.trash && [.trash, .database, .account, .state, .pending, .cleanup].contains(record.step)
+                if !mayHaveMoved || !entryIsMissing(folder) {
+                    try checkDeletionInventory(full, folder: folder, resuming: true)
+                }
+            }
             try advance(.backup) {
                 let temporary = work.appending(path: "backup.sql")
+                if record.backupHash != nil {
+                    try record.recoverRotatedDump(layout)
+                    if record.backupHash == nil { try encode(record, to: journal) }
+                }
                 if record.backupHash == nil {
-                    guard try canDrop() else { return }
+                    guard try canDrop() else {
+                        if record.fullBackup != nil && site.database != nil { throw CreationMismatch() }
+                        return
+                    }
                     try startDatabase(db, started: &started)
-                    guard try db.contains(site) else { return }
                     guard entryIsMissing(backup) else { throw LocalWebError(StoredMessage("deletionRecovery.found-pre-deletion-dump-missing-from-record")) }
+                    guard let schema = record.database else { throw CreationMismatch() }
+                    if try !db.contains(site) {
+                        if record.fullBackup != nil { throw CreationMismatch() }
+                        // Without a DB, the saved login is the remaining link to this site's account.
+                        record.accountDigest = ""
+                        if let sql = try? db.deletionAccountSQL(schema),
+                           (try? db.verifyLegacyDeletionAccount(record, schema: schema)) == true {
+                            record.accountDigest = SiteBackupArchive.digest(Data(sql.utf8))
+                        }
+                        return
+                    }
                     try removeIfPresent(temporary)
                     try db.dump(site, to: temporary, live: true, asAdministrator: true)
                     try checkDumpTrailer(temporary)
+                    if let saved = record.fullBackup {
+                        try verifyDeletionDump(temporary, schema: schema, db: db, saved: saved)
+                    }
+                    // nil is reserved for old journals. An absent account cannot match a later digest.
+                    record.accountDigest = try db.deletionAccountSQL(schema).map { SiteBackupArchive.digest(Data($0.utf8)) } ?? ""
                     record.backupHash = try fileDigest(temporary).sha256
                     try encode(record, to: journal)
                 }
@@ -573,6 +818,26 @@ extension LocalStack {
                     try fs.moveItem(at: temporary, to: backup)
                 }
                 try verifiedBackup()
+            }
+            // On replay there is no synchronous undo. Check surviving resources before
+            // moving history, settings or credentials, and again at the removal boundary.
+            if !initial, let schema = record.database,
+               ![.database, .account, .state, .pending, .cleanup].contains(record.step) {
+                if try canDrop() {
+                    try startDatabase(db, started: &started)
+                    if try db.contains(site) {
+                        do { try compareDatabase(schema) }
+                        catch {
+                            throw DeletionFolderConflict(message: .joined([StoredMessage(error),
+                                StoredMessage("deletionRecovery.review-resume")], separator: " "))
+                        }
+                    }
+                } else if record.fullBackup != nil { throw CreationMismatch() }
+            }
+            // Keep a restored deletion eligible for a fresh review until replay can move files.
+            if record.mayReviewAgain {
+                record.mayReviewAgain = false
+                try encode(record, to: journal)
             }
             try advance(.generations) { try archiveGenerations() }
             try advance(.connection) {
@@ -612,7 +877,7 @@ extension LocalStack {
                             guard try !replacement() else { return }
                             var latest = try publicationState()
                             if old.sites.contains(id) { latest.sites.insert(id) }
-                            if latest.recordedError(for: id) == nil { latest.setError(old.recordedError(for: id), for: id) }
+                            if latest.recordedError(for: id) == nil { latest.setError(old.recordedError(for: id), for: id, kind: old.errorKinds?[id]) }
                             try encode(latest, to: publicationFile)
                         }
                     }
@@ -636,13 +901,35 @@ extension LocalStack {
                 try requireUnsharedFolder(current)
                 guard let registered = current.sites.first(where: { $0.id == id }) else { return }
                 guard registered.creationId == record.creationId else { throw CreationMismatch() }
-                guard record.folderIdentity.map({ (try? FolderIdentity(folder)) == $0 }) ?? entryIsMissing(folder) else {
+                guard record.matchesDeletionTarget(folder) else {
                     throw LocalWebError(StoredMessage("deletionRecovery.site-folder-changed"))
                 }
+                try checkPin()
                 record.registrationNotStarted = false
                 record.step = .registrationRemoving
                 try encode(record, to: journal)
-                try SiteRegistry.apply(.remove(record.registration), id: id, in: settings, allowSharedDatabase: true)
+                var writer = SiteRegistry.Writer()
+                writer.checkRemoval = { snapshot in
+                    try checkRegistrations(snapshot)
+                    guard snapshot.digest == current.digest else { throw CreationMismatch() }
+                }
+                #if DEBUG
+                writer.beforeSwap = { try deletionCheckpoint?("before-registration-swap") }
+                #endif
+                writer.checkRemovalPin = { revision in
+                    do { try checkPin() }
+                    catch {
+                        // This callback precedes the swap. Never infer the outcome of a failed swap.
+                        if !initial, (try? registry().digest) == current.digest,
+                           (try? SiteRegistry.revision(of: settings.sites)) == revision {
+                            record.step = .registration
+                            record.registrationNotStarted = true
+                            try encode(record, to: journal)
+                        }
+                        throw error
+                    }
+                }
+                try writer.apply(.remove(record.registration), id: id, in: settings, allowSharedDatabase: true)
                 if initial { undo.append {
                     do {
                         guard try !registeredFolderOverlaps(registry(), excludingTarget: true) else { throw LocalWebError(StoredMessage("deletionRecovery.registered-path-conflicts-another-registration")) }
@@ -672,9 +959,17 @@ extension LocalStack {
                     if !initial, check == .missing { return }
                     if let reason = check.reason { throw LocalWebError(reason) }
                 } else {
-                    guard try !replacement(), site.ownsFolder(identity: record.folderIdentity),
+                    guard try !replacement(in: current), site.ownsFolder(identity: record.folderIdentity),
                           (try? FolderIdentity(folder)) == record.folderIdentity else { return }
                 }
+                if let saved = record.fullBackup {
+                    try checkDeletionInventory(saved, folder: folder, resuming: !initial)
+                    let latest = try registry()
+                    try requireUnsharedFolder(latest)
+                    guard !latest.sites.contains(where: { $0.id == id }),
+                          record.matchesDeletionTarget(folder) else { throw CreationMismatch() }
+                }
+                try checkPin()
                 let trashedFolder: URL?
                 do { trashedFolder = try trash(folder) }
                 catch {
@@ -692,25 +987,53 @@ extension LocalStack {
                     } catch { throw LocalWebError(StoredMessage("deletionRecovery.folder-rollback-stopped-archive-location", String(describing: target.path), String(describing: error.localizedDescription))) }
                 } }
             }
-            if initial, record.step == .database, try canDrop() {
+            if initial, record.step == .database, record.backupHash != nil, try canDrop() {
                 try verifiedBackup()
                 try startDatabase(db, started: &started)
-                try db.deleteWithRecovery(site, backup: record.backupHash == nil ? nil : backup) { step, drop in
+                try db.deleteWithRecovery(site, backup: backup) { step, drop in
                     try advance(step) {
-                        if try canDrop() { try drop() }
+                        guard try canDrop(), record.backupHash != nil, let schema = record.database else { return }
+                        if step == .account {
+                            guard try verifyAccount(schema), try canDrop() else { return }
+                        } else {
+                            do { try compareDatabase(schema) }
+                            catch {
+                                // No DROP was attempted. Suppress SQL compensation even if the schema vanished.
+                                comparisonFailed = true
+                                throw DeletionFolderConflict(message: StoredMessage(error))
+                            }
+                            guard try canDrop() else { throw CreationMismatch() }
+                            try checkPin()
+                        }
+                        try drop()
                     }
                 }
             } else {
                 try advance(.database) {
-                    guard try canDrop(), record.backupHash != nil, let schema = record.database else { return }
+                    guard try canDrop(), let schema = record.database else { return }
                     try verifiedBackup()
                     try startDatabase(db, started: &started)
-                    if try canDrop() { try db.dropDatabase(schema) }
+                    guard try db.contains(site) else { return }
+                    try compareDatabase(schema)
+                    if try canDrop() {
+                        try checkPin()
+                        try db.dropDatabase(schema)
+                    }
                 }
                 try advance(.account) {
                     guard try canDrop(), let schema = record.account else { return }
                     try verifiedBackup()
                     try startDatabase(db, started: &started)
+                    if record.backupHash == nil {
+                        guard try !db.contains(site) else { throw CreationMismatch() }
+                        do {
+                            guard let sql = try db.deletionAccountSQL(schema) else { return }
+                            guard SiteBackupArchive.digest(Data(sql.utf8)) == record.accountDigest else { throw CreationMismatch() }
+                        } catch {
+                            record.accountRetained = true
+                            return
+                        }
+                    } else if try !verifyAccount(schema) { return }
                     if try canDrop() { try db.dropAccount(schema) }
                 }
             }
@@ -718,7 +1041,7 @@ extension LocalStack {
             #if DEBUG
             if error is DeletionInterruption { throw error }
             #endif
-            if error is DeletionFolderConflict { throw error }
+            if error is DeletionFolderConflict && !comparisonFailed { throw error }
             // Preserve the existing synchronous failure recovery. A fresh process only resumes forward.
             guard initial else {
                 guard site.kind == .wordpress, trashFailed else { throw error }
@@ -739,9 +1062,28 @@ extension LocalStack {
             for action in undo.reversed() {
                 do { try action() } catch { problems.append(error.localizedDescription) }
             }
-            record.mayReviewAgain = problems.isEmpty
+            if comparisonFailed, problems.isEmpty,
+               (try? registry().requireRegistration(id, matching: deletionRow)) == nil || !record.matchesDeletionTarget(folder) {
+                problems.append(coreText("deletionRecovery.site-folder-changed"))
+            }
+            record.mayReviewAgain = problems.isEmpty && record.fullBackup == nil
             if problems.isEmpty { record.registrationNotStarted = true }
             try encode(record, to: journal)
+            if comparisonFailed {
+                let reason = BackupFailure.safeMessage(error) ?? StoredMessage("deletionRecovery.comparison-failed")
+                let outcome: StoredMessage
+                if !problems.isEmpty {
+                    let registered = (try? registry().requireRegistration(id, matching: deletionRow)) != nil
+                    let inPlace = record.matchesDeletionTarget(folder)
+                    outcome = .localized("deletionRecovery.undo-incomplete", [
+                        reason, StoredMessage(registered ? "deletionRecovery.registered" : "deletionRecovery.check-registration"),
+                        StoredMessage(inPlace ? "deletionRecovery.in-place" : "deletionRecovery.check-trash")
+                    ])
+                    throw LocalWebError(.joined([outcome, .text(problems.joined(separator: Localization.listSeparator))], separator: "\n"))
+                }
+                throw LocalWebError(.localized(record.fullBackup == nil ? "deletionRecovery.review-again" :
+                    "deletionRecovery.review-protected", [reason]))
+            }
             let detail: String
             if !problems.isEmpty {
                 detail = coreText("deletionRecovery.restore-incomplete-choose-finish-deletion-resume", problems.joined(separator: Localization.listSeparator))
@@ -754,10 +1096,12 @@ extension LocalStack {
             throw deletionError(error, detail: detail)
         }
         try advance(.state) {
+            if record.pendingName != nil { try verifiedBackup() }
             if try ownsLocal() { try move(store.stateFile, to: work.appending(path: "state.json")) }
         }
         try advance(.pending) {
             guard let name = record.pendingName else { return }
+            try verifiedBackup()
             let source = layout.staging.appending(path: name)
             if !entryIsMissing(source), try DeletionRecord.hash(source) == record.pendingHash,
                try !store.pendingIsReferenced(String(name.dropLast(7)), excludingOwnState: false) {
@@ -770,9 +1114,13 @@ extension LocalStack {
                try databaseSaveRegistrations()[schema] == site.id + ":" + record.creationId.uuidString {
                 _ = try acknowledgeDatabaseSaves([site])
             }
+            try preservePendingDump()
             try removeIfPresent(work)
         }
         try removeIfPresent(journal)
+        if let backup = record.fullBackup { finishPreDelete(backup.receipt) }
+        guard record.accountRetained == true, let schema = record.account else { return nil }
+        return coreText("deletionRecovery.account-retained", schema)
     }
 }
 

@@ -71,10 +71,12 @@ struct SharedConfiguration {
     }
 }
 
-struct HtaccessProblem: Codable {
+struct HtaccessProblem: Codable, Equatable, Sendable {
     let path: String
     let creationId: UUID?
     let message: StoredMessage
+    // A GUI recheck clears one occurrence only. Older publication records have no ID.
+    var recordingID: UUID?
 
     func display(for site: Site) -> String? {
         path == site.path && creationId == site.creationId ? message.display : nil

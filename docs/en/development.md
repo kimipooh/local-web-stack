@@ -56,7 +56,7 @@ scripts/verify-stage3.sh
 
 ## Export a public candidate
 
-Run from the source root. Use a path that does not exist and is outside synced storage and all data folders. If a custom data or sync folder cannot be detected, set `LOCALWEB_SHARED_ROOT` or `LOCALWEB_SYNC_ROOT`.
+Run from the source root. Use a path that does not exist and is outside synced storage and all data folders. If a custom data or sync folder cannot be detected, set `LOCALWEB_SHARED_ROOT` or `LOCALWEB_SYNC_ROOT`. The export test fails if any tracked file is missing from the public manifest, `scripts/public-files.txt`.
 
 ```sh
 scripts/export-public.sh "/path/to/new-public-candidate"
