@@ -330,10 +330,7 @@ extension LocalStack {
             // Rotate only a dump identified by this record. Leave unexpected files to the guard below.
             // A failed resume can have advanced the step. Reset it on disk first, so the
             // moved dump can still be found if this stops before the new record is saved.
-            if retry.step != .backup {
-                retry.step = .backup
-                try encode(retry, to: retry.file(layout))
-            }
+            try retry.prepareForReplay(layout, restarting: true)
             try retry.recoverRotatedDump(layout)
             if let hash = retry.backupHash {
                 let backup = retry.backup(layout)

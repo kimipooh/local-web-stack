@@ -266,8 +266,8 @@ struct GenerationStore {
         try encode(tagged, to: stateFile)
     }
 
-    func requireCurrentRegistration() throws {
-        let registry = try SiteRegistry(settings, allowSharedDatabase: true)
+    func requireCurrentRegistration(in reviewed: SiteRegistry? = nil) throws {
+        let registry = try reviewed ?? SiteRegistry(settings, allowSharedDatabase: true)
         guard let current = registry.sites.first(where: { $0.id == site.id }),
               current.creationId == site.creationId, current.database == site.database,
               current.path == site.path else { throw CreationMismatch(cause: .registrationChanged) }

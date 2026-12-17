@@ -10,10 +10,32 @@ package struct BackupRecoveryReview: Sendable, Equatable {
     package let site: String
     package let vault: BackupVaultIdentity
     package let target: BackupSiteReview
-    package let finishChecked: Bool
+    package var finishChecked: Bool { completion != nil }
     let journalDigest: String
     let candidate: BackupReceipt?
     let before: BackupReceipt?
+    let completion: Completion?
+
+    struct Completion: Sendable, Equatable {
+        let pin: VaultGenerationPin
+        let journalStamp: BackupFileStamp
+        let other: UUID
+
+        func notice(in vault: BackupVault) -> String? {
+            // Do not require or hash the unused generation.
+            guard (try? vault.requireSupported(other).verification) != "verified" else { return nil }
+            return coreText("siteBackup.other-unverified", other.uuidString)
+        }
+    }
+
+    func checkCompletion(_ file: URL, vault: BackupVault, settings: Settings) throws {
+        guard let completion, try BackupSiteReview(site: target.site, settings: settings) == target,
+              try BackupFileStamp(file) == completion.journalStamp,
+              try SiteBackupArchive.digest(Data(contentsOf: file)) == journalDigest else {
+            throw backupError("identity", site)
+        }
+        try completion.pin.check(vault)
+    }
 }
 
 package struct FullRestoreRecovery: Sendable {
@@ -31,7 +53,9 @@ package struct FullRestoreRecovery: Sendable {
     package var beforeExists: Bool?
     package var actions: [BackupRecoveryAction] = []
     package var review: BackupRecoveryReview?
-    package var guidance: String?
+    var detail: StoredMessage?
+    package var guidance: String? { detail?.display }
+    package var notice: String?
     package var notPossible: Problem?
 }
 
@@ -55,6 +79,33 @@ extension BackupRestoreJournal {
 }
 
 extension LocalStack {
+    // A checked site has already passed its live checks. An unavailable archive
+    // is a separate issue. Only report damage for a stable, identified body.
+    private func checkedGeneration(_ id: UUID, rollingBack: Bool, vault: BackupVault,
+                                   run: BackupRun?) throws -> (SiteBackupManifest, VaultGenerationPin) {
+        func failure(_ reason: String) -> LocalWebError {
+            let site = StoredMessage(rollingBack ? "siteBackup.checked-rollback" : "siteBackup.checked-restore")
+            return LocalWebError(.localized("siteBackup.checked-" + reason, [site, .text(id.uuidString)]))
+        }
+        let pin: VaultGenerationPin
+        do {
+            let receipt = BackupReceipt(try vault.requireSupported(id), in: vault)
+            pin = try VaultGenerationPin(receipt, vault: vault)
+        } catch {
+            throw failure(entryIsMissing(vault.archive(id)) ? "missing" : "unverified")
+        }
+        do {
+            let manifest = try vault.read(id, run: run, readOnly: true)
+            try pin.check(vault)
+            return (manifest, pin)
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            if entryIsMissing(vault.archive(id)) { throw failure("missing") }
+            let damaged = (error as? LocalWebError)?.message == backupError("invalid").message && (try? pin.check(vault)) != nil
+            throw failure(damaged ? "damaged" : "unverified")
+        }
+    }
+
     private func fullRestoreFiles() throws -> [URL] {
         if entryIsMissing(layout.state) { return [] }
         try requireRealDirectory(layout.state)
@@ -81,10 +132,10 @@ extension LocalStack {
     }
 
     // Inspection must not acquire a database lease or adopt legacy state.
-    func requireRestoreOwner(_ journal: BackupRestoreJournal, settings: Settings) throws {
+    func requireRestoreOwner(_ journal: BackupRestoreJournal, settings: Settings, admission: SiteRegistry? = nil) throws {
         let site = journal.site
         guard try self.settings() == settings else { throw CreationMismatch() }
-        try requireRestoreRegistration(site, registry: SiteRegistry(settings))
+        try requireRestoreRegistration(site, registry: admission ?? SiteRegistry(settings))
         let store = GenerationStore(site: site, settings: settings, layout: layout)
         try store.checkOwnership { site.database != nil }
         guard let schema = site.database else { return }
@@ -120,12 +171,13 @@ extension LocalStack {
         } catch { throw run.failure(error) }
     }
 
-    private func inspectRecovery(_ file: URL, settings: Settings?, vault: BackupVault?, marker: UUID?,
-                                 run: BackupRun? = nil) -> FullRestoreRecovery {
+    func inspectRecovery(_ file: URL, settings: Settings?, vault: BackupVault?, marker: UUID?,
+                         run: BackupRun? = nil) -> FullRestoreRecovery {
         var result = FullRestoreRecovery(file: file)
         var problem = FullRestoreRecovery.Problem.invalidJournal
         do {
             try requirePrivateFile(file, mode: 0o600, type: S_IFREG)
+            let stamp = try BackupFileStamp(file)
             let data = try Data(contentsOf: file)
             try requireUniqueJSONKeys(data)
             let journal = try JSONDecoder().decode(BackupRestoreJournal.self, from: data)
@@ -152,7 +204,22 @@ extension LocalStack {
             problem = .generation
             let exists = !entryIsMissing(vault.generation(journal.before))
             result.beforeExists = exists
-            guard exists || journal.early || journal.checkedResult == journal.candidate else { throw problem }
+            let digest = SiteBackupArchive.digest(data)
+            if let id = journal.checkedResult {
+                let (manifest, pin) = try checkedGeneration(id, rollingBack: journal.rollingBack, vault: vault, run: run)
+                try restoreMatches(manifest, site)
+                guard !journal.rollingBack || manifest.purpose == "pre-restore" else { throw problem }
+                let other = journal.rollingBack ? journal.candidate : journal.before
+                let review = BackupRecoveryReview(site: site.id, vault: vault.identity, target: target,
+                    journalDigest: digest, candidate: journal.rollingBack ? nil : pin.receipt,
+                    before: journal.rollingBack ? pin.receipt : nil, completion: .init(pin: pin, journalStamp: stamp, other: other))
+                result.notice = review.completion?.notice(in: vault)
+                try review.checkCompletion(file, vault: vault, settings: settings)
+                result.review = review
+                result.actions = actions
+                return result
+            }
+            guard exists || journal.early else { throw problem }
             func checked(_ id: UUID) throws -> (SiteBackupManifest, BackupReceipt) {
                 let row = try vault.requireSupported(id)
                 let manifest = try vault.read(id, run: run, readOnly: true)
@@ -160,24 +227,22 @@ extension LocalStack {
                 guard try vault.requireSupported(id).manifestSHA256 == row.manifestSHA256 else { throw problem }
                 return (manifest, BackupReceipt(row, in: vault))
             }
-            let candidate = try journal.checkedResult == journal.before ? nil : checked(journal.candidate)
+            let candidate = try checked(journal.candidate)
             var before: BackupReceipt?
-            if exists, journal.checkedResult != journal.candidate {
+            if exists {
                 let (previous, saved) = try checked(journal.before)
                 guard previous.purpose == "pre-restore" else { throw problem }
                 before = saved
-                if let (candidate, _) = candidate {
-                    problem = .changedFiles
-                    let current = try SiteBackupArchive.inventory(live, run: run)
-                    guard compatibleRestoreFiles(current, candidate.members, previous.members) else { throw problem }
-                }
+                problem = .changedFiles
+                let current = try SiteBackupArchive.inventory(live, run: run)
+                guard compatibleRestoreFiles(current, candidate.0.members, previous.members) else { throw problem }
             }
             result.review = BackupRecoveryReview(site: site.id, vault: vault.identity, target: target,
-                finishChecked: journal.phase == "checked", journalDigest: SiteBackupArchive.digest(data), candidate: candidate?.1, before: before)
+                journalDigest: digest, candidate: candidate.1, before: before, completion: nil)
             result.actions = actions
         } catch {
             result.notPossible = problem
-            if problem == .registration { result.guidance = BackupFailure.safeMessage(error)?.display }
+            if problem == .registration || result.phase == "checked" { result.detail = BackupFailure.safeMessage(error) }
         }
         return result
     }
@@ -187,6 +252,7 @@ extension LocalStack {
                           vault: BackupVault, run: BackupRun) throws {
         let current = inspectRecovery(try backupJournal(review.site), settings: settings,
                                       vault: vault, marker: review.vault.marker, run: run)
+        if review.finishChecked, let detail = current.detail { throw LocalWebError(detail) }
         guard current.review == review, current.actions.contains(where: { $0.choice.rawValue == choice }) else {
             throw backupError("identity", review.site)
         }

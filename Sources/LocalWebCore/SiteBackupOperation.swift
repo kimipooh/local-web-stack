@@ -77,6 +77,7 @@ package struct BackupRow: Sendable {
     package let verification: Verification
     package let pinned: Bool?
     package let freeze: Freeze
+    package var freezeGuidance: String?
     package var originalURL: String?
     package var name: String?
 }
@@ -214,7 +215,7 @@ package struct BackupFailure: LocalizedError, Sendable {
     package enum Kind: String, Error, Sendable {
         case busy, input, protected, identityChanged, conflict, maintenance, noSpace, permission
         case interrupted, cancelled, invalid, vault, reviewChanged, other
-        case candidateParent, candidateLimit, freezeChanged
+        case candidateParent, candidateLimit, freezeChanged, freezeUnavailable
     }
     package let kind: Kind
     package let phase: BackupPhase
@@ -237,7 +238,9 @@ package struct BackupFailure: LocalizedError, Sendable {
              "deletionRecovery.account-changed", "deletionRecovery.account-unverified", "deletionRecovery.site-folder-changed",
              "startBlocker.unrecognizedRegistration.guidance", "startBlocker.sharedFolder.guidance",
              "startBlocker.sharedDatabase.guidance", "siteRegistry.unsupported-id", "siteRegistry.legacy-redmine-id",
-             "siteBackup.import-definer", "siteBackup.volume", "siteBackup.generation-missing":
+             "siteBackup.import-definer", "siteBackup.volume", "siteBackup.generation-missing",
+             "backupFailure.freezeUnavailable", "siteBackup.freeze-unavailable",
+             "siteBackup.checked-damaged", "siteBackup.checked-missing", "siteBackup.checked-unverified":
             return message
         default: return nil
         }
@@ -258,6 +261,8 @@ package struct BackupFailure: LocalizedError, Sendable {
             case "siteBackup.permission", "model.private-file-ownership", "model.private-directory-ownership": return .permission
             case "siteBackup.identity", "siteBackup.changed": return .identityChanged
             case "siteBackup.vault": return .vault
+            case "backupFailure.freezeUnavailable", "siteBackup.freeze-unavailable": return .freezeUnavailable
+            case "siteBackup.checked-damaged", "siteBackup.checked-missing", "siteBackup.checked-unverified": return .interrupted
             case "siteBackup.protected", "siteBackup.output-protected", "siteBackup.shared-files", "preDelete.inUse": return .protected
             case "siteBackup.journal", "siteBackup.finish-checked", "siteBackup.delete-retained": return .interrupted
             case "database.local-database-or-account-same-name-already", "siteBackup.output-exists", "siteBackup.history": return .conflict

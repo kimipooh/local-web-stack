@@ -98,6 +98,7 @@ extension LocalStack {
                                 let file = try verifiedGeneration(BackupReceipt(item, in: vault), vault: vault, run: run)
                                 source = file.source
                                 checked.verification = "verified"
+                                checked.checkedFile = file.identity.stamp
                                 let registry = try SiteRegistry.checked(settings)
                                 let target = try restoreCandidate(file, settings: settings, registry: registry, run: run)
                                 // The next sheet can select any installed PHP series.
@@ -105,7 +106,10 @@ extension LocalStack {
                                                              checkPHP: file.source.kind == .staticSite || installations(settings).isEmpty)
                             } catch is CancellationError { throw CancellationError() }
                             catch {
-                                if source == nil { checked.verification = "suspect" }
+                                if source == nil {
+                                    checked.verification = (error as? LocalWebError)?.message == backupError("invalid").message
+                                        ? "suspect" : "unverified"
+                                }
                                 else { proposalFailure = coreText("backupFailure." + BackupFailure.classify(error).rawValue) }
                             }
                         }

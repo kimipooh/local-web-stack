@@ -8,10 +8,11 @@ final class RecreationReviewTests: XCTestCase {
     private let new = UUID(uuidString: "01234567-0000-4000-8000-000000000002")!
     private var mismatch: StartBlocker { .differentCreations(local: old, shared: new) }
 
-    private func fixture() throws -> (LocalStack, GenerationStore) {
-        let root = canonical(fs.temporaryDirectory).appending(path: UUID().uuidString)
+    private func fixture(local: String? = nil) throws -> (LocalStack, GenerationStore) {
+        let root = try local == nil ? canonical(fs.temporaryDirectory).appending(path: UUID().uuidString)
+            : makeServiceTestDirectory()
         addTeardownBlock { try removeIfPresent(root) }
-        let stack = LocalStack(home: root.appending(path: "local"))
+        let stack = LocalStack(home: root.appending(path: local ?? "local"))
         let layout = stack.layout
         let settings = Settings(sharedRoot: root.appending(path: "shared"), brewPrefix: root.appending(path: "brew"),
                                 sitePort: 38091, healthPort: 38092)
@@ -319,8 +320,8 @@ final class RecreationReviewTests: XCTestCase {
         XCTAssertNil(try stack.reviewRecreation(id: "demo").comparison.applied)
     }
 
-    private func cleanFixture() throws -> (LocalStack, GenerationStore) {
-        let (stack, store) = try fixture()
+    private func cleanFixture(local: String? = nil) throws -> (LocalStack, GenerationStore) {
+        let (stack, store) = try fixture(local: local)
         let settings = store.settings
         let layout = stack.layout
         func executable(_ url: URL, _ script: String) throws {
@@ -361,13 +362,60 @@ final class RecreationReviewTests: XCTestCase {
     }
 
     func testStaleSaveConfigurationDoesNotBlockReviewButUnknownProcessDoes() throws {
-        let (stack, _) = try cleanFixture()
+        let (stack, _) = try cleanFixture(local: "local")
+        XCTAssertLessThanOrEqual(stack.layout.socket(stack.snapshotDatabaseService).path.utf8CString.count,
+                                 MemoryLayout.size(ofValue: sockaddr_un().sun_path))
         let config = stack.layout.config.appending(path: "my-save.cnf")
         try writePrivateFile(Data(), to: config)
         XCTAssertTrue(try stack.reviewRecreation(id: "demo").optionA.eligible)
         XCTAssertFalse(entryIsMissing(config))
         try writePrivateFile(Data(), to: stack.layout.record(stack.snapshotDatabaseService))
         XCTAssertTrue(try stack.reviewRecreation(id: "demo").optionA.reasons.contains(.busy))
+    }
+
+    #if DEBUG
+    func testSnapshotCleanupRequiresIdleLauncherAndSameConfig() throws {
+        let (stack, _) = try cleanFixture(local: "local")
+        let config = stack.layout.config.appending(path: "my-save.cnf")
+        for fault in ["launching", "unknown", "replaced"] {
+            try writePrivateFile(Data("original".utf8), to: config)
+            var checking = stack
+            checking.snapshotLauncherCheck = { path in
+                XCTAssertEqual(path, config)
+                if fault == "unknown" { throw POSIXError(.EIO) }
+                if fault == "replaced" { try writePrivateFile(Data("replacement".utf8), to: path) }
+                return fault == "launching"
+            }
+            XCTAssertThrowsError(try checking.removeStoppedSnapshotConfiguration(), fault)
+            XCTAssertEqual(try String(contentsOf: config, encoding: .utf8), fault == "replaced" ? "replacement" : "original")
+        }
+        for path in [stack.layout.pid(stack.snapshotDatabaseService), stack.layout.record(stack.snapshotDatabaseService),
+                     stack.layout.state.appending(path: ".full-db-lease")] {
+            try writePrivateFile(Data(), to: path)
+            XCTAssertThrowsError(try stack.removeStoppedSnapshotConfiguration())
+            XCTAssertFalse(entryIsMissing(config))
+            try fs.removeItem(at: path)
+        }
+        try stack.removeStoppedSnapshotConfiguration()
+        XCTAssertTrue(entryIsMissing(config))
+    }
+    #endif
+
+    func testReviewRefusesLongSocketWithShorterFolderGuidance() throws {
+        let (stack, _) = try cleanFixture(local: String(repeating: "長", count: 38))
+        let path = stack.layout.socket(stack.snapshotDatabaseService).path
+        XCTAssertGreaterThan(path.utf8CString.count, MemoryLayout.size(ofValue: sockaddr_un().sun_path))
+        let config = stack.layout.config.appending(path: "my-save.cnf")
+        try writePrivateFile(Data(), to: config)
+        XCTAssertThrowsError(try stack.requireSnapshotStopped())
+        let option = try stack.reviewRecreation(id: "demo").optionA
+        XCTAssertFalse(option.eligible)
+        for (language, word) in [("ja", "短い"), ("en", "shorter")] {
+            Localization.$languageOverride.withValue(language) {
+                XCTAssertTrue(option.reasons.contains { $0.guidance.contains(word) })
+            }
+        }
+        XCTAssertFalse(entryIsMissing(config))
     }
 
     func testUnrelatedRedmineRowAndLegacyFolderAllowBothChoices() throws {

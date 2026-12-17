@@ -213,10 +213,21 @@ struct BackupVault {
         return record
     }
 
+    // Raw receipt, including for unsupported generations. Never use its stored
+    // verification as a current result without checking the archive.
     func record(_ id: UUID) throws -> SiteBackupRecord {
         try requirePrivateFile(generation(id), mode: 0o700, type: S_IFDIR)
         let row = try decodeUniqueRecord(SiteBackupRecord.self, from: receipt(id))
         guard row.generation == id else { throw backupError("invalid") }
+        return row
+    }
+
+    func currentVerification(_ stored: SiteBackupRecord) -> SiteBackupRecord {
+        var row = stored
+        if row.verification == "verified",
+           row.checkedFile == nil || (try? BackupFileStamp(archive(row.generation))) != row.checkedFile {
+            row.verification = "unverified"
+        }
         return row
     }
 
@@ -235,6 +246,10 @@ struct BackupVault {
 
     @discardableResult
     func requireSupported(_ id: UUID) throws -> SiteBackupRecord {
+        currentVerification(try supportedReceipt(id))
+    }
+
+    private func supportedReceipt(_ id: UUID) throws -> SiteBackupRecord {
         var info = stat()
         if lstat(generation(id).path, &info) == -1, errno == ENOENT {
             throw backupError("generation-missing")
@@ -252,7 +267,7 @@ struct BackupVault {
         return ids.map { id -> SiteBackupRecord in
             defer { run?.advance(count: 1) }
             let header = try? SiteBackupArchive.supportedManifest(archive(id))
-            guard let header, var row = try? validatedRecord(id, manifest: header.manifest, digest: header.digest) else {
+            guard let header, let row = try? validatedRecord(id, manifest: header.manifest, digest: header.digest) else {
                 var fallback = (try? record(id)) ?? SiteBackupRecord(generation: id, site: header?.manifest.siteID ?? "", creationId: nil,
                     createdAt: "", purpose: "", manifestSHA256: "", verification: "suspect", pinned: true)
                 fallback.verification = header == nil ? "unsupported" : "suspect"
@@ -267,25 +282,20 @@ struct BackupVault {
                     run.originalURLs[id] = expected
                 }
             }
-            if row.verification == "verified" {
-                if let stamp = try? BackupFileStamp(archive(id)) {
-                    if stamp != row.checkedFile { row.verification = "unverified" }
-                } else { row.verification = "suspect" }
-            }
-            return row
+            return currentVerification(row)
         }.sorted { ($0.createdAt, $0.generation.uuidString) > ($1.createdAt, $1.generation.uuidString) }
     }
 
     func read(_ id: UUID, into work: URL? = nil, run: BackupRun? = nil, readOnly: Bool = false) throws -> SiteBackupManifest {
         let originalStamp = try BackupFileStamp(archive(id))
-        var row = try requireSupported(id)
+        var row = try supportedReceipt(id)
         let receiptStamp = try BackupFileStamp(receipt(id))
         let manifest: SiteBackupManifest
         let hash: String
         do {
             (manifest, hash) = try SiteBackupArchive.read(archive(id), into: work, run: run)
         } catch {
-            guard !readOnly, !(error is CancellationError) else { throw error }
+            guard !readOnly, (error as? LocalWebError)?.message == backupError("invalid").message else { throw error }
             // Only damage to an identified generation can change its diagnosis.
             guard try BackupFileStamp(archive(id)) == originalStamp,
                   try BackupFileStamp(receipt(id)) == receiptStamp,
@@ -311,19 +321,31 @@ struct BackupVault {
     private func freezeStatus(_ row: SiteBackupRecord) throws -> BackupRow.Freeze {
         let file = frozen(row)
         if entryIsMissing(file) { return .unfrozen }
-        try requirePrivateFile(file, mode: 0o600, type: S_IFREG)
-        guard let target = try? decode(UUID.self, from: file),
-              let owner = try? requireSupported(target),
-              owner.site == row.site, owner.creationId == row.creationId else { throw backupError("invalid") }
+        guard (try? requirePrivateFile(file, mode: 0o600, type: S_IFREG)) != nil,
+              let target = try? decode(UUID.self, from: file) else {
+            throw LocalWebError(StoredMessage("backupFailure.freezeUnavailable"))
+        }
+        guard let owner = try? requireSupported(target),
+              owner.site == row.site, owner.creationId == row.creationId else {
+            throw LocalWebError(.localized("siteBackup.freeze-unavailable",
+                [.text(target.uuidString), StoredMessage("backupFailure.freezeUnavailable")]))
+        }
         return .frozen(target)
     }
 
-    func summary(_ row: SiteBackupRecord) -> BackupRow {
+    func summary(_ stored: SiteBackupRecord) -> BackupRow {
+        let row = currentVerification(stored)
         let state = BackupRow.Verification(rawValue: row.verification) ?? .suspect
         let known = state == .verified || state == .unverified
+        var freeze = BackupRow.Freeze.unknown
+        var guidance: String?
+        if known {
+            do { freeze = try freezeStatus(row) }
+            catch { guidance = BackupFailure.safeMessage(error)?.display }
+        }
         return BackupRow(receipt: BackupReceipt(row, in: self), createdAt: row.createdAt, purpose: row.purpose,
                          size: try? BackupFileStamp(archive(row.generation)).size, verification: state,
-                         pinned: known ? row.pinned : nil, freeze: known ? (try? freezeStatus(row)) ?? .unknown : .unknown)
+                         pinned: known ? row.pinned : nil, freeze: freeze, freezeGuidance: guidance)
     }
 
     private func delete(_ id: UUID, run: BackupRun?) throws -> SiteBackupRecord {
@@ -370,12 +392,14 @@ struct BackupVault {
             }
             throw error
         }
-        return row
+        return currentVerification(row)
     }
 
     func change(_ id: UUID, action: String, run: BackupRun? = nil) throws -> SiteBackupRecord {
         if action == "delete" { return try delete(id, run: run) }
-        var row = try requireSupported(id)
+        // Alter only the requested protection bit. The displayed verification
+        // is computed locally and must not be written back by a pin change.
+        var row = try supportedReceipt(id)
         switch action {
         case "pin", "unpin":
             row.pinned = action == "pin"
@@ -394,6 +418,6 @@ struct BackupVault {
             else { try removeIfPresent(file) }
         default: throw backupError("invalid")
         }
-        return row
+        return currentVerification(row)
     }
 }

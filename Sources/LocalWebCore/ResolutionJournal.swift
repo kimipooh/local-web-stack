@@ -82,6 +82,7 @@ package struct ResolutionJournal: Codable, Equatable, Sendable {
     package let archiveID: UUID
     var archiveFolder: FolderIdentity?
     var archiveSQLHash: String?
+    var accountDigest: String?
     var preparedConnectionHash: String?
     package var phase: ResolutionPhase = .reviewed
     package var failedPhase: ResolutionPhase?
@@ -132,7 +133,8 @@ package struct ResolutionJournal: Codable, Equatable, Sendable {
         }
         let record = try decodeUniqueRecord(Self.self, from: file)
         let digests = [record.registrySHA256, record.rowSHA256, record.stateHash, record.connectionHash,
-                       record.head.manifestSHA256, record.head.dumpSHA256, record.archiveSQLHash, record.preparedConnectionHash, record.pendingHash]
+                       record.head.manifestSHA256, record.head.dumpSHA256, record.archiveSQLHash,
+                       record.accountDigest, record.preparedConnectionHash, record.pendingHash]
         guard record.formatVersion == 1, record.name == file.lastPathComponent,
               record.localRoot == (try FolderIdentity(layout.root)),
               matches(record.siteID, #"^[a-z][a-z0-9_-]{0,31}\z"#),

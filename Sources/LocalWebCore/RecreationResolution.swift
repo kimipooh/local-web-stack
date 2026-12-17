@@ -276,7 +276,9 @@ final class ResolutionRun {
         try persist()
     }
 
-    func sealedArchive() throws {
+    func sealedArchive(accountDigest: String?) throws {
+        guard let accountDigest else { throw ResolutionFailureKind.reviewChanged }
+        record.accountDigest = accountDigest
         let entry = try stack.resolutionArchive(record)
         guard let sql = record.sqlLocation(layout) else { throw ResolutionFailureKind.verification }
         archive = entry
@@ -597,14 +599,23 @@ final class ResolutionRun {
                 try recheck()
                 try stack.reviewSchemas(store.settings, local: record.oldSchema, destination: record.newSchema,
                                         hash: hash, using: db, databasePresent: exists)
-                // The password alone does not identify an unchanged account.
-                // Accept only the generated login and its single database grant.
-                let lines = try db.deletionAccountSQL(record.oldSchema)?.components(separatedBy: ";\n")
-                guard let lines, lines.count == 3,
-                      lines[0].hasSuffix(" IDENTIFIED BY PASSWORD '\(hash)'"),
-                      lines[1].hasPrefix("GRANT USAGE ON *.* TO "),
-                      lines[2].hasPrefix("GRANT ALL PRIVILEGES ON "), !lines[2].contains(" WITH ")
-                else { throw ResolutionFailureKind.reviewChanged }
+                guard let definition = try db.deletionAccountSQL(record.oldSchema) else {
+                    throw ResolutionFailureKind.reviewChanged
+                }
+                if let digest = record.accountDigest {
+                    guard SiteBackupArchive.digest(Data(definition.utf8)) == digest else {
+                        throw ResolutionFailureKind.reviewChanged
+                    }
+                } else {
+                    // Old journals have no evidence of the original grants. Never
+                    // adopt the account observed during recovery as that evidence.
+                    let lines = definition.components(separatedBy: ";\n")
+                    guard lines.count == 3,
+                          lines[0].hasSuffix(" IDENTIFIED BY PASSWORD '\(hash)'"),
+                          lines[1].hasPrefix("GRANT USAGE ON *.* TO "),
+                          lines[2].hasPrefix("GRANT ALL PRIVILEGES ON "), !lines[2].contains(" WITH ")
+                    else { throw ResolutionFailureKind.reviewChanged }
+                }
                 if exists {
                     guard record.oldDBPresent != false, let sql = record.sqlLocation(layout),
                           try db.matchesDeletionDump(old, backup: sql, in: layout.staging, verify: recheck)

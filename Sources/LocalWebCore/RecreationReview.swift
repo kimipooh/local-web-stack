@@ -374,7 +374,12 @@ extension LocalStack {
         }
         if entryIsMissing(databaseRegistrationFile) { problems.append(.unregisteredDatadir) }
         else if (try? requireRegisteredDatabase(settings)) == nil { problems.append(.serviceUnavailable) }
-        if (try? requireSnapshotStopped()) == nil { problems.append(.busy) }
+        do { try requireSnapshotStopped() }
+        catch let error as LocalWebError {
+            if case .localized("health.unix-socket-path-too-long", _) = error.message {
+                problems.append(.socketPathTooLong)
+            } else { problems.append(.busy) }
+        } catch { problems.append(.busy) }
         if let history { problems += history.recreationBlockers }
         else { problems.append(.syncIncomplete) }
         guard problems.isEmpty, let history, let head = history.heads.first.flatMap({ history.records[$0] }) else {

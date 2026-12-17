@@ -297,6 +297,9 @@ struct SiteBackupPanel: View {
             }
             changeButton(receipt, .delete).disabled(row.pinned != false || row.freeze != .unfrozen)
         }.disabled(blocked)
+        if let guidance = row.freezeGuidance {
+            Text(guidance).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+        }
         Text(appText("backup.scope")).font(.callout).foregroundStyle(.secondary)
     }
 
@@ -314,6 +317,7 @@ struct SiteBackupPanel: View {
             Text(BackupPresentation.journal(record.phase))
             if let id = record.candidate { BackupValue("backup.generation", id.uuidString) }
             if record.beforeExists == true, let id = record.before { BackupValue("backup.before", id.uuidString) }
+            if let notice = record.notice { Text(notice).foregroundStyle(.orange) }
             if let problem = record.notPossible {
                 Text(record.guidance ?? problem.reason).foregroundStyle(.orange)
                 Text(appText("backup.preserve"))

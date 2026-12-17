@@ -577,9 +577,16 @@ extension DashboardModel {
                 reload = true
             default: break
             }
-            guard failure.kind != .busy || facts.imported != nil else { return }
+            guard failure.kind != .busy || facts.imported != nil || failure.cleanup.admission != .notRequired else { return }
         }
 
+        if refresh {
+            showBackupPhase(appText("backup.refresh"))
+            if !(await refreshBackupPublication()) {
+                backup.result.append(appText("backup.stale"))
+                backup.needsAttention = true
+            }
+        }
         if reload {
             // Refresh only the reviewed vault, with the same marker. A failed
             // refresh cannot undo a committed generation or authorize recapture.
@@ -592,13 +599,6 @@ extension DashboardModel {
                 if backup.failure == nil { backup.failure = error }
                 if error.kind == .busy { return }
             default: break
-            }
-        }
-        if refresh {
-            showBackupPhase(appText("backup.refresh"))
-            if !(await refreshConfiguration(immediate: true)) {
-                backup.result.append(appText("backup.stale"))
-                backup.needsAttention = true
             }
         }
         if let id = backup.returningToConflict, let created = backup.created {

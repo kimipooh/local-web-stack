@@ -417,8 +417,18 @@ extension LocalStack {
         try writePrivateFile(JSONEncoder().encode(current), to: databaseRegistrationFile)
     }
 
-    private func requireNoDatabaseLauncher(_ files: Layout, data: URL, socket: URL) throws {
-        let paths = [data, files.maria, files.config.appending(path: "my-save.cnf"), files.pid("mariadb"), socket]
+    func requireNoSnapshotLauncher(configuration: URL) throws {
+        #if DEBUG
+        if let snapshotLauncherCheck {
+            guard try !snapshotLauncherCheck(configuration) else { throw LocalWebError(StoredMessage("dbAdmin.identity")) }
+            return
+        }
+        #endif
+        // The normal server uses the same data directory, but a different config.
+        try requireNoDatabaseLauncher(paths: [configuration])
+    }
+
+    private func requireNoDatabaseLauncher(paths: [URL]) throws {
         let arguments = paths.map { NSRegularExpression.escapedPattern(for: $0.path) }.joined(separator: "|")
         // Restrict output to PIDs whose DB command line names this private instance. A
         // process may already have exec'd without having opened ibdata1 or the socket yet.
@@ -432,7 +442,8 @@ extension LocalStack {
     func requireUnusedDatabaseFiles(_ files: Layout, dataDirectory: URL? = nil, socket: URL) throws {
         let data = dataDirectory ?? files.data
         try Endpoint.unix(socket.path).checkUnused(removeStaleSocket: false)
-        try requireNoDatabaseLauncher(files, data: data, socket: socket)
+        try requireNoDatabaseLauncher(paths: [data, files.maria, files.config.appending(path: "my-save.cnf"),
+                                              files.pid("mariadb"), socket])
         for name in ["aria_log_control", "ibdata1", "mysql/global_priv.frm", "mysql/global_priv.MAI", "mysql/global_priv.MAD"] {
             let file = data.appending(path: name)
             var info = stat()

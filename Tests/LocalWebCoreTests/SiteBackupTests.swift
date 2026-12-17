@@ -684,6 +684,22 @@ extension SiteBackupTests {
         }
     }
 
+    func testContentChangeDuringCaptureCannotBecomeVerified() throws {
+        try withStaticSite { _, stack, settings in
+            _ = try stack.performBackup(.createVault)
+            let review = try stack.reviewBackupSite("demo")
+            let source = settings.htdocs.appending(path: "demo/.hidden")
+            let context = BackupContext(progress: { event in
+                if event.phase == .reading { try? save("changed", to: source) }
+            })
+            XCTAssertThrowsError(try stack.performBackup(.create(review), context: context)) {
+                XCTAssertNil(($0 as? BackupFailure)?.committed.captured)
+            }
+            XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "changed")
+            XCTAssertTrue(try stack.siteBackup(action: "list").generations.isEmpty)
+        }
+    }
+
     func testAdmissionFailureAfterPublicationPreservesReceipt() throws {
         try withStaticSite { root, stack, _ in
             _ = try stack.performBackup(.createVault)
@@ -815,6 +831,76 @@ extension SiteBackupTests {
             let record = stack.layout.state.appending(path: ".full-backup-last-failure-sample.json")
             let text = try String(contentsOf: record, encoding: .utf8)
             XCTAssertFalse(text.contains(token) || text.contains(root.path))
+        }
+    }
+}
+
+extension SiteBackupTests {
+    func testSafetyMissingFreezeRepresentativePreservesLineage() throws {
+        try withStaticSite { root, stack, settings in
+            let vault = try BackupVault(stack: stack, settings: settings, location: nil, allowShared: false)
+            let review = try stack.reviewBackupSite("demo")
+            guard case .captured(let owner, _, _) = try stack.performBackup(.create(review)),
+                  case .captured(let healthy, _, _) = try stack.performBackup(.create(review)) else { return XCTFail() }
+            _ = try stack.performBackup(.change(owner, .freeze))
+            let protection = vault.frozen(try vault.record(owner.generation))
+            let stamp = try BackupFileStamp(protection)
+            let parked = root.appending(path: "offline")
+            let directory = vault.generation(owner.generation)
+            for item in [directory, vault.receipt(owner.generation), owner.archive] {
+                try fs.moveItem(at: item, to: parked)
+                let unavailable = try vault.summary(vault.record(healthy.generation))
+                XCTAssertEqual(unavailable.freeze, .unknown)
+                XCTAssertTrue(unavailable.freezeGuidance?.contains(owner.generation.uuidString) == true)
+                for language in ["ja", "en"] {
+                    try Localization.$languageOverride.withValue(language) {
+                        XCTAssertThrowsError(try stack.performBackup(.change(healthy, .unfreeze, representative: owner.generation))) {
+                            let failure = $0 as? BackupFailure
+                            XCTAssertEqual(failure?.kind.rawValue, "freezeUnavailable")
+                            XCTAssertTrue(failure?.safeDetail.contains(owner.generation.uuidString) == true)
+                            XCTAssertTrue(failure?.safeDetail.contains(language == "ja" ? "同期" : "sync") == true)
+                        }
+                    }
+                }
+                XCTAssertThrowsError(try stack.siteBackup(action: "freeze", generation: healthy.generation)) {
+                    XCTAssertTrue($0.localizedDescription.contains(owner.generation.uuidString))
+                }
+                XCTAssertThrowsError(try stack.performBackup(.restore(review, healthy, confirmSharedFiles: true))) {
+                    XCTAssertEqual(($0 as? BackupFailure)?.kind.rawValue, "freezeUnavailable")
+                }
+                XCTAssertTrue(entryIsMissing(try stack.backupJournal("demo")))
+                XCTAssertThrowsError(try stack.siteBackup(action: "delete", generation: healthy.generation))
+                _ = try stack.performBackup(.verifyGeneration(healthy))
+                _ = try stack.performBackup(.export(healthy, output: root.appending(path: UUID().uuidString + ".lws")))
+                try fs.moveItem(at: parked, to: item)
+                XCTAssertEqual(try BackupFileStamp(protection), stamp)
+                XCTAssertEqual(try vault.summary(vault.record(healthy.generation)).freeze, .frozen(owner.generation))
+            }
+            try fs.moveItem(at: directory, to: parked)
+            try stack.createSite(id: "other", kind: .staticSite)
+            let other = try XCTUnwrap(stack.siteBackup(action: "create", site: "other").generations.first)
+            _ = try stack.siteBackup(action: "delete", generation: other.generation)
+            XCTAssertEqual(try BackupFileStamp(protection), stamp)
+        }
+    }
+
+    func testSafetyStoredVerificationRequiresMatchingFile() throws {
+        try withStaticSite { _, stack, settings in
+            let vault = try BackupVault(stack: stack, settings: settings, location: nil, allowShared: false)
+            let review = try stack.reviewBackupSite("demo")
+            guard case .captured(let receipt, _, _) = try stack.performBackup(.create(review)) else { return XCTFail() }
+            let archive = receipt.archive
+            let bytes = try Data(contentsOf: archive)
+            let original = try vault.record(receipt.generation)
+            try writePrivateFile(bytes, to: archive)
+            XCTAssertEqual(try vault.requireSupported(receipt.generation).verification, "unverified")
+            XCTAssertEqual(try stack.siteBackup(action: "freeze", generation: receipt.generation).generations.first?.verification, "unverified")
+            guard case .changed(let row) = try stack.performBackup(.change(receipt, .pin)) else { return XCTFail() }
+            XCTAssertEqual(row.verification, .unverified)
+            let stored = try decodeUniqueRecord(SiteBackupRecord.self, from: vault.receipt(receipt.generation))
+            XCTAssertEqual(stored.verification, original.verification)
+            XCTAssertEqual(stored.checkedFile, original.checkedFile)
+            XCTAssertEqual(try stack.siteBackup(action: "verify", generation: receipt.generation).generations.first?.verification, "verified")
         }
     }
 }

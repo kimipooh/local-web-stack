@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import XCTest
+import os
 @testable import LocalWebCore
 
 #if DEBUG
@@ -339,19 +340,63 @@ final class PreDeleteLiveTests: XCTestCase {
 
     func testReviewDumpPaddedHour() throws {
         try withDatabase { stack, _, _, db in
+            let trace = OSAllocatedUnfairLock(initialState: (phase: "review", last: "database-ready", reached: false))
+            func diagnostic(_ error: Error? = nil) -> String {
+                let stage = trace.withLock { $0 }
+                let failure = error as? PreDeleteFailure
+                let cause = failure?.cause.rawValue ?? error.map { String(describing: type(of: $0)) } ?? "none"
+                let files = try? stack.deletionFiles()
+                let records = files.map { "readable=\($0.entries.count) unreadable=\($0.problemMessages.count)" } ?? "listing-failed"
+                return "cause=\(cause) phase=\(failure?.phase.rawValue ?? stage.phase) backup=\(failure?.backup != nil) " +
+                    "last=\(stage.last) after-backup=\(stage.reached) \(records)"
+            }
+            let plan: PreDeleteReview
+            do { plan = try review(stack) }
+            catch { return XCTFail(diagnostic(error)) }
+            trace.withLock { $0.last = "review" }
+            var context = BackupContext(progress: { progress in
+                trace.withLock { $0.phase = progress.phase.rawValue }
+            })
+            context.preDeleteCheckpoint = { point in trace.withLock { $0.last = point } }
             var stopping = stack
-            stopping.deletionCheckpoint = { if $0 == "after-backup" { throw DeletionInterruption() } }
-            XCTAssertThrowsError(try stopping.deleteSiteWithBackup(review(stack)))
-            let record = try XCTUnwrap(stack.deletionRecords().first)
-            let backup = try XCTUnwrap(record.fullBackup)
-            let sql = record.backup(stack.layout)
-            let data = try Data(contentsOf: sql)
-            let end = try XCTUnwrap(data.range(of: Data("\n-- Dump completed".utf8), options: .backwards))
-            let trailer = Data("\n-- Dump completed on 2026-01-01  7:00:00\n".utf8)
-            try (data[..<end.lowerBound] + trailer).write(to: sql)
-            try stack.verifyDeletionDump(sql, schema: "lw_sample", db: db, saved: backup)
-            try (data[..<end.lowerBound] + Data("\n-- other".utf8) + trailer).write(to: sql)
-            XCTAssertThrowsError(try stack.verifyDeletionDump(sql, schema: "lw_sample", db: db, saved: backup))
+            stopping.deletionCheckpoint = { point in
+                trace.withLock { $0.last = point }
+                if point == "after-backup" {
+                    trace.withLock { $0.reached = true }
+                    throw DeletionInterruption()
+                }
+            }
+            let interrupted: PreDeleteFailure
+            do {
+                _ = try stopping.deleteSiteWithBackup(plan, context: context)
+                return XCTFail("Expected interruption. " + diagnostic())
+            } catch let failure as PreDeleteFailure { interrupted = failure }
+            catch { return XCTFail(diagnostic(error)) }
+            guard trace.withLock({ $0.reached }), interrupted.cause == .deletion,
+                  interrupted.phase == .deletingSite, interrupted.backup != nil else {
+                return XCTFail(diagnostic(interrupted))
+            }
+            do {
+                let files = try stack.deletionFiles()
+                guard files.problemMessages.isEmpty, files.entries.count == 1, let record = files.entries.first?.record,
+                      let backup = record.fullBackup, backup.receipt == interrupted.backup else {
+                    return XCTFail("Missing, unreadable or unexpected record. " + diagnostic(interrupted))
+                }
+                trace.withLock { $0.last = "record-read" }
+                let sql = record.backup(stack.layout)
+                let data = try Data(contentsOf: sql)
+                let end = try XCTUnwrap(data.range(of: Data("\n-- Dump completed".utf8), options: .backwards))
+                let trailer = Data("\n-- Dump completed on 2026-01-01  7:00:00\n".utf8)
+                try (data[..<end.lowerBound] + trailer).write(to: sql)
+                trace.withLock { $0.last = "padded-hour-written" }
+                try stack.verifyDeletionDump(sql, schema: "lw_sample", db: db, saved: backup)
+                trace.withLock { $0.last = "padded-hour-verified" }
+                try (data[..<end.lowerBound] + Data("\n-- other".utf8) + trailer).write(to: sql)
+                XCTAssertThrowsError(try stack.verifyDeletionDump(sql, schema: "lw_sample", db: db, saved: backup),
+                                     diagnostic(interrupted))
+            } catch {
+                XCTFail("Verification error \(type(of: error)). " + diagnostic(interrupted))
+            }
         }
     }
 
@@ -404,6 +449,26 @@ final class PreDeleteLiveTests: XCTestCase {
                 XCTAssertTrue(try db.deletionAccountSQL(schema) != nil)
                 XCTAssertEqual(try db.serverValue("SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='\(schema)'"), "1")
             }
+        }
+    }
+
+    func testFailedSnapshotPreflightKeepsConfiguration() throws {
+        try withDatabase { stack, settings, _, _ in
+            let file = stack.layout.config.appending(path: "my-save.cnf")
+            let main = try XCTUnwrap(owned(readRecord("mariadb", stack.layout)))
+            try writePrivateFile(Data(), to: file)
+            try stack.removeStoppedSnapshotConfiguration()
+            XCTAssertTrue(entryIsMissing(file))
+            XCTAssertEqual(owned(readRecord("mariadb", stack.layout)), main)
+            try stack.stop()
+            let control = stack.layout.data.appending(path: "aria_log_control")
+            let held = stack.layout.backups.appending(path: "held-control")
+            try fs.moveItem(at: control, to: held)
+            XCTAssertThrowsError(try stack.withStoppedDatabase(settings) { _ in XCTFail("Unexpected start") })
+            try fs.moveItem(at: held, to: control)
+            XCTAssertFalse(entryIsMissing(file))
+            try stack.withStoppedDatabase(settings) { _ in XCTAssertFalse(entryIsMissing(file)) }
+            XCTAssertTrue(entryIsMissing(file))
         }
     }
 

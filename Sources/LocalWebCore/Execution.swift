@@ -31,7 +31,7 @@ func command(_ url: URL, _ arguments: [String], input: String = "",
              environment: [String: String] = commandEnvironment, timeout: Double = 4,
              inputFile: URL? = nil, outputFile: URL? = nil, inputPipe: Pipe? = nil, captureErrors: Bool = true,
              discardOutput: Bool = false, workingDirectory: URL? = nil, progressLog: URL? = nil,
-             cancelled: () -> Bool = { false }) -> CommandResult {
+             onLaunch: () -> Void = {}, cancelled: () -> Bool = { false }) -> CommandResult {
     do {
         let output = try unlinkedFile()
         defer { try? output.close() }
@@ -68,6 +68,7 @@ func command(_ url: URL, _ arguments: [String], input: String = "",
             let failure = error as NSError
             return CommandResult(code: -1, text: coreText("execution.cannot-start-external-command", String(describing: failure.domain), String(describing: failure.code)))
         }
+        onLaunch()
         let child = identity(process.processIdentifier)
         let deadline = ContinuousClock.now + .seconds(timeout)
         while process.isRunning && !cancelled() && ContinuousClock.now < deadline { Thread.sleep(forTimeInterval: 0.02) }

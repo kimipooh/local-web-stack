@@ -42,6 +42,40 @@ extension Database {
     }
 }
 
+// Operation-local only. A synced copy on a different volume or a later
+// launch is allowed to have an entirely different device and inode.
+struct MaintenanceFile: Equatable {
+    let type: mode_t
+    let device: dev_t
+    let inode: ino_t
+    let birthSeconds: Int
+    let birthNanoseconds: Int
+
+    init(_ url: URL) throws {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw CreationMismatch() }
+        type = info.st_mode & S_IFMT
+        guard type == S_IFDIR || type == S_IFREG else { throw CreationMismatch() }
+        device = info.st_dev
+        inode = info.st_ino
+        birthSeconds = info.st_birthtimespec.tv_sec
+        birthNanoseconds = info.st_birthtimespec.tv_nsec
+    }
+}
+
+private struct MaintenanceRoot: Equatable {
+    let path: String
+    var file: MaintenanceFile
+
+    init(_ site: Site, settings: Settings) throws {
+        let live = settings.htdocs.appending(path: site.path)
+        try site.validate(in: settings)
+        path = canonical(live).path
+        file = try MaintenanceFile(live)
+        guard file.type == S_IFDIR || site.isSingleFile(in: settings) else { throw CreationMismatch() }
+    }
+}
+
 extension LocalStack {
     func backupWork() throws -> URL { try reservedBackupWork(run: nil).0 }
 
@@ -158,16 +192,16 @@ extension LocalStack {
     }
 
     func withBackupMaintenance<T>(_ site: Site, settings: Settings, run: BackupRun? = nil,
-                                  mayAdmit: () -> Bool = { true }, begin: () throws -> Void, _ body: () throws -> T) throws -> T {
-        run?.begin(.maintenance)
+                                  mayAdmit: () -> Bool = { true }, installedFile: () -> MaintenanceFile? = { nil },
+                                  begin: () throws -> Void, _ body: () throws -> T) throws -> T {
         func finish(_ result: Result<T, Error>, republish: () throws -> Void = {}) throws -> T {
             if case .failure(let error) = result { run?.remember(error) }
             run?.begin(.admission)
             run?.cleanup.admission = .pending
             return try result.finishing {
                 do {
-                    guard mayAdmit() else { throw backupError("journal", site.id) }
                     try republish()
+                    guard mayAdmit() else { throw backupError("journal", site.id) }
                     try finishBackupAdmission(site.id)
                     run?.cleanup.admission = .completed
                 } catch {
@@ -176,18 +210,23 @@ extension LocalStack {
                 }
             }
         }
-        func checkOwner(_ row: Site, journals: StartJournals) throws {
+        func checkOwner(_ row: Site, journals: StartJournals, admission: SiteRegistry? = nil) throws {
             do {
                 if row.id == site.id, !entryIsMissing(try backupJournal(row.id)) {
                     let journal = try decodeUniqueRecord(BackupRestoreJournal.self, from: backupJournal(row.id))
                     guard journal.site == row else { throw CreationMismatch() }
-                    try requireRestoreOwner(journal, settings: settings)
+                    try requireRestoreOwner(journal, settings: settings, admission: admission)
+                    if admission != nil {
+                        let live = settings.htdocs.appending(path: row.path)
+                        guard try FolderIdentity(live.deletingLastPathComponent()) == journal.parent,
+                              (try? FolderIdentity(live)) == journal.folder else { throw CreationMismatch() }
+                    }
                     return
                 }
                 if let reason = journals.blockers(for: row, local: row.database).first { throw reason }
                 try requireNoDeletion(row)
                 let store = GenerationStore(site: row, settings: settings, layout: layout)
-                try store.requireCurrentRegistration()
+                try store.requireCurrentRegistration(in: admission)
                 try store.checkOwnership { try localDatabaseExists(row, in: settings) }
             } catch {
                 let reason = (error as? CreationMismatch)?.cause ?? (error as? StartBlocker) ?? .unverifiedIdentity
@@ -198,21 +237,22 @@ extension LocalStack {
         try checkOwner(site, journals: journals)
         let record = try verifiedStopRecord("apache")
         let pools = try deliveryPools()
-        let active = try publicationState()
+        var state = try publicationState()
         guard let apache = owned(record) else {
             try Endpoint.tcp(settings.sitePort).checkUnused()
             guard !pools.contains(where: { owned(readRecord($0, layout)) != nil }) else { throw backupError("maintenance", site.id) }
+            run?.begin(.maintenance)
             try begin()
             return try finish(Result { try body() })
         }
-        guard active.currentMode == .site else { throw backupError("htdocs") }
-        guard active.sites.contains(site.id) else {
+        guard state.currentMode == .site else { throw backupError("htdocs") }
+        guard state.sites.contains(site.id) else {
+            run?.begin(.maintenance)
             try begin()
             return try finish(Result { try body() })
         }
         let available = installations(settings)
-        let registry = try SiteRegistry(settings)
-        let sites = registry.sites.filter { active.sites.contains($0.id) }
+        let sites = try SiteRegistry(settings).sites.filter { state.sites.contains($0.id) }
         guard sites.contains(site) else { throw CreationMismatch(cause: .registrationChanged) }
         let peers = sites.filter { $0.id != site.id }
         for peer in peers { try checkOwner(peer, journals: journals) }
@@ -220,25 +260,81 @@ extension LocalStack {
         if site.php != nil, peers.contains(where: { $0.php == site.php }) {
             throw backupError("shared-pool", site.php ?? "")
         }
+
+        var excluded = [StoredMessage]()
+        func exclude(_ id: String, _ reason: StoredMessage) {
+            guard state.sites.contains(id) else { return }
+            state.exclude(id, reason: reason)
+            excluded.append(reason)
+        }
+        func refusal(_ id: String, _ reason: StoredMessage) -> StoredMessage {
+            .localized("siteBackup.peer", [.text(id), reason])
+        }
+        var roots = [String: MaintenanceRoot]()
+        for id in state.sites.sorted() {
+            guard let row = sites.first(where: { $0.id == id }), state.matches(row) else {
+                exclude(id, refusal(id, StartBlocker.registrationChanged.guidanceMessage))
+                continue
+            }
+            do { roots[id] = try MaintenanceRoot(row, settings: settings) }
+            catch { exclude(id, refusal(id, StoredMessage("siteBackup.folder-changed"))) }
+        }
+
+        // Once excluded, a site cannot return during this operation, even if
+        // sync puts the original registration back before a retry.
+        func verified(_ rows: [Site]) throws -> [Site] {
+            guard try self.settings() == settings else { throw CreationMismatch() }
+            let registry = try SiteRegistry.forPublication(settings)
+            let journals = try StartJournals(self)
+            for row in rows where state.sites.contains(row.id) {
+                let id = row.id
+                guard var expected = roots[id] else { throw CreationMismatch() }
+                if id == site.id, let installed = installedFile() { expected.file = installed }
+                guard (try? MaintenanceRoot(row, settings: settings)) == expected else {
+                    exclude(id, refusal(id, StoredMessage("siteBackup.folder-changed")))
+                    continue
+                }
+                guard registry.sites.contains(row) else {
+                    exclude(id, refusal(id, StartBlocker.registrationChanged.guidanceMessage))
+                    continue
+                }
+                do { try checkOwner(row, journals: journals, admission: registry) }
+                catch { exclude(id, StoredMessage(error)) }
+            }
+            return rows.filter { state.sites.contains($0.id) }
+        }
+
         var started: [String] = []
-        func publish(_ selected: [Site], updating state: PublishedSites? = nil) throws {
-            let current = try SiteRegistry(settings)
-            for row in selected where !current.sites.contains(row) {
-                throw LocalWebError(.localized("siteBackup.peer", [.text(row.id), StartBlocker.registrationChanged.guidanceMessage]))
+        func publish(_ rows: [Site], final: Bool) throws {
+            let candidates = try verified(rows)
+            let publication = Publication(candidates, settings: settings, available: Set(available.keys))
+            state.recordHtaccess(publication, checked: candidates)
+            for row in candidates where publication.problems[row.id] != nil {
+                let reason = publication.htaccessProblems[row.id]?.message ?? StartBlocker.serviceUnavailable.guidanceMessage
+                exclude(row.id, refusal(row.id, reason))
             }
-            let publication = Publication(selected, settings: settings, available: Set(available.keys))
-            guard publication.sites.count == selected.count, owned(try verifiedStopRecord("apache")) == apache else {
-                throw backupError("maintenance", site.id)
+            if final, state.sites.contains(site.id), let php = site.php {
+                try startFPM(php, settings: settings, available: available, started: &started)
             }
-            try applyApache(settings, publication: publication, started: &started, admitting: site.id) {
-                if let state { try encode(state, to: publicationFile) }
+            try applyApache(settings, publication: publication, started: &started, admitting: site.id,
+                            restorePrevious: false, verify: {
+                guard owned(try verifiedStopRecord("apache")) == apache,
+                      try verified(publication.sites) == publication.sites else { throw backupError("maintenance", site.id) }
+            }) {
+                if final {
+                    state.recordPublication(publication, registered: publication.sites)
+                    try encode(state, to: publicationFile)
+                }
             }
         }
-        try begin()
+        run?.begin(.maintenance)
+        var began = false
         let result = Result {
-            try publish(peers)
+            try begin()
+            began = true
+            try publish(peers, final: false)
             let workers = try apacheChildren(apache)
-            try publish(peers)
+            try publish(peers, final: false)
             guard eventually(seconds: 30, { workers.allSatisfy { serviceProcessState($0) == .stopped } }) else {
                 throw backupError("maintenance", site.id)
             }
@@ -250,30 +346,39 @@ extension LocalStack {
             }
             return try body()
         }
+        // A failed preflight has not changed Apache. If we already found
+        // stale registrations, still commit their exclusion, keeping any journal.
+        if !began && excluded.isEmpty { return try result.get() }
         return try finish(result) {
-            // Keep mixed files/DB unavailable if recovery itself failed.
-            try requireBackupReadyForAdmission(site.id)
-            let current = try SiteRegistry(settings)
-            let journals = try StartJournals(self)
-            var state = active
-            var excluded: [StoredMessage] = []
-            for row in sites {
-                do {
-                    guard current.sites.contains(row) else {
-                        throw LocalWebError(.localized("siteBackup.peer", [.text(row.id), StartBlocker.registrationChanged.guidanceMessage]))
-                    }
-                    try checkOwner(row, journals: journals)
-                } catch {
-                    state.sites.remove(row.id)
-                    excluded.append(StoredMessage(error))
+            var failure: Error?
+            do {
+                guard mayAdmit() else { throw backupError("journal", site.id) }
+                try requireBackupReadyForAdmission(site.id)
+            } catch {
+                // An interrupted restore can still have verified peers.
+                state.sites.remove(site.id)
+                failure = error
+            }
+            do {
+                try publish(sites, final: true)
+            } catch {
+                failure = error
+                // The target or its pool may have failed. Rebuild from peers
+                // only, including a fresh identity check, never from old bytes.
+                exclude(site.id, refusal(site.id, StartBlocker.serviceUnavailable.guidanceMessage))
+                do { try publish(peers, final: true) }
+                catch {
+                    let reasons = excluded + [StoredMessage(error)]
+                    run?.reportExcludedSites(excluded)
+                    try stopFailedPublication(state, after: LocalWebError(.joined(reasons, separator: "\n")), run: run)
                 }
             }
-            if !excluded.isEmpty { run?.reportExcludedSites(excluded) }
-            if state.sites.contains(site.id), let php = site.php {
-                try startFPM(php, settings: settings, available: available, started: &started)
+            if !excluded.isEmpty {
+                run?.reportExcludedSites(excluded)
+                let reasons = excluded + (failure.map { [StoredMessage($0)] } ?? [])
+                throw LocalWebError(.joined(reasons, separator: "\n"))
             }
-            try publish(sites.filter { state.sites.contains($0.id) }, updating: excluded.isEmpty ? nil : state)
-            if !excluded.isEmpty { throw LocalWebError(.joined(excluded, separator: "\n")) }
+            if let failure { throw failure }
         }
     }
 
@@ -304,27 +409,59 @@ extension LocalStack {
         try requireSnapshotStopped()
         let file = layout.config.appending(path: "my-save.cnf")
         guard !entryIsMissing(file) else { return }
-        _ = try BackupFileStamp(file)
-        guard unlink(file.path) == 0 else { throw CreationMismatch() }
+        let identity = try BackupFileIdentity(file)
+        try requireNoSnapshotLauncher(configuration: file)
+        try requireSnapshotStopped()
+        guard try BackupFileIdentity(file) == identity, unlink(file.path) == 0 else { throw CreationMismatch() }
     }
 
-    func releaseBackupDatabase(_ settings: Settings) throws {
+    func releaseBackupDatabase(_ settings: Settings, forShutdown: Bool = false) throws {
         let file = layout.state.appending(path: ".full-db-lease")
-        guard !entryIsMissing(file) else { return }
-        try requirePrivateFile(file, mode: 0o600, type: S_IFREG)
-        let lease = try decode(BackupDatabaseLease.self, from: file)
-        guard [snapshotDatabaseService, "mariadb"].contains(lease.service),
-              try DatabaseDirectoryRegistration(layout: layout, settings: settings) == lease.directory else { throw CreationMismatch() }
+        let snapshot = snapshotDatabaseService
+        let unverified = LocalWebError(StoredMessage("dbAdmin.snapshot-unverified"))
+        guard !entryIsMissing(file) else {
+            if forShutdown {
+                guard entryIsMissing(layout.record(snapshot)), entryIsMissing(layout.pid(snapshot)) else { throw unverified }
+                if !entryIsMissing(layout.socket(snapshot)) {
+                    try Endpoint.unix(layout.socket(snapshot).path).checkUnused(removeStaleSocket: false)
+                }
+            }
+            return
+        }
+        let stamp = try BackupFileStamp(file)
+        guard let lease = try? decodeUniqueRecord(BackupDatabaseLease.self, from: file),
+              [snapshot, "mariadb"].contains(lease.service),
+              try DatabaseDirectoryRegistration(layout: layout, settings: settings) == lease.directory else { throw unverified }
+        if forShutdown {
+            guard lease.service == snapshot, serviceProcessState(lease.process) == .running,
+                  let record = try verifiedStopRecord(snapshot), owned(record) == lease.process,
+                  record.launchRoot == lease.directory.local, record.dataDirectory == lease.directory.data,
+                  !entryIsMissing(layout.pid(snapshot)),
+                  lease.process.executable == canonical(settings.maria.appending(path: "bin/mariadbd")).path
+            else { throw unverified }
+            try requireRegisteredDatabase(settings)
+            try requireDatabasePeer(layout.socket(snapshot), process: lease.process)
+        }
         switch serviceProcessState(lease.process) {
         case .running:
-            guard owned(try verifiedStopRecord(lease.service)) == lease.process else { throw CreationMismatch() }
-            if try lease.service == snapshotDatabaseService || canReleaseBackupNormalDatabase() {
+            guard owned(try verifiedStopRecord(lease.service)) == lease.process,
+                  try BackupFileStamp(file) == stamp else { throw unverified }
+            if try lease.service == snapshot || canReleaseBackupNormalDatabase() {
                 try stop(lease.service, expecting: lease.process)
             }
-        case .stopped: break
-        case .unknown: throw CreationMismatch()
+        case .stopped:
+            if forShutdown { throw unverified }
+        case .unknown: throw unverified
         }
-        if lease.service == snapshotDatabaseService { try removeStoppedSnapshotConfiguration() }
+        if lease.service == snapshot {
+            guard serviceProcessState(lease.process) == .stopped else { throw unverified }
+            if forShutdown {
+                guard entryIsMissing(layout.record(snapshot)), entryIsMissing(layout.pid(snapshot)) else { throw unverified }
+                try Endpoint.unix(layout.socket(snapshot).path).checkUnused(removeStaleSocket: false)
+            }
+            try removeStoppedSnapshotConfiguration()
+        }
+        guard try BackupFileStamp(file) == stamp else { throw unverified }
         try fs.removeItem(at: file)
     }
 
@@ -352,9 +489,11 @@ extension LocalStack {
         let file = layout.state.appending(path: ".full-db-lease")
         guard entryIsMissing(file) else { throw backupError("maintenance", site.id) }
         var started: [String] = []
+        var startConfirmed = false
         let result = Result {
             try startDatabase(standalone, started: &started, purpose: creating && entryIsMissing(layout.data.appending(path: "mysql")) ? .allowInstallation : .saveExisting)
             guard let child = owned(try verifiedStopRecord(standalone.service)), started == [standalone.service] else { throw CreationMismatch() }
+            startConfirmed = true
             let lease = BackupDatabaseLease(service: standalone.service, process: child,
                                             directory: try DatabaseDirectoryRegistration(layout: layout, settings: settings))
             try writePrivateFile(backupJSON(lease), to: file)
@@ -367,7 +506,7 @@ extension LocalStack {
             if !entryIsMissing(file) { try releaseBackupDatabase(settings) }
             else if !started.isEmpty {
                 try stop(standalone.service)
-                if standalone.service == snapshotDatabaseService { try removeStoppedSnapshotConfiguration() }
+                if startConfirmed, standalone.service == snapshotDatabaseService { try removeStoppedSnapshotConfiguration() }
             }
             run?.cleanup.database = .completed
         }

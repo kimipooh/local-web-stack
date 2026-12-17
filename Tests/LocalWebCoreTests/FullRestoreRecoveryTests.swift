@@ -400,3 +400,379 @@ extension FullRestoreRecoveryTests {
         }
     }
 }
+
+extension FullRestoreRecoveryTests {
+    private func restoreCLI(_ stack: LocalStack, site: String, options: [String], code: Int32) throws -> [String: Any] {
+        let process = Process()
+        process.executableURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appending(path: "localweb")
+        process.arguments = ["--home", stack.home.path, "site-backup", "restore", "--site", site,
+                             "--confirm-shared-files", "--json"] + options
+        let out = Pipe(), err = Pipe()
+        process.standardOutput = out
+        process.standardError = err
+        try process.run()
+        process.waitUntilExit()
+        let stdout = out.fileHandleForReading.readDataToEndOfFile()
+        let stderr = err.fileHandleForReading.readDataToEndOfFile()
+        XCTAssertEqual(process.terminationStatus, code)
+        XCTAssertTrue((code == 0 ? stderr : stdout).isEmpty)
+        guard process.terminationStatus == code else { return [:] }
+        let json = try configurationObject(code == 0 ? stdout : stderr)
+        if code != 0 {
+            XCTAssertEqual(Array(json.keys), ["error"])
+            XCTAssertFalse(try XCTUnwrap(json["error"] as? String).isEmpty)
+        }
+        return json
+    }
+
+    private func withChecked(_ rollback: Bool, _ body: (LocalStack, Settings, BackupVault, URL, BackupRestoreJournal) throws -> Void) throws {
+        try withJournal { original, settings, vault, file, journal in
+            var stack = original
+            if rollback {
+                stack.backupCheckpoint = { phase in
+                    guard phase == "switching-files",
+                          let current = try? decodeUniqueRecord(BackupRestoreJournal.self, from: file), !current.rollingBack else { return }
+                    let work = original.layout.staging.appending(path: "restore-full-" + journal.workID.uuidString)
+                    do { try fs.removeItem(at: work.appending(path: "materialized/site/.hidden")) } catch { XCTFail("Injection failed") }
+                }
+                XCTAssertThrowsError(try stack.restoreFullBackup(journal.site, settings: settings, vault: vault, recovery: nil, db: nil))
+            } else {
+                _ = try stack.restoreFullBackup(journal.site, settings: settings, vault: vault, recovery: nil, db: nil)
+            }
+            let done = try decodeUniqueRecord(BackupRestoreJournal.self, from: file)
+            XCTAssertEqual(done.phase, "checked")
+            XCTAssertEqual(done.rollingBack, rollback)
+            try body(original, settings, vault, file, done)
+        }
+    }
+
+    func testSafetyCheckedDamageBlocksGUIAndCLI() throws {
+        for rollback in [false, true] {
+            for damage in ["truncate", "modify", "append", "missing"] {
+                try withChecked(rollback) { stack, settings, vault, file, journal in
+                    let review = try XCTUnwrap(stack.fullRestoreRecoveries().first?.review)
+                    let result = try XCTUnwrap(journal.checkedResult)
+                    let live = settings.htdocs.appending(path: "demo/.hidden")
+                    try save("later update", to: live)
+                    let archive = vault.archive(result)
+                    let receipt = try BackupFileStamp(vault.receipt(result))
+                    let protection = vault.frozen(try vault.record(journal.before))
+                    let freeze = try BackupFileStamp(protection)
+                    let bytes = try Data(contentsOf: file)
+                    var data = try Data(contentsOf: archive)
+                    switch damage {
+                    case "truncate": data.removeLast()
+                    case "modify": data[data.count - 1] ^= 1
+                    case "append": data.append(0)
+                    default: try fs.removeItem(at: archive)
+                    }
+                    if damage != "missing" { try data.write(to: archive) }
+                    for language in ["ja", "en"] {
+                        try Localization.$languageOverride.withValue(language) {
+                            let status = try XCTUnwrap(stack.fullRestoreRecoveries().first)
+                            XCTAssertTrue(status.actions.isEmpty)
+                            XCTAssertTrue(status.guidance?.contains(result.uuidString) == true)
+                            let effect = language == "ja" ? (rollback ? "巻き戻しと検証" : "復元と検証")
+                                : (rollback ? "rolled back and verified" : "restored and verified")
+                            XCTAssertTrue(status.guidance?.contains(effect) == true)
+                            let advice = damage == "missing" ? (language == "ja" ? "同期" : "sync")
+                                : (language == "ja" ? "新しい完全バックアップ" : "new full backup")
+                            XCTAssertTrue(status.guidance?.contains(advice) == true)
+                        }
+                    }
+                    XCTAssertThrowsError(try stack.performBackup(.recover(review, .resume, confirmSharedFiles: true))) {
+                        XCTAssertTrue(($0 as? BackupFailure)?.safeDetail.contains(result.uuidString) == true)
+                    }
+                    let json = try restoreCLI(stack, site: "demo", options: ["--resume"], code: 1)
+                    XCTAssertTrue((json["error"] as? String)?.contains(result.uuidString) == true)
+                    XCTAssertEqual(try Data(contentsOf: file), bytes)
+                    XCTAssertEqual(try BackupFileStamp(protection), freeze)
+                    XCTAssertEqual(try BackupFileStamp(vault.receipt(result)), receipt)
+                    XCTAssertEqual(try String(contentsOf: live, encoding: .utf8), "later update")
+                }
+            }
+        }
+    }
+
+    func testSafetyCheckedOtherGenerationAndCLIContract() throws {
+        for rollback in [false, true] {
+            for missing in [false, true] {
+                for gui in [false, true] {
+                    try withChecked(rollback) { stack, settings, vault, file, journal in
+                        let result = try XCTUnwrap(journal.checkedResult)
+                        let other = rollback ? journal.candidate : journal.before
+                        let live = settings.htdocs.appending(path: "demo/.hidden")
+                        try save("my changes", to: live)
+                        if missing { try fs.removeItem(at: vault.generation(other)) }
+                        else {
+                            let archive = vault.archive(other)
+                            var data = try Data(contentsOf: archive)
+                            data[data.count - 1] ^= 1
+                            try data.write(to: archive)
+                        }
+                        if gui {
+                            let status = try XCTUnwrap(stack.fullRestoreRecoveries().first)
+                            XCTAssertTrue(status.notice?.contains(other.uuidString) == true)
+                            let review = try XCTUnwrap(status.review)
+                            _ = try stack.performBackup(.recover(review, .resume, confirmSharedFiles: true))
+                        } else {
+                            let options = ["--resume", "--vault", vault.folder.path, "--allow-shared-vault"]
+                            _ = try restoreCLI(stack, site: "demo", options: options + ["--generation", result.uuidString], code: 2)
+                            let json = try restoreCLI(stack, site: "demo", options: options, code: 0)
+                            XCTAssertEqual(json["site"] as? String, "demo")
+                            XCTAssertEqual(json["beforeGeneration"] as? String, journal.before.uuidString)
+                            XCTAssertTrue((json["notice"] as? String)?.contains(other.uuidString) == true)
+                            let rows = try XCTUnwrap(json["generations"] as? [[String: Any]])
+                            XCTAssertEqual(rows.count, 1)
+                            XCTAssertEqual(rows.first?["generation"] as? String, result.uuidString)
+                            XCTAssertEqual(rows.first?["verification"] as? String, "verified")
+                            XCTAssertNotNil(rows.first?["pinned"] as? Bool)
+                        }
+                        XCTAssertTrue(entryIsMissing(file))
+                        XCTAssertEqual(try String(contentsOf: live, encoding: .utf8), "my changes")
+                    }
+                }
+            }
+        }
+    }
+
+    func testSafetyCheckedJournalAndGenerationConsistency() throws {
+        for fault in ["duplicate", "same", "purpose", "registration", "work"] {
+            try withChecked(fault == "purpose") { stack, settings, vault, file, journal in
+                var fields = try configurationObject(at: file)
+                switch fault {
+                case "same": fields["before"] = fields["candidate"]
+                case "purpose":
+                    let manual = try stack.captureBackup(journal.site, settings: settings, vault: vault, db: nil, purpose: "manual")
+                    fields["before"] = manual.generation.uuidString
+                case "registration":
+                    try stack.createSite(id: "other", kind: .staticSite)
+                    let other = try XCTUnwrap(SiteRegistry(settings).sites.first { $0.id == "other" })
+                    let foreign = try stack.captureBackup(other, settings: settings, vault: vault, db: nil, purpose: "manual")
+                    fields["candidate"] = foreign.generation.uuidString
+                case "work":
+                    try directory(stack.layout.staging.appending(path: "restore-full-" + journal.workID.uuidString), privateAccess: true)
+                default: break
+                }
+                var data = try JSONSerialization.data(withJSONObject: fields)
+                if fault == "duplicate" { data = Data(#"{"phase":"checked","#.utf8) + data.dropFirst() }
+                try writePrivateFile(data, to: file)
+                if fault != "work" { XCTAssertTrue(try XCTUnwrap(stack.fullRestoreRecoveries().first).actions.isEmpty) }
+                _ = try restoreCLI(stack, site: "demo", options: ["--resume"], code: 1)
+                XCTAssertEqual(try Data(contentsOf: file), data)
+            }
+        }
+    }
+
+    func testSafetyCheckedRejectsExchangeDuringVerification() throws {
+        for item in ["journal", "receipt", "archive"] {
+            try withChecked(false) { stack, _, vault, file, journal in
+                let review = try XCTUnwrap(stack.fullRestoreRecoveries().first?.review)
+                let target = item == "journal" ? file : (item == "receipt" ? vault.receipt(journal.candidate) : vault.archive(journal.candidate))
+                let bytes = try Data(contentsOf: target)
+                let stamp = try BackupFileStamp(target)
+                let context = BackupContext(progress: { progress in
+                    if progress.phase == .reading, progress.bytes == 0, (try? BackupFileStamp(target)) == stamp {
+                        do { try writePrivateFile(bytes, to: target) } catch { XCTFail("Exchange failed") }
+                    }
+                })
+                XCTAssertThrowsError(try stack.performBackup(.recover(review, .resume, confirmSharedFiles: true), context: context))
+                XCTAssertNotEqual(try BackupFileStamp(target), stamp)
+                XCTAssertFalse(entryIsMissing(file))
+            }
+        }
+        try withChecked(false) { stack, _, vault, file, journal in
+            let archive = vault.archive(journal.candidate)
+            let receipt = try BackupFileStamp(vault.receipt(journal.candidate))
+            try writePrivateFile(Data(contentsOf: archive), to: archive)
+            let result = try restoreCLI(stack, site: "demo", options: ["--resume"], code: 0)
+            let rows = try XCTUnwrap(result["generations"] as? [[String: Any]])
+            XCTAssertEqual(rows.first?["verification"] as? String, "unverified")
+            XCTAssertEqual(try BackupFileStamp(vault.receipt(journal.candidate)), receipt)
+            XCTAssertTrue(entryIsMissing(file))
+        }
+    }
+
+    func testSafetyForwardResumeVolumeGuard() throws {
+        try withJournal { original, settings, _, file, _ in
+            var stack = original
+            stack.importStagingDevice = try FolderIdentity(settings.htdocs).device ^ 1
+            let bytes = try Data(contentsOf: file)
+            XCTAssertThrowsError(try stack.siteBackup(action: "restore", site: "demo", confirmSharedFiles: true, recovery: "resume"))
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+        }
+        try withChecked(false) { original, settings, _, file, _ in
+            var stack = original
+            stack.importStagingDevice = try FolderIdentity(settings.htdocs).device ^ 1
+            _ = try stack.siteBackup(action: "restore", site: "demo", confirmSharedFiles: true, recovery: "resume")
+            XCTAssertTrue(entryIsMissing(file))
+        }
+    }
+}
+
+extension FullRestoreRecoveryTests {
+    private func withDatabaseRestore(_ body: (LocalStack, Settings, BackupSiteReview, BackupReceipt) throws -> Void) throws {
+        guard ProcessInfo.processInfo.environment["LOCALWEB_TEST_LIVE_DUPLICATE"] == "1" else {
+            throw XCTSkip("Requires a private MariaDB fixture")
+        }
+        try withStaticSite { _, stack, previous in
+            let settings = Settings(sharedRoot: previous.sharedRoot, brewPrefix: try XCTUnwrap(Discovery.brewPrefix()),
+                                    sitePort: previous.sitePort, healthPort: previous.healthPort)
+            try encode(settings, to: stack.layout.settings)
+            defer { _ = try? stack.stop() }
+            try stack.createSite(id: "sample", kind: .php, database: true)
+            let review = try stack.reviewBackupSite("sample")
+            try stack.withBackupDatabase(review.site, settings: settings) { db in
+                _ = try XCTUnwrap(db).serverValue("CREATE TABLE lw_sample.probe (n INT PRIMARY KEY) ENGINE=InnoDB")
+                _ = try XCTUnwrap(db).serverValue("INSERT INTO lw_sample.probe VALUES (11)")
+            }
+            for name in ["a", "b", "c"] { try save("saved", to: review.location.appending(path: name)) }
+            _ = try stack.performBackup(.createVault)
+            guard case .captured(let candidate, _, _) = try stack.performBackup(.create(review)) else { return XCTFail() }
+            for name in ["a", "b", "c"] { try save("live", to: review.location.appending(path: name)) }
+            try body(stack, settings, review, candidate)
+        }
+    }
+
+    func testSafetyLiveDatabaseUntouchedOnFileFailure() throws {
+        for failure in ["first", "middle", "interrupted"] {
+            try withDatabaseRestore { original, settings, review, receipt in
+                let file = try original.backupJournal("sample")
+                let store = GenerationStore(site: review.site, settings: settings, layout: original.layout)
+                let db = Database(settings: settings, layout: original.layout, service: original.snapshotDatabaseService)
+                var stack = original
+                stack.backupCheckpoint = { phase in
+                    guard phase == "switching-files", let journal = try? decodeUniqueRecord(BackupRestoreJournal.self, from: file) else { return }
+                    let work = original.layout.staging.appending(path: "restore-full-" + journal.workID.uuidString)
+                    let staged = work.appending(path: "materialized/site")
+                    do {
+                        if journal.rollingBack {
+                            let first = try String(contentsOf: review.location.appending(path: "a"), encoding: .utf8)
+                            XCTAssertEqual(first, failure == "first" ? "live" : "saved")
+                            if failure == "interrupted" { try fs.removeItem(at: staged.appending(path: "a")) }
+                        } else {
+                            _ = try db.serverValue("UPDATE lw_sample.probe SET n=42")
+                            try store.write(GenerationState(unsaved: true, selectedHistory: "keep"))
+                            try fs.removeItem(at: staged.appending(path: failure == "first" ? "a" : "b"))
+                        }
+                    } catch { XCTFail("Injection failed") }
+                }
+                XCTAssertThrowsError(try stack.performBackup(.restore(review, receipt, confirmSharedFiles: true))) {
+                    let error = $0 as? BackupFailure
+                    XCTAssertEqual(error?.committed.rollingBack, true)
+                    XCTAssertEqual(error?.cleanup.admission, failure == "interrupted" ? .failed : .completed)
+                }
+                if failure == "interrupted" {
+                    XCTAssertEqual(try configurationObject(at: file)["databaseSwitchStarted"] as? Bool, false)
+                    XCTAssertEqual(try stack.fullRestoreRecoveries().first?.actions, [.continueRollback])
+                    _ = try restoreCLI(original, site: "sample", options: ["--rollback"], code: 0)
+                }
+                XCTAssertTrue(entryIsMissing(file))
+                for name in ["a", "b", "c"] {
+                    XCTAssertEqual(try String(contentsOf: review.location.appending(path: name), encoding: .utf8), "live")
+                }
+                XCTAssertEqual(try store.state().selectedHistory, "keep")
+                try original.withBackupDatabase(review.site, settings: settings) { db in
+                    XCTAssertEqual(try XCTUnwrap(db).serverValue("SELECT n FROM lw_sample.probe"), "42")
+                }
+            }
+        }
+    }
+
+    func testSafetyLiveDatabasePreparationFailureKeepsLaterWrites() throws {
+        try withDatabaseRestore { original, settings, review, receipt in
+            var stack = original
+            let site = review.site
+            let vault = try BackupVault(stack: original, settings: settings, location: nil, allowShared: false, mode: .openExisting)
+            let file = try stack.backupJournal(site.id)
+            try stack.beginBackupRestore(site, settings: settings, vault: vault, id: receipt.generation, recovery: nil)
+            try original.withBackupDatabase(site, settings: settings) { database in
+                let db = try XCTUnwrap(database)
+                defer { XCTAssertEqual(chmod(db.optionsDirectory.path, 0o700), 0) }
+                stack.backupCheckpoint = { phase in
+                    guard phase == "before-database-replace" else { return }
+                    do {
+                        _ = try db.serverValue("UPDATE lw_sample.probe SET n=42")
+                        // Refuse connection options until recovery, after the last ownership query.
+                        XCTAssertEqual(chmod(db.optionsDirectory.path, 0o500), 0)
+                    } catch { XCTFail("Injection failed") }
+                }
+                XCTAssertThrowsError(try stack.restoreFullBackup(site, settings: settings, vault: vault, recovery: nil, db: db))
+                let journal = try decodeUniqueRecord(BackupRestoreJournal.self, from: file)
+                XCTAssertEqual(journal.phase, "switching-database")
+                XCTAssertEqual(journal.databaseSwitchStarted, false)
+            }
+            _ = try restoreCLI(original, site: site.id, options: ["--rollback"], code: 0)
+            XCTAssertTrue(entryIsMissing(file))
+            try original.withBackupDatabase(site, settings: settings) { database in
+                let db = try XCTUnwrap(database)
+                XCTAssertEqual(try db.serverValue("SELECT n FROM lw_sample.probe"), "42")
+                XCTAssertThrowsError(try db.replace(site, sql: file, collation: nil) { throw POSIXError(.EIO) })
+                XCTAssertEqual(try db.serverValue("SELECT n FROM lw_sample.probe"), "42")
+            }
+        }
+    }
+
+    func testSafetyLiveDatabaseStartedAndLegacyJournals() throws {
+        try withDatabaseRestore { original, settings, review, receipt in
+            let site = review.site
+            let vault = try BackupVault(stack: original, settings: settings, location: nil, allowShared: false, mode: .openExisting)
+            let file = try original.backupJournal(site.id)
+            let saved = original.layout.staging.appending(path: "before-drop")
+            var stack = original
+            stack.backupCheckpoint = { phase in
+                guard phase == "database-switch-started" else { return }
+                do { try fs.copyItem(at: file, to: saved) } catch { XCTFail("Checkpoint copy failed") }
+            }
+            try stack.beginBackupRestore(site, settings: settings, vault: vault, id: receipt.generation, recovery: nil)
+            XCTAssertEqual(try configurationObject(at: file)["databaseSwitchStarted"] as? Bool, false)
+            try stack.withBackupDatabase(site, settings: settings) { db in
+                _ = try XCTUnwrap(db).serverValue("UPDATE lw_sample.probe SET n=17")
+                _ = try stack.restoreFullBackup(site, settings: settings, vault: vault, recovery: nil, db: db)
+            }
+            let checked = try configurationObject(at: file)
+            XCTAssertEqual(checked["databaseSwitchStarted"] as? Bool, true)
+            var invalid = checked
+            invalid.removeValue(forKey: "state")
+            try writePrivateFile(JSONSerialization.data(withJSONObject: invalid), to: file)
+            _ = try restoreCLI(original, site: site.id, options: ["--resume"], code: 1)
+            XCTAssertFalse(entryIsMissing(file))
+            for phase in ["rolling-back", "switching-database", "switching-files", "after-drop"] {
+                if phase == "after-drop" {
+                    // Recreate the on-disk state between DROP and CREATE, using the actual durable checkpoint.
+                    XCTAssertEqual(try configurationObject(at: saved)["databaseSwitchStarted"] as? Bool, true)
+                    try writePrivateFile(Data(contentsOf: saved), to: file)
+                } else {
+                    var legacy = checked
+                    legacy.removeValue(forKey: "databaseSwitchStarted")
+                    legacy["phase"] = phase
+                    legacy["rollingBack"] = true
+                    try writePrivateFile(JSONSerialization.data(withJSONObject: legacy), to: file)
+                }
+                try original.withBackupDatabase(site, settings: settings) { db in
+                    _ = try XCTUnwrap(db).serverValue(phase == "after-drop" ? "DROP DATABASE lw_sample" : "UPDATE lw_sample.probe SET n=99")
+                }
+                if phase == "after-drop" {
+                    var interrupted = original
+                    interrupted.backupCheckpoint = { stage in
+                        guard stage == "rolling-back",
+                              let record = try? decodeUniqueRecord(BackupRestoreJournal.self, from: file) else { return }
+                        let work = original.layout.staging.appending(path: "restore-full-" + record.workID.uuidString)
+                        do { try directory(work, privateAccess: true) } catch { XCTFail("Injection failed") }
+                    }
+                    XCTAssertThrowsError(try interrupted.siteBackup(action: "restore", site: site.id,
+                                                                    confirmSharedFiles: true, recovery: "rollback"))
+                    let record = try decodeUniqueRecord(BackupRestoreJournal.self, from: file)
+                    XCTAssertEqual(record.phase, "rolling-back")
+                    XCTAssertEqual(record.databaseSwitchStarted, true)
+                    try removeEmptyDirectory(original.layout.staging.appending(path: "restore-full-" + record.workID.uuidString))
+                }
+                _ = try restoreCLI(original, site: site.id, options: ["--rollback"], code: 0)
+                XCTAssertTrue(entryIsMissing(file))
+                try original.withBackupDatabase(site, settings: settings) { db in
+                    XCTAssertEqual(try XCTUnwrap(db).serverValue("SELECT n FROM lw_sample.probe"), "17")
+                }
+            }
+        }
+    }
+}

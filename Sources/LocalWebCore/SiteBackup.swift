@@ -158,23 +158,46 @@ extension LocalStack {
                             try backupGuards(site, settings: settings, recovering: recovery != nil, capture: source)
                             // Even a checked journal must pass ownership and work cleanup before readmission.
                             var mayAdmit = recovery == nil
-                            let row = try withBackupMaintenance(site, settings: settings, run: run, mayAdmit: { mayAdmit }, begin: {
-                                if action == "restore" {
-                                    try beginBackupRestore(site, settings: settings, vault: vault, id: generation, recovery: recovery, run: run)
-                                }
-                            }) {
-                                try withBackupDatabase(site, settings: settings, run: run) { db in
-                                    if action == "restore" {
-                                        return try restoreFullBackup(site, settings: settings, vault: vault,
-                                                                     recovery: recovery, db: db, run: run,
-                                                                     onVerified: { mayAdmit = true }) { result.beforeGeneration = $0 }
-                                    }
-                                    return try captureBackup(site, settings: settings, vault: vault, db: db, purpose: "manual",
-                                                             id: run?.job?.generation ?? UUID(), run: run, capture: source,
-                                                             networkInfo: { result.describeNetwork($0) })
-                                }
+                            var checked: BackupRecoveryReview?
+                            func ready() -> Bool {
+                                guard mayAdmit else { return false }
+                                guard let checked else { return true }
+                                return (try? checked.checkCompletion(backupJournal(id), vault: vault, settings: settings)) != nil
                             }
-                            result.generations = [row]
+                            var installed: MaintenanceFile?
+                            var saved: UUID?
+                            let row: SiteBackupRecord
+                            do {
+                                row = try withBackupMaintenance(site, settings: settings, run: run, mayAdmit: ready,
+                                                               installedFile: { installed }, begin: {
+                                    if action == "restore" {
+                                        checked = try beginBackupRestore(site, settings: settings, vault: vault, id: generation, recovery: recovery, run: run)
+                                    }
+                                }) {
+                                    try withBackupDatabase(site, settings: settings, run: run) { db in
+                                        if action == "restore" {
+                                            return try restoreFullBackup(site, settings: settings, vault: vault,
+                                                                         recovery: recovery, db: db, run: run, checkedReview: checked,
+                                                                         installedFile: { installed = $0 },
+                                                                         onSwitching: { mayAdmit = false },
+                                                                         onVerified: { mayAdmit = true }) { result.beforeGeneration = $0 }
+                                        }
+                                        let capture = try captureBackup(site, settings: settings, vault: vault, db: db, purpose: "manual",
+                                                                        id: run?.job?.generation ?? UUID(), run: run, capture: source,
+                                                                        networkInfo: { result.describeNetwork($0) })
+                                        saved = capture.generation
+                                        return capture
+                                    }
+                                }
+                            } catch {
+                                if let saved, run == nil {
+                                    throw LocalWebError(.joined([StoredMessage("siteBackup.saved-before-admission", saved.uuidString),
+                                                                 StoredMessage(error)], separator: "\n"))
+                                }
+                                throw error
+                            }
+                            result.generations = [vault.currentVerification(row)]
+                            if let notice = checked?.completion?.notice(in: vault) { result.addNotes([notice]) }
                             if action == "create" {
                                 result.vault = vault.folder.path
                                 result.archivePath = vault.archive(row.generation).path
@@ -185,7 +208,7 @@ extension LocalStack {
                         switch action {
                         case "verify", "check":
                             _ = try vault.read(generation, run: run)
-                            result.generations = [try vault.record(generation)]
+                            result.generations = [try vault.currentVerification(vault.record(generation))]
                         case "export":
                             guard let file else { throw backupError("destination", "") }
                             result = try exportLocked(generation, to: file, vault: vault, settings: settings, run: run)
@@ -266,7 +289,7 @@ extension LocalStack {
         result.vault = vault.folder.path
         result.archivePath = vault.archive(generation).path
         result.fileName = output.lastPathComponent
-        result.generations = [row]
+        result.generations = [vault.currentVerification(row)]
         result.destination = output.path
         let knownSync = exportIsShared(output, settings: settings)
         // The CLI retains its original notice. Do not forward arbitrary manifest strings to the UI.

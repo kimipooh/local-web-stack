@@ -10,10 +10,12 @@ public struct LocalStack: Sendable {
     var revokeNewSchemaGrants: @Sendable (Database, String) throws -> Void = { try $0.revokeDatabaseAdminScope([$1]) }
 
     #if DEBUG
+    var snapshotLauncherCheck: (@Sendable (URL) throws -> Bool)?
     var adminWebProcessCheck: (@Sendable (ProcessIdentity) -> RecordedProcessState)?
     var adminWebDirectoriesCreated: (@Sendable () throws -> Void)?
     var importStagingDevice: dev_t?
     var backupCheckpoint: (@Sendable (String) -> Void)?
+    var publicationCommitCheck: (@Sendable () throws -> Void)?
     var resolutionCheckpoint: (@Sendable (ResolutionPhase, ResolutionBoundary) throws -> Void)?
     var resolutionFault: (@Sendable (ResolutionFault) throws -> Void)?
     var resolutionFreeSpace: (@Sendable () -> UInt64)?
@@ -192,7 +194,7 @@ public struct LocalStack: Sendable {
         let available = installations(settings)
         let database = Database(settings: settings, layout: layout)
         var active = try publicationState()
-        let candidates = id == nil ? requested : sites.filter { active.sites.contains($0.id) || $0.id == id }
+        let candidates = id == nil ? requested : sites.filter { $0.id == id || (active.sites.contains($0.id) && active.matches($0)) }
         let publication = Publication(candidates, settings: settings, available: Set(available.keys))
         active.recordHtaccess(publication, checked: candidates)
         let configuration = try validateStart(settings, publication: publication, available: available,
@@ -303,15 +305,10 @@ public struct LocalStack: Sendable {
             }
         }
         if let resolution, !active.sites.contains(resolution.record.siteID) { throw ResolutionFailureKind.start }
-        if id == nil { active.sites.formIntersection(Set(requested.map(\.id))) }
-        do {
-            try applyPublication(active, sites: sites, settings: settings, available: available,
-                                 started: &started, configuration: configuration, resolution: resolution, skipped: { errors.append($0) })
-        } catch {
-            // A rejected generation must never keep serving through a previous Apache configuration.
-            if !errors.isEmpty { try? stop("apache") }
-            throw error
-        }
+        try applyPublication(active, sites: sites, settings: settings, available: available,
+                             started: &started, configuration: configuration, resolution: resolution,
+                             rejectedStart: !errors.isEmpty || requested.contains { publication.problems[$0.id] != nil },
+                             skipped: { errors.append($0) })
         if !errors.isEmpty { throw LocalWebError(errors.joined(separator: "\n")) }
     }
 
@@ -853,7 +850,7 @@ public struct LocalStack: Sendable {
     package func status(checkPages: Bool, detectedPHP: [PHPInstallation]?,
                         dashboard: DashboardConfiguration?) async throws -> StackStatus {
         let settings = try settings()
-        let sites = try readSites(settings)
+        let sites = try dashboard == nil ? readSites(settings) : SiteRegistry.forPublication(settings).sites
         let available = Set((detectedPHP ?? Discovery.php(in: settings.brewPrefix)).filter { $0.fpm != nil }.map(\.series))
         let active = try publicationState()
         let seriesServices = available.union(sites.compactMap(\.php)).union([active.php].compactMap { $0 })
@@ -1001,7 +998,13 @@ public extension LocalStack {
                 return result.text.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
             }
             let registry: SiteRegistry
+            var rootProblems = [String]()
             do { registry = try SiteRegistry(settings, allowSharedDatabase: true) }
+            catch let error as LocalWebError where journals.deletions.entries.isEmpty {
+                guard case .localized("model.site-root-cannot-be-symbolic-link", _) = error.message else { throw error }
+                registry = try SiteRegistry.forPublication(settings, allowSharedDatabase: true)
+                rootProblems.append(error.localizedDescription)
+            }
             catch where !journals.deletions.entries.isEmpty {
                 // Keep the record-only recovery action reachable without offering any sites.
                 return DashboardConfiguration(documentRoot: settings.htdocs, accessURL: settings.siteURL,
@@ -1111,7 +1114,7 @@ public extension LocalStack {
             return DashboardConfiguration(documentRoot: settings.htdocs, accessURL: settings.siteURL,
                                           sharedRoot: settings.sharedRoot, sitePort: settings.sitePort,
                                           healthPort: settings.healthPort, interruptedRestores: interrupted,
-                                          recoveryProblems: journals.deletions.problems + journals.restores.problems,
+                                          recoveryProblems: journals.deletions.problems + journals.restores.problems + rootProblems,
                                           interruptedDeletions: journals.deletions.entries.map(\.record.siteID),
                                           sites: sites)
         }
@@ -1308,8 +1311,14 @@ public extension LocalStack {
                 var initialCandidates = try saveChanges ? candidatesForShutdown() : []
                 var attempted = Set(initialCandidates.map(\.id))
                 let frozen: (lock: MariaDBReadLock, process: ProcessIdentity)?
-                do { frozen = try quitting && saveChanges ? freezeManagedWritesForShutdown() : nil }
-                catch { throw ShutdownSaveFailure(attemptedSites: attempted, errorDescription: error.localizedDescription, requiresDatabaseRestart: false) }
+                do {
+                    if quitting && saveChanges {
+                        // Both shutdown locks are held. A leftover dbsave would
+                        // otherwise block the managed write freeze for every site.
+                        try releaseBackupDatabase(settings(), forShutdown: true)
+                        frozen = try freezeManagedWritesForShutdown()
+                    } else { frozen = nil }
+                } catch { throw ShutdownSaveFailure(attemptedSites: attempted, errorDescription: error.localizedDescription, requiresDatabaseRestart: false) }
                 defer { frozen?.lock.release() }
                 if frozen != nil {
                     initialCandidates = try candidatesForShutdown()
@@ -1584,13 +1593,8 @@ extension LocalStack {
         if let reason = publication.problems[changed.id] { throw LocalWebError(reason) }
         var started: [String] = []
         var errors: [String] = []
-        do {
-            try applyPublication(active, sites: sites, settings: settings, available: available, started: &started,
-                                 preparingDatabaseFor: changed.id, beforeCommit: writeRegistration) { errors.append($0) }
-        } catch {
-            if !errors.isEmpty { try? stop("apache") }
-            throw error
-        }
+        try applyPublication(active, sites: sites, settings: settings, available: available, started: &started,
+                             preparingDatabaseFor: changed.id, beforeCommit: writeRegistration, skipped: { errors.append($0) })
         if !errors.isEmpty { throw LocalWebError(errors.joined(separator: "\n")) }
     }
 
@@ -1688,7 +1692,8 @@ extension LocalStack {
 
     func applyApache(_ settings: Settings, publication: Publication, started: inout [String],
                      htdocs: HtdocsPublication? = nil, sharedApache: Data? = nil, admitting: String? = nil,
-                     resolution: ResolutionRun? = nil, commit: () throws -> Void) throws {
+                     resolution: ResolutionRun? = nil, restorePrevious: Bool = true,
+                     verify: () throws -> Void = {}, commit: () throws -> Void) throws {
         if htdocs != nil {
             try requireNoFullRestoreJournals()
             try requireNoResolutions()
@@ -1710,6 +1715,8 @@ extension LocalStack {
         try prepareHealth(layout: layout, publication: publication, newNonce: previousProcess == nil)
 
         let previous = try? Data(contentsOf: layout.apache)
+        try verify()
+        var allowRollback = restorePrevious
         do {
             if let sharedApache { try sharedApache.write(to: appliedApacheInclude, options: .atomic) }
             try LocalWebCore.save(config, to: layout.apache)
@@ -1731,6 +1738,8 @@ extension LocalStack {
                 }
             }
             try ready("apache")
+            do { try verify() }
+            catch { allowRollback = false; throw error }
             try commit()
         } catch {
             do {
@@ -1738,17 +1747,34 @@ extension LocalStack {
                     if let previousInclude { try previousInclude.write(to: appliedApacheInclude, options: .atomic) }
                     else { try removeIfPresent(appliedApacheInclude) }
                 }
-                if let previous { try previous.write(to: layout.apache, options: .atomic) }
-                else { try removeIfPresent(layout.apache) }
-                if let previousProcess, previous != nil {
-                    guard signalOwned(previousProcess, SIGUSR1) else {
-                        throw LocalWebError(StoredMessage("stack.cannot-send-reload-signal-original-apache-process"))
+                // The caller will regenerate a verified subset or stop Apache.
+                // Never reload an older config containing an excluded site.
+                if allowRollback {
+                    if let previous { try previous.write(to: layout.apache, options: .atomic) }
+                    else { try removeIfPresent(layout.apache) }
+                    if let previousProcess, previous != nil {
+                        guard signalOwned(previousProcess, SIGUSR1) else {
+                            throw LocalWebError(StoredMessage("stack.cannot-send-reload-signal-original-apache-process"))
+                        }
                     }
                 }
             } catch let restoreError {
                 throw LocalWebError(.localized("stack.recovery", [StoredMessage(error), StoredMessage(restoreError)]))
             }
             throw error
+        }
+    }
+
+    func stopFailedPublication(_ state: PublishedSites, after failure: Error, run: BackupRun? = nil) throws -> Never {
+        var stopped = state
+        stopped.sites.removeAll()
+        do { try stop("apache") }
+        catch { throw LocalWebError(.localized("stack.recovery", [StoredMessage(failure), StoredMessage(error)])) }
+        let notice = StoredMessage("stack.publication-stopped")
+        run?.reportExcludedSites([notice])
+        try rethrowAfterCleanup(LocalWebError(.joined([StoredMessage(failure), notice], separator: "\n"))) {
+            try encode(stopped, to: publicationFile)
+            if unlink(layout.apache.path) != 0 && errno != ENOENT { throw POSIXError(.EIO) }
         }
     }
 
@@ -1911,7 +1937,44 @@ enum SaveFailure {
 }
 
 struct PublishedSites: Codable {
-    var sites: Set<String> = []
+    // Only portable registration fields belong in publication.json. Local
+    // filesystem identities are meaningful only for a single maintenance run.
+    struct Registration: Codable, Equatable {
+        let creationId: UUID?
+        let path: String
+        let database: String?
+
+        init(_ site: Site) {
+            creationId = site.creationId
+            path = site.path
+            database = site.database
+        }
+    }
+
+    var sites: Set<String> = [] {
+        didSet {
+            for id in oldValue.subtracting(sites) { registrations?[id] = nil }
+        }
+    }
+    var registrations: [String: Registration]?
+
+    func matches(_ site: Site) -> Bool {
+        guard let saved = registrations?[site.id] else { return true } // Adopt legacy entries once.
+        return saved == Registration(site)
+    }
+
+    mutating func recordPublication(_ publication: Publication, registered: [Site]) {
+        sites = Set(publication.sites.map(\.id))
+        registrations = Dictionary(uniqueKeysWithValues: registered.filter { sites.contains($0.id) }.map {
+            ($0.id, Registration($0))
+        })
+    }
+
+    mutating func exclude(_ id: String, reason: StoredMessage) {
+        sites.remove(id)
+        if saveFailed(id) == false { setError(reason, for: id) }
+    }
+
     var errors: [String: String] = [:]
     var mode: StackMode?
     var php: String?
@@ -2238,15 +2301,23 @@ extension LocalStack {
     func applyPublication(_ active: PublishedSites, sites: [Site], settings: Settings,
                           available: [String: PHPInstallation], started: inout [String],
                           configuration: StartConfiguration? = nil, preparingDatabaseFor: String? = nil, reviewedSites: [Site]? = nil,
-                          resolution: ResolutionRun? = nil, recoveringPeers: Bool = false, beforeCommit: () throws -> Void = {}, skipped: (String) -> Void = { _ in }) throws {
+                          resolution: ResolutionRun? = nil, recoveringPeers: Bool = false, rejectedStart: Bool = false,
+                          beforeCommit: () throws -> Void = {}, skipped: ((String) -> Void)? = nil) throws {
         var active = active
+        var rejected = [String]()
+        var registered = [Site]()
         // Reapplying Apache also republishes sites other than the requested one.
         if active.currentMode == .site, !active.sites.isEmpty {
-            let current = try readSites(settings)
+            let current: [Site]
+            do { current = try SiteRegistry.forPublication(settings).sites }
+            catch {
+                guard rejectedStart else { throw error }
+                try recover(rollback(started, failure: "apache", error: error))
+            }
             for id in active.sites.sorted() {
                 do {
                     guard let original = (reviewedSites ?? sites).first(where: { $0.id == id }),
-                          let site = current.first(where: { $0.id == id }),
+                          let site = current.first(where: { $0.id == id }), active.matches(site),
                           site.creationId == original.creationId || (original.creationId == nil && site.isLegacyCreation),
                           site.path == original.path, site.database == original.database else { throw CreationMismatch(cause: .registrationChanged) }
                     try requireNoResolution(site, allowing: resolution?.record)
@@ -2265,10 +2336,14 @@ extension LocalStack {
                             try Database(settings: settings, layout: layout).prepare([site])
                         }
                     }
+                    registered.append(site)
                 } catch {
-                    active.sites.remove(id)
-                    active.setError(StoredMessage(error), for: id)
-                    skipped("\(id): \(error.localizedDescription)")
+                    let reason: StoredMessage
+                    if let mismatch = error as? CreationMismatch, mismatch.cause == .registrationChanged {
+                        reason = .localized("siteBackup.peer", [.text(id), mismatch.cause.guidanceMessage])
+                    } else { reason = StoredMessage(error) }
+                    active.exclude(id, reason: reason)
+                    rejected.append("\(id): \(reason.display)")
                 }
             }
         }
@@ -2276,6 +2351,8 @@ extension LocalStack {
         let candidates = htdocs == nil ? sites.filter { active.sites.contains($0.id) } : []
         let publication = Publication(candidates, settings: settings, available: Set(available.keys))
         active.recordHtaccess(publication, checked: candidates)
+        active.recordPublication(publication, registered: registered)
+        var mustReplace = rejectedStart || !rejected.isEmpty || !publication.problems.isEmpty
         let series = htdocs?.php.map { Set([$0]) } ?? publication.series
         var current = "apache"
         do {
@@ -2286,15 +2363,53 @@ extension LocalStack {
             }
             current = "apache"
             try applyApache(settings, publication: publication, started: &started, htdocs: htdocs,
-                            sharedApache: configuration?.apache, resolution: resolution) {
+                            sharedApache: configuration?.apache, resolution: resolution,
+                            restorePrevious: !mustReplace && !recoveringPeers, verify: {
+                guard !active.sites.isEmpty else { return }
+                do {
+                    let latest = try SiteRegistry.forPublication(settings)
+                    for id in active.sites.sorted() {
+                        guard let site = latest.sites.first(where: { $0.id == id }), active.matches(site) else {
+                            throw LocalWebError(.localized("siteBackup.peer", [.text(id), StartBlocker.registrationChanged.guidanceMessage]))
+                        }
+                    }
+                } catch {
+                    mustReplace = true
+                    throw error
+                }
+            }) {
                 try resolution?.checkPublication(publication)
                 try beforeCommit()
+                #if DEBUG
+                if !recoveringPeers { try publicationCommitCheck?() }
+                #endif
                 try encode(active, to: publicationFile)
             }
         } catch {
-            throw rollback(started, failure: current, error: error)
+            let failure = rollback(started, failure: current, error: error)
+            guard mustReplace else { throw failure }
+            try recover(failure)
         }
         try stopUnusedFPM(keeping: series)
+        if let skipped { rejected.forEach(skipped) }
+        else if !rejected.isEmpty { throw LocalWebError(rejected.joined(separator: "\n")) }
+
+        func recover(_ failure: Error) throws -> Never {
+            // Retry only previously published peers. A failed new start must
+            // never be committed by the fallback.
+            do {
+                guard !recoveringPeers else { throw failure }
+                let previous = try publicationState()
+                active.sites.formIntersection(previous.sites)
+                if let id = preparingDatabaseFor ?? resolution?.record.siteID { active.sites.remove(id) }
+                var retry = [String]()
+                try applyPublication(active, sites: try SiteRegistry.forPublication(settings).sites, settings: settings, available: available,
+                                     started: &retry, recoveringPeers: true, skipped: { _ in })
+            } catch {
+                try stopFailedPublication(active, after: failure)
+            }
+            throw failure
+        }
     }
 
     func validateStart(_ settings: Settings, publication: Publication, htdocs: HtdocsPublication? = nil,
@@ -2356,10 +2471,16 @@ extension LocalStack {
         let main = Database(settings: settings, layout: layout)
         guard try main.verifiedDatadir(allowStopped: true) == nil else { throw LocalWebError(StoredMessage("stack.mariadb-running")) }
         let database = Database(settings: settings, layout: layout, service: snapshotDatabaseService)
-        defer { try? removeStoppedSnapshotConfiguration() }
         var started: [String] = []
         do {
             try startDatabase(database, started: &started, purpose: .saveExisting)
+        } catch {
+            // A failed preflight or launch does not prove the config is unused.
+            if !started.isEmpty { try stopSnapshotDatabase() }
+            throw error
+        }
+        defer { try? removeStoppedSnapshotConfiguration() }
+        do {
             let result = try body(database)
             try stopSnapshotDatabase()
             return result

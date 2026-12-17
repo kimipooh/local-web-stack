@@ -1730,6 +1730,37 @@ extension DashboardModelTests {
     }
 
     @MainActor
+    func testBackupExclusionRefreshesRunningPeersWhilePanelIsOpen() async throws {
+        let (root, stack, original) = try backupFixture()
+        defer { _ = try? stack.stop(); try? removeIfPresent(root) }
+        let settings = Settings(sharedRoot: original.sharedRoot, brewPrefix: try XCTUnwrap(Discovery.brewPrefix()),
+                                sitePort: original.sitePort, healthPort: original.healthPort)
+        try encode(settings, to: stack.layout.settings)
+        try stack.createSite(id: "peer", kind: .staticSite)
+        _ = try stack.performBackup(.createVault)
+        let model = DashboardModel(stack: stack)
+        model.reloadSites()
+        await waitUntil { !model.busy && model.apache?.state == .stopped }
+        model.openBackup(.vault("demo"))
+        await waitUntil { !model.busy }
+        let target = try XCTUnwrap(model.backupSite?.backupReview)
+        try stack.start()
+        var sites = try SiteRegistry(settings).sites
+        let index = try XCTUnwrap(sites.firstIndex { $0.id == "peer" })
+        sites[index].creationId = UUID()
+        try encode(sites, to: settings.sites)
+        model.requestBackup(.perform(.create(target)))
+        let deadline = ContinuousClock.now + .seconds(15)
+        while model.busy, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(model.busy)
+        XCTAssertEqual(model.panel, .backup)
+        XCTAssertTrue(model.backup.failure?.safeDetail.contains("peer") == true)
+        XCTAssertEqual(model.apache?.state, .running)
+        let rows = try XCTUnwrap(model.configuration?.sites)
+        XCTAssertEqual(rows.filter { model.isPublished($0) }.map(\.id), ["demo"])
+    }
+
+    @MainActor
     func testBackupBusyDoesNotWaitForDashboardOrAcceptSecondOperation() async throws {
         let (root, stack, _) = try backupFixture()
         defer { try? removeIfPresent(root) }

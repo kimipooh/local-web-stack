@@ -238,7 +238,7 @@ extension LocalStack {
                          unsaved: restored?.unsaved ?? flag,
                          pending: plan.preservesLocalData ? restored.map { $0.pending != nil } : pending != nil)
         guard try target().0 == plan else { throw CreationMismatch(cause: .planChanged) }
-        try resolution?.sealedArchive()
+        try resolution?.sealedArchive(accountDigest: savedAccount.map { SiteBackupArchive.digest(Data($0.utf8)) })
         do {
             if initialized, let schema = plan.database {
                 func verifyBeforeDrop(_ step: DeletionStep) throws {

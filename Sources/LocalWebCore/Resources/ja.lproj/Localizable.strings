@@ -129,7 +129,7 @@
 "health.health-check-timed-out" = "ヘルスチェックがタイムアウトしました";
 "health.port-use" = "ポート使用中: %1$@%2$@";
 "health.socket-use-or-unavailable" = "ソケット使用中または確認不可: %1$@";
-"health.unix-socket-path-too-long" = "Unix ソケットのパスが長すぎます: %1$@";
+"health.unix-socket-path-too-long" = "Unix ソケットのパスが長すぎます。パスの短いローカル環境フォルダを選んで再試行してください。 (%1$@)";
 "localAdoption.plan-missing-used-or-replaced-reopen-plan" = "計画が未作成・消費済み、または差し替え済みです。計画を開き直してください";
 "localAdoption.verify-that-this-local-database-does-not" = "このローカル DB が、別の Mac で同名サイトが削除・再作成される前の古いデータでないことを確認してください。";
 "localArchive.archive-plan-changed-reopen-plan" = "退避計画が変わりました。計画を開き直してください";
@@ -662,6 +662,7 @@
 "dbAdmin.identity" = "MariaDB のプロセス、ソケット、データ領域の照合ができません。";
 "dbAdmin.starting" = "MariaDB は起動中です。受付開始後にもう一度確認してください。";
 "dbAdmin.start-site-first" = "一度サイトから起動すると、DB 単独の起動が使えるようになります。";
+"dbAdmin.snapshot-unverified" = "完全バックアップ用の一時データベース（dbsave）の使用記録と稼働状態を照合できません。";
 "dbAdmin.maintenance" = "データベースを保守中です。";
 "dbAdmin.hold" = "DB 管理の保持";
 "dbAdmin.site" = "サイト配信";
@@ -692,7 +693,10 @@
 "siteBackup.maintenance" = "対象 %1$@ の保守区間を確認できません。対象のサービス・DB 管理・未完了操作を確認してください。";
 "siteBackup.shared-pool" = "PHP %1$@ の実行プールを他サイトと共用しています。対象サイトを停止してから再実行してください。";
 "siteBackup.unsupported" = "サイト %1$@ の種類または構成はこの形式の取得・復元には未対応です。専用の保存手段を確認してください。";
-"siteBackup.peer" = "サイト %1$@ を再配信できません。%2$@";
+"siteBackup.peer" = "サイト %1$@ を再配信できません。%2$@ サイトのフォルダと同期状況を確認してから、サイトを再度起動してください。";
+"siteBackup.folder-changed" = "サイトのフォルダまたはファイルが入れ替わったか、見つからないか、シンボリックリンクになっています。";
+"siteBackup.saved-before-admission" = "バックアップ %1$@ は保存済みです。サイトの再配信は完了しませんでした。";
+"stack.publication-stopped" = "確認済みのサイトを配信できなかったため Apache を停止しました。設定を確認してから各サイトを再度起動してください。";
 "siteBackup.finish-checked" = "サイト %1$@ の復元結果は確認済みです。同じ保管庫で site-backup restore --site %1$@ --resume --confirm-shared-files を実行してください。ファイルや DB は置き換えません。";
 "siteBackup.journal" = "サイト %1$@ の完全復元が中断しました。同じ保管庫で site-backup restore --site %1$@ --resume --confirm-shared-files または site-backup restore --site %1$@ --rollback --confirm-shared-files を実行してください。";
 "siteBackup.identity" = "サイト %1$@ の登録・creationId・構成が一致しません。別サイトへの import を確認してください。";
@@ -757,6 +761,13 @@
 "siteRegistry.legacy-redmine-id" = "%1$@ は以前の版の登録で使用されています。別のサイト ID を指定してください。";
 "siteRegistry.unsupported-id" = "%1$@ は対象外のサイト登録に予約されています。";
 "siteBackup.generation-missing" = "指定した世代のバックアップが見つかりません。世代 ID と保管庫を確認してください。";
+"siteBackup.checked-restore" = "サイトの復元と検証は完了しています。";
+"siteBackup.checked-rollback" = "サイトの巻き戻しと検証は完了しています。";
+"siteBackup.checked-missing" = "%1$@世代 %2$@ のバックアップ本体が見つかりません。サイトと復旧記録を残し、元の保管庫を接続して同期が完了してから再開してください。";
+"siteBackup.checked-unverified" = "%1$@バックアップ世代 %2$@ を確認できません。サイトと復旧記録を残し、元の保管庫へのアクセスと同期の完了を確認してから再開してください。";
+"siteBackup.checked-damaged" = "%1$@現在、バックアップ世代 %2$@ は破損しています。サイトはそのまま残してください。同じ世代の正常なコピーを戻して再開するまで復旧記録は残ります。復旧完了後、すぐに新しい完全バックアップを作成してください。";
+"siteBackup.other-unverified" = "今回の復旧完了に不要な世代 %1$@ は、見つからないか、現在の検証状態を確認できません。保管庫と同期を確認し、使用前にこの世代を検証してください。";
+"siteBackup.freeze-unavailable" = "凍結の代表世代は %1$@ です。%2$@";
 "siteBackup.legacy-generation" = "この版では扱えない形式のバックアップです。";
 "siteBackup.legacy-generation-label" = "対象外（未対応の形式）";
 "dbAdmin.legacy-web" = "以前の版で開いた phpMyAdmin を先に終了してください。";
@@ -790,6 +801,7 @@
 "backupFailure.candidateParent" = "候補を調べるための親フォルダを開けません。種類とアクセス権を確認してください。";
 "backupFailure.candidateLimit" = "空いている候補が見つかりません。別のサイト ID と配置先を指定してください。";
 "backupFailure.freezeChanged" = "凍結の代表世代が変わりました。一覧で現在の代表世代を確認し、もう一度解凍を選んでください。";
+"backupFailure.freezeUnavailable" = "凍結の代表世代を確認できません。保護は解除していません。元の保管庫を接続し、同期の完了を待ってください。代表世代を手動で削除した場合は、残っている世代を検証し、別の場所に書き出してください。凍結ファイルや復旧記録は手動で削除しないでください。";
 "backupConflict.invalidID" = "サイト ID は英小文字で始め、英小文字、数字、ハイフン、下線を使って32文字以内で指定してください。";
 "backupConflict.reservedID" = "このサイト ID は登録済みか、以前のデータで予約されています。";
 "backupConflict.invalidPath" = "htdocs 内の有効な相対パスを入力してください。";
@@ -820,6 +832,8 @@
 "backupNotice.rewrite" = "コピー側の .htaccess で WordPress の書き換え先パスを変更します。";
 "backupNotice.subdomains" = "サブドメインを使う子サイトは配信されません。";
 
+"startBlocker.socketPathTooLong.label" = "ソケットのパスが長すぎます";
+"startBlocker.socketPathTooLong.guidance" = "Unix ソケットのパスが長すぎます。パスの短いローカル環境フォルダを選んで再試行してください。";
 "startBlocker.busy.label" = "操作中";
 "startBlocker.busy.guidance" = "別の操作が終わってから再確認してください。";
 "startBlocker.interruptedResolution.label" = "データ移行の中断";
@@ -831,7 +845,7 @@
 "startBlocker.interruptedDeletion.label" = "削除の中断";
 "startBlocker.interruptedDeletion.guidance" = "削除の記録を確認し、中断した削除を先に解決してください。";
 "startBlocker.registrationChanged.label" = "共有登録を確認";
-"startBlocker.registrationChanged.guidance" = "共有のサイト登録が見つからないか、変更されています。同期と登録内容を確認してください。";
+"startBlocker.registrationChanged.guidance" = "共有のサイト登録が見つからないか、作成 ID、パス、DB 名などの登録内容が変更されています。同期と登録内容を確認してください。";
 "startBlocker.unrecognizedRegistration.label" = "未対応のサイト登録";
 "startBlocker.unrecognizedRegistration.guidance" = "サイト「%1$@」の DB またはフォルダーを確認できません。登録を作成したバージョンで開き、設定を確認するか、不要ならそのバージョンで登録を削除してください。";
 "startBlocker.sharedFolder.label" = "フォルダーの重複";

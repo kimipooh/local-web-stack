@@ -74,27 +74,28 @@ struct DeletionRecord: Codable {
     var backupHash: String?
     var fullBackup: PreDeleteBackup?
     var retainedFile: BackupFileIdentity?
-    // Version 1.2.0 requires "step". Withhold that key for operations it cannot
-    // safely replay. Its decoder must stop before it rewrites this record.
-    private var legacyStep: DeletionStep? = .backup
+    // 1.2.0 and 5.3.1 require step. 5.3.2 understands guardedStep for
+    // single files and full backups, but cannot preserve pending dumps.
+    private var legacyStep: DeletionStep?
     private var guardedStep: DeletionStep?
+    private var pendingStep: DeletionStep?
     private var requiresGuard: Bool { database != nil || pendingName != nil || fullBackup != nil || retainedFile != nil }
-    var needsGuardedStep: Bool { requiresGuard && legacyStep != nil }
+    private var needsStepMigration = false
     var accountDigest: String?
     var accountRetained: Bool?
     var step: DeletionStep {
-        get { guardedStep ?? legacyStep ?? .backup }
+        get { pendingStep ?? guardedStep ?? legacyStep ?? .backup }
         set {
-            let guarded = requiresGuard
-            guardedStep = guarded ? newValue : nil
-            legacyStep = guarded ? nil : newValue
+            pendingStep = pendingName != nil ? newValue : nil
+            guardedStep = pendingName == nil && requiresGuard ? newValue : nil
+            legacyStep = requiresGuard ? nil : newValue
         }
     }
     private enum CodingKeys: String, CodingKey {
         case transaction, creationId, originalRegistration, registration, index, sharedRoot, path, folderIdentity
         case generationFolder, trash, wordpressTrashReviewed, database, account, stateHash, connectionHash
         case pendingName, pendingHash, siteID, references, detachedGeneration, backupHash, fullBackup, retainedFile
-        case legacyStep = "step", guardedStep, accountDigest, accountRetained, mayReviewAgain, registrationNotStarted
+        case legacyStep = "step", guardedStep, pendingStep, accountDigest, accountRetained, mayReviewAgain, registrationNotStarted
     }
 
     var mayReviewAgain = false
@@ -137,12 +138,57 @@ struct DeletionRecord: Codable {
         step = .backup
     }
 
+    // Normalize on decode so even an immediate re-encode cannot reissue an
+    // unsafe step key. Remember when replay must durably upgrade the original.
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let keys = [CodingKeys.legacyStep, .guardedStep, .pendingStep].filter { fields.contains($0) }
+        guard keys.count == 1, let key = keys.first else { throw CreationMismatch() }
+        transaction = try fields.decode(UUID.self, forKey: .transaction)
+        creationId = try fields.decode(UUID.self, forKey: .creationId)
+        originalRegistration = try fields.decode(Data.self, forKey: .originalRegistration)
+        registration = try fields.decode(Data.self, forKey: .registration)
+        index = try fields.decode(Int.self, forKey: .index)
+        sharedRoot = try fields.decode(URL.self, forKey: .sharedRoot)
+        path = try fields.decode(String.self, forKey: .path)
+        folderIdentity = try fields.decodeIfPresent(FolderIdentity.self, forKey: .folderIdentity)
+        generationFolder = try fields.decodeIfPresent(FolderIdentity.self, forKey: .generationFolder)
+        trash = try fields.decode(Bool.self, forKey: .trash)
+        wordpressTrashReviewed = try fields.decodeIfPresent(Bool.self, forKey: .wordpressTrashReviewed)
+        database = try fields.decodeIfPresent(String.self, forKey: .database)
+        account = try fields.decodeIfPresent(String.self, forKey: .account)
+        stateHash = try fields.decodeIfPresent(String.self, forKey: .stateHash)
+        connectionHash = try fields.decodeIfPresent(String.self, forKey: .connectionHash)
+        pendingName = try fields.decodeIfPresent(String.self, forKey: .pendingName)
+        pendingHash = try fields.decodeIfPresent(String.self, forKey: .pendingHash)
+        siteID = try fields.decode(String.self, forKey: .siteID)
+        references = try fields.decode(References.self, forKey: .references)
+        detachedGeneration = try fields.decodeIfPresent(String.self, forKey: .detachedGeneration)
+        backupHash = try fields.decodeIfPresent(String.self, forKey: .backupHash)
+        fullBackup = try fields.decodeIfPresent(PreDeleteBackup.self, forKey: .fullBackup)
+        retainedFile = try fields.decodeIfPresent(BackupFileIdentity.self, forKey: .retainedFile)
+        accountDigest = try fields.decodeIfPresent(String.self, forKey: .accountDigest)
+        accountRetained = try fields.decodeIfPresent(Bool.self, forKey: .accountRetained)
+        mayReviewAgain = try fields.decode(Bool.self, forKey: .mayReviewAgain)
+        registrationNotStarted = try fields.decodeIfPresent(Bool.self, forKey: .registrationNotStarted)
+        guard key != .guardedStep || requiresGuard, key != .pendingStep || pendingName != nil else {
+            throw CreationMismatch()
+        }
+        step = try fields.decode(DeletionStep.self, forKey: key)
+        needsStepMigration = (key == .legacyStep && requiresGuard) || (key == .guardedStep && pendingName != nil)
+    }
+
+    mutating func prepareForReplay(_ layout: Layout, restarting: Bool = false) throws {
+        guard needsStepMigration || (restarting && step != .backup) else { return }
+        if restarting { step = .backup }
+        try LocalWebCore.encode(self, to: file(layout))
+        needsStepMigration = false
+    }
+
     func validatedSite(in settings: Settings) throws -> Site {
         let site = try JSONDecoder().decode(Site.self, from: registration)
         try site.validate(in: settings)
-        guard (legacyStep == nil) != (guardedStep == nil),
-              guardedStep == nil || requiresGuard,
-              settings.sharedRoot.path == sharedRoot.path, siteID == site.id, index >= 0,
+        guard settings.sharedRoot.path == sharedRoot.path, siteID == site.id, index >= 0,
               references == References(site: siteID, suffix: suffix, pendingName: pendingName),
               site.path == path, database == nil || database == site.database, account == database,
               site.creationId == creationId || (site.creationId == nil && step == .backup && registration == originalRegistration),
@@ -229,7 +275,9 @@ extension LocalStack {
     func deletionFiles() throws -> RecoveryFiles<DeletionRecord> {
         let settings = try settings()
         return try recoveryFiles(prefix: ".deletion-") { file in
-            let record = try decode(DeletionRecord.self, from: file)
+            let data = try Data(contentsOf: file)
+            try requireUniqueJSONKeys(data, topLevelOnly: true)
+            let record = try JSONDecoder().decode(DeletionRecord.self, from: data)
             guard record.file(layout).lastPathComponent == file.lastPathComponent else {
                 throw LocalWebError(StoredMessage("deletionRecovery.deletion-record-name-does-not-match"))
             }
@@ -454,10 +502,7 @@ extension LocalStack {
         let settings = try settings()
         var site = try record.validatedSite(in: settings)
         // Upgrade a legacy journal before replay can change any resource.
-        if record.needsGuardedStep {
-            record.step = saved.step
-            try encode(record, to: record.file(layout))
-        }
+        try record.prepareForReplay(layout)
         try requireDeletionServicesReady(site)
         let db = Database(settings: settings, layout: layout)
         let id = site.id
@@ -876,7 +921,13 @@ extension LocalStack {
                         undo.append {
                             guard try !replacement() else { return }
                             var latest = try publicationState()
-                            if old.sites.contains(id) { latest.sites.insert(id) }
+                            if old.sites.contains(id) {
+                                latest.sites.insert(id)
+                                if let saved = old.registrations?[id] {
+                                    if latest.registrations == nil { latest.registrations = [:] }
+                                    latest.registrations?[id] = saved
+                                }
+                            }
                             if latest.recordedError(for: id) == nil { latest.setError(old.recordedError(for: id), for: id, kind: old.errorKinds?[id]) }
                             try encode(latest, to: publicationFile)
                         }

@@ -6,7 +6,7 @@ import XCTest
 final class LocalizationTests: XCTestCase {
     func testStartBlockerKeysInBothLanguagesHaveNoArguments() throws {
         let cases: [StartBlocker] = [
-            .busy, .interruptedResolution, .interruptedFullRestore, .interruptedRestore,
+            .busy, .socketPathTooLong, .interruptedResolution, .interruptedFullRestore, .interruptedRestore,
             .interruptedDeletion, .registrationChanged, .unreadableState, .missingLocalID,
             .missingSharedID, .legacyRegistration, .sameCreation, .unverifiedIdentity,
             .unknownOrigin, .databaseMismatch, .invalidConnection, .sharedDatabase,

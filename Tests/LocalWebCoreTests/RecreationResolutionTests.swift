@@ -693,6 +693,120 @@ final class RecreationResolutionTests: XCTestCase {
         }
     }
 
+    private func interruptWithOwnerGrant(_ f: Fixture, dropped: Bool) throws -> UnresolvedResolution {
+        let before = try f.stack.withBackupDatabase(f.old, settings: f.settings) { database in
+            let db = try XCTUnwrap(database)
+            XCTAssertTrue(try db.databaseAdminQuery("GRANT SELECT ON lw_demo.marker TO 'lw_demo'@'localhost';").ok)
+            return try XCTUnwrap(db.deletionAccountSQL("lw_demo"))
+        }
+        var stack = f.stack
+        stack.resolutionCheckpoint = { phase, edge in
+            if !dropped, phase == .detaching, edge == .after { throw ResolutionInterruption() }
+        }
+        stack.deletionCheckpoint = { if dropped, $0 == "after-database" { throw DeletionInterruption() } }
+        let error = try failure { try stack.resolveRecreation(review: f.review(), choice: .archiveAndUseNew) }
+        XCTAssertEqual(error.kind, .interrupted)
+        let status = try f.status()
+        XCTAssertEqual(status.record.phase, .detaching)
+        XCTAssertEqual(status.record.oldDBPresent, !dropped)
+        let data = try Data(contentsOf: status.record.file(f.layout))
+        let digest = SiteBackupArchive.digest(Data(before.utf8))
+        let fields = try configurationObject(data)
+        XCTAssertTrue(fields["accountDigest"] as? String == digest)
+        let password = try XCTUnwrap(decode(Accounts.self, from: f.layout.account).sites["demo"])
+        for value in ["CREATE USER", "GRANT ", password, try DatabaseAdminAccount.hash(password)] {
+            XCTAssertNil(data.range(of: Data(value.utf8)))
+        }
+        try f.stack.withStoppedDatabase(f.settings) { db in
+            XCTAssertEqual(try db.contains(f.old), !dropped)
+            let current = try XCTUnwrap(db.deletionAccountSQL("lw_demo"))
+            XCTAssertEqual(current.components(separatedBy: ";\n").count, before.components(separatedBy: ";\n").count)
+            XCTAssertTrue(SiteBackupArchive.digest(Data(current.utf8)) == digest)
+        }
+        return status
+    }
+
+    func testInterruptedOwnerGrantResumesAtBothBoundaries() throws {
+        for dropped in [false, true] {
+            try withFixture { f in
+                let status = try interruptWithOwnerGrant(f, dropped: dropped)
+                let sql = try XCTUnwrap(status.archiveSQL)
+                let digest = try fileDigest(sql).sha256
+                XCTAssertEqual(status.nextAction, dropped ? .restoreAndStart : .closeRecord)
+                do {
+                    let result = try f.fresh.continueResolution(status, action: status.nextAction)
+                    XCTAssertEqual(result.started, dropped)
+                } catch {
+                    let count = try f.stack.withStoppedDatabase(f.settings) {
+                        try $0.deletionAccountSQL("lw_demo")?.components(separatedBy: ";\n").count
+                    }
+                    XCTFail("Resume refused, dropped=\(dropped), definition lines=\(count ?? 0), kind=\((error as? ResolutionFailure)?.kind.rawValue ?? "unknown")")
+                    return
+                }
+                XCTAssertEqual(try fileDigest(sql).sha256, digest)
+                XCTAssertTrue(try f.fresh.unresolvedResolutions().isEmpty)
+                if dropped { try f.verifyStarted() }
+                else {
+                    XCTAssertFalse(try f.stack.publicationState().sites.contains("demo"))
+                    try f.verifyOld()
+                }
+            }
+        }
+    }
+
+    func testInterruptedOwnerGrantRejectsChangesAndLegacyEvidence() throws {
+        for change in ["grant", "legacy", "authentication", "shared"] {
+            try withFixture { f in
+                let dropped = change == "authentication"
+                let status = try interruptWithOwnerGrant(f, dropped: dropped)
+                let file = status.record.file(f.layout)
+                let sql = try XCTUnwrap(status.archiveSQL)
+                let before = try inventory([f.store.stateFile, siteConfig("demo", layout: f.layout), sql])
+                if change == "legacy" {
+                    var fields = try configurationObject(Data(contentsOf: file))
+                    fields["accountDigest"] = "invalid"
+                    try writePrivateFile(JSONSerialization.data(withJSONObject: fields), to: file)
+                    XCTAssertThrowsError(try ResolutionJournal.read(file, layout: f.layout))
+                    fields["accountDigest"] = nil
+                    try writePrivateFile(JSONSerialization.data(withJSONObject: fields), to: file)
+                } else {
+                    try f.stack.withStoppedDatabase(f.settings) { db in
+                        let statement: String
+                        switch change {
+                        case "grant": statement = "REVOKE SELECT ON lw_demo.marker FROM 'lw_demo'@'localhost';"
+                        case "shared": statement = "GRANT SELECT ON lw_demo.marker TO 'lw_peer'@'localhost';"
+                        default: statement = "ALTER USER 'lw_demo'@'localhost' IDENTIFIED BY '\(randomSecret())';"
+                        }
+                        XCTAssertTrue(try db.databaseAdminQuery(statement).ok)
+                    }
+                }
+                let current = try f.status()
+                XCTAssertThrowsError(try f.fresh.continueResolution(current, action: current.nextAction), change)
+                XCTAssertEqual(try f.status().record.phase, .detaching)
+                if change == "legacy" { XCTAssertNil(try configurationObject(Data(contentsOf: file))["accountDigest"]) }
+                XCTAssertEqual(try inventory([f.store.stateFile, siteConfig("demo", layout: f.layout), sql]), before)
+                try f.stack.withStoppedDatabase(f.settings) { db in
+                    XCTAssertTrue(try db.accountExists("lw_demo"))
+                    XCTAssertEqual(try db.contains(f.old), !dropped)
+                }
+            }
+        }
+    }
+
+    func testLegacyDetachAllowsOnlyOriginalStandardAccount() throws {
+        try withFixture { f in
+            var stack = f.stack
+            stack.deletionCheckpoint = { if $0 == "after-database" { throw DeletionInterruption() } }
+            _ = try failure { try stack.resolveRecreation(review: f.review(), choice: .archiveAndUseNew) }
+            let file = try f.status().record.file(f.layout)
+            var fields = try configurationObject(Data(contentsOf: file))
+            fields["accountDigest"] = nil
+            try writePrivateFile(JSONSerialization.data(withJSONObject: fields), to: file)
+            _ = try f.fresh.continueResolution(f.status(), action: .restoreAndStart)
+            try f.verifyStarted()
+        }
+    }
+
     func testDetachRefusesChangedAccountAndKeepsLocalState() throws {
         try withFixture { f in
             var stack = f.stack

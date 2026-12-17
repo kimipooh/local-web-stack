@@ -182,7 +182,8 @@ struct Database {
 
     private func checkedClient(_ executable: URL, _ arguments: [String], input: String = "",
                                environment: [String: String], timeout: Double, password: String? = nil,
-                               inputFile: URL? = nil, outputFile: URL? = nil, cancelled: () -> Bool = { false }) throws -> CommandResult {
+                               inputFile: URL? = nil, outputFile: URL? = nil, beforeInput: (() throws -> Void)? = nil,
+                               cancelled: () -> Bool = { false }) throws -> CommandResult {
         var arguments = arguments
         let parent = optionsDirectory
         let defaults = parent.appending(path: ".connection-options-" + UUID().uuidString + ".cnf")
@@ -194,15 +195,34 @@ struct Database {
         }
         defer { if password != nil { try? removeIfPresent(defaults) } }
         try verifiedDatadir()
+        if let beforeInput {
+            // Keep the bounded DROP/CREATE batch out of stdin until the client has
+            // launched and the journal is durable. On failure send only EOF.
+            let pipe = Pipe()
+            let writer = pipe.fileHandleForWriting
+            guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw POSIXError(.EIO) }
+            let batch = Data(input.utf8)
+            var sendError: Error?
+            let result = command(executable, arguments, environment: environment, timeout: timeout, inputPipe: pipe,
+                                 onLaunch: {
+                defer { try? writer.close() }
+                do {
+                    try beforeInput()
+                    try writer.write(contentsOf: batch)
+                } catch { sendError = error }
+            })
+            if let sendError { throw sendError }
+            return result
+        }
         return command(executable, arguments, input: input, environment: environment, timeout: timeout,
                        inputFile: inputFile, outputFile: outputFile, cancelled: cancelled)
     }
 
     private func connect(as name: String, password: String? = nil, sql: String, timeout: Double = 0.9,
-                         raw: Bool = false, socket: URL? = nil) throws -> CommandResult {
+                         raw: Bool = false, socket: URL? = nil, beforeInput: (() throws -> Void)? = nil) throws -> CommandResult {
         return try checkedClient(settings.client, clientArguments(user: name, socket: socket) +
             ["--connect-timeout=1", "--batch", "--skip-column-names"] + (raw ? ["--raw"] : []),
-            input: sql, environment: environment, timeout: timeout, password: password)
+            input: sql, environment: environment, timeout: timeout, password: password, beforeInput: beforeInput)
     }
 
     func databaseAdminQuery(_ sql: String, socket: URL? = nil) throws -> CommandResult {
@@ -767,7 +787,8 @@ struct Database {
         try writePrivateFile(Data(content.utf8), to: siteConfig(site.id, layout: layout), exclusive: true)
     }
 
-    func replace(_ site: Site, sql: URL, collation: String?, mysql80Defaults: Bool = false) throws {
+    func replace(_ site: Site, sql: URL, collation: String?, mysql80Defaults: Bool = false,
+                 beforeDrop: (() throws -> Void)? = nil) throws {
         let accounts = try decode(Accounts.self, from: layout.account)
         guard let schema = site.database, let password = accounts.sites[site.id] else {
             throw LocalWebError(StoredMessage("database.site-account-restore-missing"))
@@ -775,7 +796,7 @@ struct Database {
         let clause = collation.map { " COLLATE \($0)" } ?? ""
         let setup = try connect(as: "lw_admin", password: accounts.admin,
                             sql: "DROP DATABASE IF EXISTS `\(schema)`; CREATE DATABASE `\(schema)`\(clause);",
-                            timeout: 30)
+                            timeout: 30, beforeInput: beforeDrop)
         guard setup.ok else { throw LocalWebError(StoredMessage("database.cannot-create-database-restore")) }
         try loadSQL(schema: schema, password: password, sql: sql, mysql80Defaults: mysql80Defaults)
     }

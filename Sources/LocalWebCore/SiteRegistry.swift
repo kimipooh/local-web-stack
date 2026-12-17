@@ -33,10 +33,23 @@ struct SiteRegistry {
         try self.init(settings, snapshot: Data(contentsOf: settings.sites), allowSharedDatabase: allowSharedDatabase)
     }
 
+    // Read-only view for readmission. A symlink at one site must not prevent
+    // checking the others. Keep normal registration and mutation reads strict.
+    static func forPublication(_ settings: Settings, allowSharedDatabase: Bool = false) throws -> SiteRegistry {
+        let data = try Data(contentsOf: settings.sites)
+        try requireUniqueJSONKeys(data)
+        return try SiteRegistry(settings, snapshot: data, allowSharedDatabase: allowSharedDatabase, omittingUnsafeRoots: true)
+    }
+
     init(_ settings: Settings, snapshot: Data, allowSharedDatabase: Bool = false) throws {
+        try self.init(settings, snapshot: snapshot, allowSharedDatabase: allowSharedDatabase, omittingUnsafeRoots: false)
+    }
+
+    private init(_ settings: Settings, snapshot: Data, allowSharedDatabase: Bool, omittingUnsafeRoots: Bool) throws {
         self.snapshot = snapshot
         htdocs = settings.htdocs
-        let decoded = try Self.classify(snapshot, in: settings, allowSharedDatabase: allowSharedDatabase)
+        let decoded = try Self.classify(snapshot, in: settings, allowSharedDatabase: allowSharedDatabase,
+                                        omittingUnsafeRoots: omittingUnsafeRoots)
         sites = decoded.sites
         rows = decoded.rows
         supportedRows = decoded.supportedRows
@@ -63,7 +76,7 @@ struct SiteRegistry {
         matches(id, #"^[a-z][a-z0-9_-]{0,31}\z"#) ? id : "#\(index + 1)"
     }
 
-    private static func classify(_ data: Data, in settings: Settings, allowSharedDatabase: Bool) throws
+    private static func classify(_ data: Data, in settings: Settings, allowSharedDatabase: Bool, omittingUnsafeRoots: Bool = false) throws
         -> (sites: [Site], rows: [Data], supportedRows: [Int], unsupportedRows: [String: (kind: String, index: Int)]) {
         let decoder = JSONDecoder()
         let headers = try decoder.decode([RowHeader].self, from: data)
@@ -92,8 +105,13 @@ struct SiteRegistry {
                 unsupportedRows[header.id] = (header.kind, index)
             }
         }
-        _ = try checkedSites(sites, in: settings, allowSharedDatabase: allowSharedDatabase)
-        return (sites, rows, supportedRows, unsupportedRows)
+        let valid = try checkedSites(sites, in: settings, allowSharedDatabase: allowSharedDatabase,
+                                     omittingUnsafeRoots: omittingUnsafeRoots)
+        if valid.count != sites.count {
+            let ids = Set(valid.map(\.id))
+            supportedRows = supportedRows.filter { ids.contains(headers[$0].id) }
+        }
+        return (valid, rows, supportedRows, unsupportedRows)
     }
 
     // JSONDecoder validates the array. Preserve the original objects so writes

@@ -79,7 +79,7 @@ Click **Choose Data Folder…** in the dashboard, or choose **Local Web Stack �
 
 For one Mac, choose a local folder outside synced storage. The dashboard lists the sites registered in the selected folder. For shared folders and switching Macs, see [Data sharing and sync](data-and-sync.md).
 
-Each Mac’s **Local Environment Folder** (local root) contains the live database, logs, sockets, runtime settings, and backups. Its default location is `~/Documents/LocalWeb`. Keep it outside synced storage.
+Each Mac’s **Local Environment Folder** (local root) contains the live database, logs, sockets, runtime settings, and backups. Its default location is `~/Documents/LocalWeb`. Keep it outside synced storage. If the app says the Unix socket path is too long, choose a local environment folder with a shorter path and try again.
 
 ![Settings showing data and local environment folders](../screenshots/settings-en.png)
 

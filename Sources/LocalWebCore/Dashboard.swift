@@ -61,6 +61,7 @@ public struct DatabaseSaveReport: Sendable {
 // Observations only. The locked start and archive checks remain authoritative.
 package enum StartBlocker: Hashable, Sendable, Error {
     case busy
+    case socketPathTooLong
     case interruptedResolution
     case interruptedFullRestore
     case interruptedRestore
@@ -106,6 +107,7 @@ package enum StartBlocker: Hashable, Sendable, Error {
     var key: String {
         switch self {
         case .busy: "startBlocker.busy"
+        case .socketPathTooLong: "startBlocker.socketPathTooLong"
         case .interruptedResolution: "startBlocker.interruptedResolution"
         case .interruptedFullRestore: "startBlocker.interruptedFullRestore"
         case .interruptedRestore: "startBlocker.interruptedRestore"

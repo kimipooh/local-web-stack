@@ -129,7 +129,7 @@
 "health.health-check-timed-out" = "The health check timed out";
 "health.port-use" = "Port in use: %1$@%2$@";
 "health.socket-use-or-unavailable" = "Socket in use or unavailable: %1$@";
-"health.unix-socket-path-too-long" = "Unix socket path is too long: %1$@";
+"health.unix-socket-path-too-long" = "The Unix socket path is too long. Choose a local environment folder with a shorter path, then try again. (%1$@)";
 "localAdoption.plan-missing-used-or-replaced-reopen-plan" = "The plan is missing, used, or replaced. Reopen the plan";
 "localAdoption.verify-that-this-local-database-does-not" = "Verify that this local database does not predate the deletion and recreation of a site with the same name on another Mac.";
 "localArchive.archive-plan-changed-reopen-plan" = "The archive plan changed. Reopen the plan";
@@ -662,6 +662,7 @@
 "dbAdmin.identity" = "The MariaDB process, socket or data directory could not be verified.";
 "dbAdmin.starting" = "MariaDB is starting. Check again when it is ready.";
 "dbAdmin.start-site-first" = "Start a site once to enable standalone database startup.";
+"dbAdmin.snapshot-unverified" = "The lease and service state of the temporary database for full backups (dbsave) could not be verified.";
 "dbAdmin.maintenance" = "Database maintenance is in progress.";
 "dbAdmin.hold" = "DB administration hold";
 "dbAdmin.site" = "Site services";
@@ -692,7 +693,10 @@
 "siteBackup.maintenance" = "Cannot establish maintenance for %1$@. Check publication, database administration and outstanding operations.";
 "siteBackup.shared-pool" = "PHP %1$@ also serves another site. Stop the target site before retrying.";
 "siteBackup.unsupported" = "Unsupported site kind or configuration for %1$@. Use its dedicated backup workflow.";
-"siteBackup.peer" = "Cannot republish site %1$@. %2$@";
+"siteBackup.peer" = "Cannot republish site %1$@. %2$@ Check the site folder and sync status, then start the site again.";
+"siteBackup.folder-changed" = "The site folder or file was replaced, is missing, or is a symbolic link.";
+"siteBackup.saved-before-admission" = "Backup %1$@ was saved. Site publication did not complete.";
+"stack.publication-stopped" = "Apache was stopped because the verified sites could not be published. Check the settings and start the sites again.";
 "siteBackup.finish-checked" = "The restore result for %1$@ was verified. Use the same vault and run site-backup restore --site %1$@ --resume --confirm-shared-files to finish without replacing files or the database.";
 "siteBackup.journal" = "Full restore interrupted for %1$@. With the same vault, run site-backup restore --site %1$@ --resume --confirm-shared-files or site-backup restore --site %1$@ --rollback --confirm-shared-files.";
 "siteBackup.identity" = "Registration, creation ID or configuration differs for %1$@. Consider importing as a new site.";
@@ -757,6 +761,13 @@
 "siteRegistry.legacy-redmine-id" = "The ID %1$@ is reserved by a registration from an earlier version. Choose another site ID.";
 "siteRegistry.unsupported-id" = "The ID %1$@ is reserved by an unsupported site registration.";
 "siteBackup.generation-missing" = "No backup with this generation ID was found. Check the ID and the vault.";
+"siteBackup.checked-restore" = "The site was restored and verified.";
+"siteBackup.checked-rollback" = "The site was rolled back and verified.";
+"siteBackup.checked-missing" = "%1$@ The archive for generation %2$@ is missing. Reconnect the original vault, wait for sync, and resume. Keep the site and the recovery journal.";
+"siteBackup.checked-unverified" = "%1$@ Backup generation %2$@ could not be verified. Check access to the original vault and wait for sync before resuming. Keep the site and the recovery journal.";
+"siteBackup.checked-damaged" = "%1$@ Backup generation %2$@ is now damaged. Keep the site. The recovery journal will remain until you recover an intact copy of this generation and resume. Make a new full backup as soon as recovery is complete.";
+"siteBackup.other-unverified" = "Generation %1$@ was not needed to finish recovery. It is missing or its verification is out of date. Check the vault and sync, then verify this generation before using it.";
+"siteBackup.freeze-unavailable" = "Freeze representative %1$@. %2$@";
 "siteBackup.legacy-generation" = "This version does not support this backup format.";
 "siteBackup.legacy-generation-label" = "Unsupported format";
 "dbAdmin.legacy-web" = "First close phpMyAdmin in the earlier version of Local Web Stack.";
@@ -790,6 +801,7 @@
 "backupFailure.candidateParent" = "Cannot open a parent folder needed to suggest a site. Check its type and access permissions.";
 "backupFailure.candidateLimit" = "No available suggestion was found. Choose a different site ID and destination.";
 "backupFailure.freezeChanged" = "The generation representing the freeze changed. Review the updated list and choose Unfreeze again.";
+"backupFailure.freezeUnavailable" = "The generation representing the freeze could not be verified. Protection remains in place. Connect the original vault and wait for sync. If you deleted that generation manually, verify the remaining generations and export them elsewhere. Do not delete freeze files or recovery records by hand.";
 "backupConflict.invalidID" = "Start the site ID with a lowercase letter. Use up to 32 lowercase letters, digits, hyphens or underscores.";
 "backupConflict.reservedID" = "This site ID is registered or reserved by earlier data.";
 "backupConflict.invalidPath" = "Enter a valid relative path under htdocs.";
@@ -820,6 +832,8 @@
 "backupNotice.rewrite" = "Update WordPress rewrite paths in the copy’s .htaccess.";
 "backupNotice.subdomains" = "Child sites using subdomains will not be served.";
 
+"startBlocker.socketPathTooLong.label" = "Socket path too long";
+"startBlocker.socketPathTooLong.guidance" = "The Unix socket path is too long. Choose a local environment folder with a shorter path, then try again.";
 "startBlocker.busy.label" = "Operation in progress";
 "startBlocker.busy.guidance" = "Wait for the other operation to finish, then check again.";
 "startBlocker.interruptedResolution.label" = "Transfer interrupted";
@@ -831,7 +845,7 @@
 "startBlocker.interruptedDeletion.label" = "Deletion interrupted";
 "startBlocker.interruptedDeletion.guidance" = "Review the deletion record and resolve the interrupted deletion first.";
 "startBlocker.registrationChanged.label" = "Check registration";
-"startBlocker.registrationChanged.guidance" = "The shared registration is missing or has changed. Check sync and the registration details.";
+"startBlocker.registrationChanged.guidance" = "The shared site registration is missing or has changed. Check the creation ID, path, database name and sync status.";
 "startBlocker.unrecognizedRegistration.label" = "Unrecognized registration";
 "startBlocker.unrecognizedRegistration.guidance" = "The database or folder for site “%1$@” cannot be verified. Open it in the version that created the registration. Check its settings or remove the registration there if no longer needed.";
 "startBlocker.sharedFolder.label" = "Overlapping folders";

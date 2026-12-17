@@ -95,6 +95,343 @@ final class CreationHandoffTests: XCTestCase {
         }
     }
 
+    private func assertPublished(_ ids: Set<String>, stack: LocalStack, settings: Settings,
+                                 paths: [String], line: UInt = #line) throws {
+        XCTAssertNotNil(owned(readRecord("apache", stack.layout)), line: line)
+        XCTAssertEqual(try stack.publicationState().sites, ids, line: line)
+        let config = try String(contentsOf: stack.layout.apache, encoding: .utf8)
+        for path in paths {
+            XCTAssertEqual(config.contains(settings.htdocs.appending(path: path).path), ids.contains(path), path, line: line)
+        }
+    }
+
+    func testMaintenanceRejectsReplacedFolderEvenAfterFailure() throws {
+        try withServiceFixture { stack, settings, php in
+            let demo = try makeSaveSite(stack, settings: settings, php: php).site
+            try stack.createSite(id: "plain", kind: .staticSite)
+            try stack.start()
+            let folder = settings.htdocs.appending(path: "demo")
+            XCTAssertThrowsError(try stack.withBackupMaintenance(demo, settings: settings, begin: {
+                try fs.moveItem(at: folder, to: settings.sharedRoot.appending(path: "old"))
+                try directory(folder)
+            }) { throw POSIXError(.EIO) }) {
+                XCTAssertTrue($0.localizedDescription.contains("demo"))
+            }
+            try assertPublished(["plain"], stack: stack, settings: settings, paths: ["demo", "plain"])
+        }
+    }
+
+    func testMaintenanceExcludesChangedPeerAndRejectedTarget() throws {
+        try withServiceFixture { stack, settings, _ in
+            for id in ["demo", "peer", "plain"] { try stack.createSite(id: id, kind: .staticSite) }
+            try stack.start()
+            let target = try stack.reviewBackupSite("demo").site
+            let run = BackupRun(.init(progress: { event in
+                guard event.phase == .admission else { return }
+                do {
+                    var sites = try SiteRegistry(settings).sites
+                    let index = try XCTUnwrap(sites.firstIndex { $0.id == "peer" })
+                    sites[index].creationId = UUID()
+                    try encode(sites, to: settings.sites)
+                    try save("php_flag display_errors on", to: settings.htdocs.appending(path: "demo/.htaccess"))
+                } catch { XCTFail(error.localizedDescription) }
+            }))
+            XCTAssertThrowsError(try stack.withBackupMaintenance(target, settings: settings, run: run, begin: {}) {}) {
+                XCTAssertTrue(run.failure($0).safeDetail.contains("peer"))
+            }
+            try assertPublished(["plain"], stack: stack, settings: settings, paths: ["demo", "peer", "plain"])
+            XCTAssertEqual(try stack.dashboard()?.sites.filter(\.published).map(\.id), ["plain"])
+        }
+    }
+
+    func testMaintenanceRejectsSymlinkMissingAndMovedRegistration() throws {
+        try withServiceFixture { stack, settings, _ in
+            let ids = ["demo", "link", "gone", "moved", "plain"]
+            for id in ids { try stack.createSite(id: id, kind: .staticSite) }
+            try stack.start()
+            let target = try stack.reviewBackupSite("demo").site
+            let run = BackupRun(.init(progress: { event in
+                guard event.phase == .admission else { return }
+                do {
+                    var sites = try SiteRegistry(settings).sites
+                    let index = try XCTUnwrap(sites.firstIndex { $0.id == "moved" })
+                    sites[index] = Site(id: "moved", name: "moved", path: "new", kind: .staticSite,
+                                        database: nil, creationId: sites[index].creationId)
+                    try directory(settings.htdocs.appending(path: "new"))
+                    try encode(sites, to: settings.sites)
+                    let link = settings.htdocs.appending(path: "link")
+                    let old = settings.sharedRoot.appending(path: "original")
+                    try fs.moveItem(at: link, to: old)
+                    try fs.createSymbolicLink(at: link, withDestinationURL: old)
+                    try fs.moveItem(at: settings.htdocs.appending(path: "gone"), to: settings.sharedRoot.appending(path: "gone"))
+                } catch { XCTFail(error.localizedDescription) }
+            }))
+            XCTAssertThrowsError(try stack.withBackupMaintenance(target, settings: settings, run: run, begin: {}) {}) {
+                let detail = run.failure($0).safeDetail
+                for id in ["link", "gone", "moved"] { XCTAssertTrue(detail.contains(id), detail) }
+            }
+            try assertPublished(["demo", "plain"], stack: stack, settings: settings, paths: ids + ["new"])
+            let dashboard = try XCTUnwrap(stack.dashboard())
+            XCTAssertEqual(Set(dashboard.sites.filter(\.published).map(\.id)), ["demo", "plain"])
+            XCTAssertFalse(dashboard.recoveryProblems.isEmpty)
+            XCTAssertThrowsError(try SiteRegistry(settings))
+        }
+    }
+
+    func testMaintenanceKeepsVerifiedBackupWhenFolderChangesAtAdmission() throws {
+        try withServiceFixture { stack, settings, _ in
+            for id in ["demo", "plain"] { try stack.createSite(id: id, kind: .staticSite) }
+            _ = try stack.performBackup(.createVault)
+            let target = try stack.reviewBackupSite("demo")
+            // A sandbox can prohibit /bin/ps. In that environment also prove
+            // capture is refused while serving, then exercise the same admission
+            // failure with an actual receipt from a quiescent capture.
+            let census = command(URL(fileURLWithPath: "/bin/ps"), ["-p", String(getpid())]).ok
+            if census { try stack.start() }
+            guard case .captured(let first, _, _) = try stack.performBackup(.create(target)) else { return XCTFail() }
+            if !census {
+                try stack.start()
+                XCTAssertThrowsError(try stack.performBackup(.create(target))) {
+                    XCTAssertEqual(($0 as? BackupFailure)?.kind, .maintenance)
+                    XCTAssertNil(($0 as? BackupFailure)?.committed.captured)
+                }
+            }
+            try assertPublished(["demo", "plain"], stack: stack, settings: settings, paths: ["demo", "plain"])
+            let context = BackupContext(progress: { event in
+                guard event.phase == .admission else { return }
+                do {
+                    try fs.moveItem(at: target.location, to: settings.sharedRoot.appending(path: "original"))
+                    try directory(target.location)
+                } catch { XCTFail(error.localizedDescription) }
+            })
+            var failure: BackupFailure?
+            if census {
+                XCTAssertThrowsError(try stack.performBackup(.create(target), context: context)) { failure = $0 as? BackupFailure }
+            } else {
+                _ = try stack.stop()
+                let run = BackupRun(context)
+                let vault = try BackupVault(stack: stack, settings: settings, location: nil, allowShared: false, mode: .openExisting)
+                _ = try stack.captureBackup(target.site, settings: settings, vault: vault, db: nil, purpose: "manual",
+                                            run: run, capture: target)
+                try stack.start()
+                XCTAssertThrowsError(try stack.withBackupMaintenance(target.site, settings: settings, run: run, begin: {}) {}) {
+                    failure = run.failure($0)
+                }
+            }
+            XCTAssertEqual(failure?.cleanup.admission, .failed)
+            XCTAssertTrue(failure?.safeDetail.contains("demo") == true)
+            let saved = try XCTUnwrap(failure?.committed.captured)
+            XCTAssertNotEqual(saved.generation, first.generation)
+            for receipt in [first, saved] { _ = try stack.siteBackup(action: "verify", generation: receipt.generation) }
+            try assertPublished(["plain"], stack: stack, settings: settings, paths: ["demo", "plain"])
+        }
+    }
+
+    func testMaintenanceStopsApacheIfVerifiedSubsetCannotBeApplied() throws {
+        try withServiceFixture { stack, settings, _ in
+            for id in ["demo", "peer", "plain"] { try stack.createSite(id: id, kind: .staticSite) }
+            try stack.start()
+            let target = try stack.reviewBackupSite("demo").site
+            let run = BackupRun(.init(progress: { event in
+                guard event.phase == .admission else { return }
+                do {
+                    try fs.moveItem(at: settings.htdocs.appending(path: "peer"), to: settings.sharedRoot.appending(path: "old"))
+                    try save("InvalidDirective", to: stack.layout.config.appending(path: "shared-apache.conf"))
+                } catch { XCTFail(error.localizedDescription) }
+            }))
+            XCTAssertThrowsError(try stack.withBackupMaintenance(target, settings: settings, run: run, begin: {}) {}) {
+                XCTAssertTrue(run.failure($0).safeDetail.contains("peer"))
+            }
+            XCTAssertNil(owned(readRecord("apache", stack.layout)))
+            XCTAssertTrue(try stack.publicationState().sites.isEmpty)
+            XCTAssertTrue(entryIsMissing(stack.layout.apache))
+            XCTAssertTrue(try stack.dashboard()?.sites.allSatisfy { !$0.published } == true)
+        }
+    }
+
+    func testPublishedCommitFailureDoesNotRollbackToExcludedPeer() throws {
+        try withServiceFixture { stack, settings, _ in
+            for id in ["demo", "plain"] { try stack.createSite(id: id, kind: .staticSite) }
+            try stack.start()
+            var sites = try SiteRegistry(settings).sites
+            let index = try XCTUnwrap(sites.firstIndex { $0.id == "demo" })
+            sites[index] = Site(id: "demo", name: "demo", path: "new", kind: .staticSite, database: nil,
+                                creationId: sites[index].creationId)
+            try directory(settings.htdocs.appending(path: "new"))
+            try encode(sites, to: settings.sites)
+            var started: [String] = []
+            var reachedCommit = false
+            XCTAssertThrowsError(try stack.applyPublication(stack.publicationState(), sites: sites, settings: settings,
+                                                           available: [:], started: &started, beforeCommit: {
+                reachedCommit = true
+                throw POSIXError(.EIO)
+            }))
+            XCTAssertTrue(reachedCommit)
+            try assertPublished(["plain"], stack: stack, settings: settings, paths: ["demo", "new", "plain"])
+        }
+    }
+
+    #if DEBUG
+    func testRejectedHtaccessStartCannotRestorePreviousConfigOnCommitFailure() throws {
+        try withServiceFixture { original, settings, _ in
+            for id in ["demo", "plain"] { try original.createSite(id: id, kind: .staticSite) }
+            try original.start()
+            let child = settings.htdocs.appending(path: "demo/child")
+            try directory(child)
+            try save("php_flag display_errors on", to: child.appending(path: ".htaccess"))
+            var stack = original
+            stack.publicationCommitCheck = {
+                let config = try String(contentsOf: original.layout.apache, encoding: .utf8)
+                XCTAssertFalse(config.contains(settings.htdocs.appending(path: "demo").path))
+                throw POSIXError(.EIO)
+            }
+            XCTAssertThrowsError(try stack.start(site: "demo"))
+            try assertPublished(["plain"], stack: stack, settings: settings, paths: ["demo", "plain"])
+            XCTAssertNotNil(try stack.publicationState().htaccessProblems?["demo"])
+        }
+    }
+    #endif
+
+    func testRejectedStartStopsApacheOnRegistryReloadFailure() throws {
+        try withServiceFixture { stack, settings, _ in
+            for id in ["demo", "plain"] { try stack.createSite(id: id, kind: .staticSite) }
+            try stack.start()
+            var active = try stack.publicationState()
+            let sites = try SiteRegistry(settings).sites
+            active.sites.remove("demo")
+            let saved = try Data(contentsOf: settings.sites)
+            defer { try? saved.write(to: settings.sites, options: .atomic) }
+            try save("[", to: settings.sites)
+            var started = [String]()
+            XCTAssertThrowsError(try stack.applyPublication(active, sites: sites, settings: settings, available: [:],
+                                                           started: &started, rejectedStart: true))
+            XCTAssertNil(owned(readRecord("apache", stack.layout)))
+            XCTAssertTrue(try stack.publicationState().sites.isEmpty)
+            XCTAssertTrue(entryIsMissing(stack.layout.apache))
+        }
+    }
+
+    #if DEBUG
+    func testMaintenanceSingleFileRestorePreservesSyncedReplacement() throws {
+        for afterCheck in [false, true] {
+            try withServiceFixture { original, settings, php in
+                var stack = original
+                let file = settings.htdocs.appending(path: "demo.php")
+                try save("original", to: file)
+                try stack.addSite(id: "demo", path: "demo.php", kind: .php, php: php, database: false)
+                _ = try stack.performBackup(.createVault)
+                guard case .captured(let saved, _, _) = try stack.performBackup(.create(stack.reviewBackupSite("demo")))
+                else { return XCTFail() }
+                try save("later", to: file)
+                try stack.start()
+                let request = BackupRequest.restore(try stack.reviewBackupSite("demo"), saved, confirmSharedFiles: true)
+                let incoming = settings.sharedRoot.appending(path: "incoming")
+                try save("synced", to: incoming)
+                let identity = try MaintenanceFile(incoming)
+                let context = BackupContext(progress: { event in
+                    if !afterCheck, event.phase == .switchingFiles, event.count == 0, event.totalCount == 1 {
+                        XCTAssertEqual(rename(incoming.path, file.path), 0)
+                    }
+                })
+                stack.backupCheckpoint = { phase in
+                    if afterCheck, phase == "before-single-file-swap" {
+                        XCTAssertEqual(rename(incoming.path, file.path), 0)
+                    }
+                }
+                XCTAssertThrowsError(try stack.performBackup(request, context: context)) {
+                    let failure = $0 as? BackupFailure
+                    XCTAssertEqual(failure?.kind, .identityChanged)
+                    XCTAssertEqual(failure?.cleanup.admission, .failed)
+                    XCTAssertNotNil(failure?.cleanup.retained)
+                }
+                XCTAssertFalse(try stack.publicationState().sites.contains("demo"))
+                XCTAssertFalse(try String(contentsOf: stack.layout.apache, encoding: .utf8).contains(file.path))
+                let record = try stack.backupJournal("demo")
+                guard !entryIsMissing(record) else { return XCTFail("Restore journal removed") }
+                let journal = try decodeUniqueRecord(BackupRestoreJournal.self, from: record)
+                let work = stack.layout.staging.appending(path: "restore-full-" + journal.workID.uuidString)
+                let retained = afterCheck ? work.appending(path: "materialized/site") : file
+                XCTAssertFalse(entryIsMissing(work))
+                XCTAssertEqual(try MaintenanceFile(retained), identity)
+                XCTAssertEqual(try String(contentsOf: retained, encoding: .utf8), "synced")
+                XCTAssertThrowsError(try original.siteBackup(action: "restore", site: "demo",
+                                                            confirmSharedFiles: true, recovery: "rollback"))
+                XCTAssertEqual(try MaintenanceFile(retained), identity)
+            }
+        }
+    }
+    #endif
+
+    func testMaintenanceSingleFileRestoreAcceptsInstalledInode() throws {
+        try withServiceFixture { stack, settings, php in
+            let file = settings.htdocs.appending(path: "demo.php")
+            try save("original", to: file)
+            try stack.addSite(id: "demo", path: "demo.php", kind: .php, php: php, database: false)
+            _ = try stack.performBackup(.createVault)
+            guard case .captured(let saved, _, _) = try stack.performBackup(.create(stack.reviewBackupSite("demo")))
+            else { return XCTFail() }
+            try save("later", to: file)
+            let before = try BackupFileStamp(file)
+            let census = command(URL(fileURLWithPath: "/bin/ps"), ["-p", String(getpid())]).ok
+            if census { try stack.start() }
+            let request = BackupRequest.restore(try stack.reviewBackupSite("demo"), saved, confirmSharedFiles: true)
+            guard case .restored(.restored, _, .completed) = try stack.performBackup(request) else { return XCTFail() }
+            XCTAssertNotEqual(try BackupFileStamp(file).inode, before.inode)
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "original")
+            if !census { try stack.start() }
+            XCTAssertEqual(try stack.publicationState().sites, ["demo"])
+            XCTAssertNotNil(owned(readRecord("apache", stack.layout)))
+        }
+    }
+
+    func testPublishedRegistrationSurvivesSyncButRequiresExplicitStartAfterRecreation() throws {
+        try withServiceFixture { stack, settings, _ in
+            for id in ["demo", "plain", "gone"] { try stack.createSite(id: id, kind: .staticSite) }
+            try stack.start()
+            let folder = settings.htdocs.appending(path: "demo")
+            try fs.moveItem(at: folder, to: settings.sharedRoot.appending(path: "old"))
+            try directory(folder)
+            let reopened = LocalStack(home: stack.home)
+            try reopened.start(site: "plain")
+            try assertPublished(["demo", "plain", "gone"], stack: reopened, settings: settings, paths: ["demo", "plain", "gone"])
+            var sites = try SiteRegistry(settings).sites.filter { $0.id != "gone" }
+            let index = try XCTUnwrap(sites.firstIndex { $0.id == "demo" })
+            sites[index].creationId = UUID()
+            try encode(sites, to: settings.sites)
+            XCTAssertThrowsError(try reopened.start(site: "plain")) {
+                XCTAssertTrue($0.localizedDescription.contains("demo"))
+                XCTAssertTrue($0.localizedDescription.contains("gone"))
+            }
+            try assertPublished(["plain"], stack: reopened, settings: settings, paths: ["demo", "plain", "gone"])
+            try reopened.start(site: "demo")
+            try assertPublished(["demo", "plain"], stack: reopened, settings: settings, paths: ["demo", "plain"])
+        }
+    }
+
+    func testPublishedLegacyAdoptionAndBackupRejectsRecreatedPeer() throws {
+        try withServiceFixture { stack, settings, _ in
+            for id in ["demo", "plain"] { try stack.createSite(id: id, kind: .staticSite) }
+            try stack.start()
+            try save(#"{"sites":["demo","plain"],"errors":{}}"#, to: stack.publicationFile)
+            try stack.start(site: "plain")
+            try assertPublished(["demo", "plain"], stack: stack, settings: settings, paths: ["demo", "plain"])
+            struct Legacy: Decodable { let sites: Set<String>; let errors: [String: String] }
+            XCTAssertEqual(try decode(Legacy.self, from: stack.publicationFile).sites, ["demo", "plain"])
+            var sites = try SiteRegistry(settings).sites
+            let index = try XCTUnwrap(sites.firstIndex { $0.id == "demo" })
+            let file = try String(contentsOf: stack.publicationFile, encoding: .utf8)
+            XCTAssertTrue(file.contains(try XCTUnwrap(sites[index].creationId).uuidString))
+            XCTAssertFalse(file.contains("inode"))
+            sites[index].creationId = UUID()
+            try encode(sites, to: settings.sites)
+            let target = try stack.reviewBackupSite("plain").site
+            XCTAssertThrowsError(try stack.withBackupMaintenance(target, settings: settings, begin: {}) {}) {
+                XCTAssertTrue($0.localizedDescription.contains("demo"))
+            }
+            try assertPublished(["plain"], stack: stack, settings: settings, paths: ["demo", "plain"])
+        }
+    }
+
     func testBatchSaveSkipsOnlyFullRestoreAndReportsIt() throws {
         try withServiceFixture { stack, settings, php in
             let store = try makeSaveSite(stack, settings: settings, php: php)
@@ -145,6 +482,82 @@ final class CreationHandoffTests: XCTestCase {
             XCTAssertTrue(report.requiresAttention)
             XCTAssertEqual(try stack.databaseSaveRegistrations(), marks.filter { $0.key == "lw_demo" })
             XCTAssertEqual(try Data(contentsOf: store.stateFile), state)
+        }
+    }
+
+    func testQuitReleasesOnlyVerifiedBackupSnapshotAndSavesPeer() throws {
+        struct Lease: Encodable {
+            let service: String
+            let process: ProcessIdentity
+            let directory: DatabaseDirectoryRegistration
+        }
+        try withServiceFixture { stack, settings, php in
+            let store = try makeSaveSite(stack, settings: settings, php: php)
+            try stack.createSite(id: "peer", kind: .php, php: php, database: true)
+            let peer = try XCTUnwrap(stack.readSites(settings).first { $0.id == "peer" })
+            let layout = stack.layout
+            let other = GenerationStore(site: peer, settings: settings, layout: layout)
+            try stack.start()
+            try stack.setDatabaseAdminPassword(password: randomSecret())
+            let marks = try stack.databaseSaveRegistrations()
+            XCTAssertEqual(marks.count, 2)
+            _ = try Database(settings: settings, layout: layout).serverValue(
+                "CREATE TABLE lw_peer.marker (n INT); INSERT INTO lw_peer.marker VALUES (1842)")
+            try stack.stop()
+            let state = try Data(contentsOf: store.stateFile)
+            XCTAssertTrue(try store.state().unsaved)
+            let journal = BackupRestoreJournal(site: store.site, parent: try FolderIdentity(settings.htdocs),
+                folder: store.site.folderIdentity, vault: UUID(), candidate: UUID(), before: UUID(), workID: UUID(),
+                state: nil, rollingBack: false, phase: "quiescing")
+            let recovery = try stack.backupJournal(store.site.id)
+            let saved = try backupJSON(journal)
+            try writePrivateFile(saved, to: recovery)
+            let service = stack.snapshotDatabaseService
+            var started: [String] = []
+            try stack.startDatabase(Database(settings: settings, layout: layout, service: service),
+                                    started: &started, purpose: .saveExisting)
+            let child = try XCTUnwrap(owned(stack.verifiedStopRecord(service)))
+            let lease = layout.state.appending(path: ".full-db-lease")
+            let config = layout.config.appending(path: "my-save.cnf")
+            let directory = try DatabaseDirectoryRegistration(layout: layout, settings: settings)
+            let good = try backupJSON(Lease(service: service, process: child, directory: directory))
+            for fault in ["missing", "malformed", "normal", "pid", "unknown", "local", "shared", "data"] {
+                var fields = try configurationObject(good)
+                switch fault {
+                case "missing": break
+                case "malformed": try writePrivateFile(Data(), to: lease)
+                case "normal":
+                    fields["service"] = "mariadb"
+                    try writePrivateFile(JSONSerialization.data(withJSONObject: fields), to: lease)
+                case "pid", "unknown":
+                    let other = try fault == "pid" ? XCTUnwrap(identity(getpid())) :
+                        ProcessIdentity(pid: child.pid, start: 0, executable: child.executable)
+                    try writePrivateFile(backupJSON(Lease(service: service, process: other, directory: directory)), to: lease)
+                default:
+                    var dirs = try XCTUnwrap(fields["directory"] as? [String: Any])
+                    dirs[fault] = dirs[fault == "data" ? "shared" : "data"]
+                    fields["directory"] = dirs
+                    try writePrivateFile(JSONSerialization.data(withJSONObject: fields), to: lease)
+                }
+                let prior = try DeletionRecord.hash(lease)
+                XCTAssertThrowsError(try stack.shutDown(saveChanges: true), fault)
+                XCTAssertEqual(try DeletionRecord.hash(lease), prior, fault)
+                XCTAssertEqual(owned(readRecord(service, layout)), child, fault)
+                XCTAssertFalse(entryIsMissing(config))
+                XCTAssertEqual(try stack.databaseSaveRegistrations(), marks)
+            }
+            try writePrivateFile(good, to: lease)
+            let report = try stack.shutDown(saveChanges: true)
+            XCTAssertTrue(report.requiresAttention)
+            XCTAssertEqual(serviceProcessState(child), .stopped)
+            for file in [lease, config, layout.pid(service), layout.record(service)] { XCTAssertTrue(entryIsMissing(file)) }
+            XCTAssertEqual(try Data(contentsOf: recovery), saved)
+            XCTAssertEqual(try Data(contentsOf: store.stateFile), state)
+            XCTAssertEqual(try stack.databaseSaveRegistrations(), marks.filter { $0.key == "lw_demo" })
+            let head = try XCTUnwrap(other.scan().heads.first)
+            XCTAssertEqual(try other.state().generation, head)
+            let dump = command(URL(fileURLWithPath: "/usr/bin/gzip"), ["-dc", other.archive(head).path])
+            XCTAssertTrue(dump.ok && dump.text.contains("(1842)"))
         }
     }
 

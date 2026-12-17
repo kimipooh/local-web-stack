@@ -60,6 +60,8 @@ To resume a WordPress site on another Mac, click **Stop and Save Database** unde
 
 If another Mac reuses a site ID, sync updates the registration but leaves the earlier database on this Mac. Follow [Check same-name site data](docs/en/data-and-sync.md#check-same-name-site-data). If unsure, archive the earlier database. Its SQL stays under [Archived data (this Mac)](docs/en/backup.md#manage-archived-data) and cannot restore site files.
 
+If you delete and recreate a site with the same ID, regenerating the Apache configuration does not bring it back online. Start it explicitly, even for a static or PHP site without a database.
+
 ```mermaid
 flowchart LR
     subgraph M1["First Mac"]

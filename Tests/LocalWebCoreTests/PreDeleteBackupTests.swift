@@ -4,6 +4,35 @@ import XCTest
 @testable import LocalWebCore
 
 #if DEBUG
+// 1.2.0 and 5.3.1 both synthesized a required step. 5.3.2 added a
+// second encoding and checked its eligibility in validatedSite.
+struct DeletionRecord120: Decodable { let step: DeletionStep }
+struct DeletionRecord531: Decodable { let step: DeletionStep }
+struct DeletionRecord532: Decodable {
+    let step: DeletionStep?
+    let guardedStep: DeletionStep?
+    let retainedFile: BackupFileIdentity?
+    let fullBackup: PreDeleteBackup?
+
+    func validatedStep() throws -> DeletionStep {
+        guard (step == nil) != (guardedStep == nil),
+              guardedStep == nil || retainedFile != nil || fullBackup != nil,
+              let value = step ?? guardedStep else { throw CreationMismatch() }
+        return value
+    }
+}
+
+func checkPendingStep(_ data: Data, _ expected: DeletionStep, line: UInt = #line) throws {
+    let decoder = JSONDecoder()
+    XCTAssertThrowsError(try decoder.decode(DeletionRecord120.self, from: data), line: line)
+    XCTAssertThrowsError(try decoder.decode(DeletionRecord531.self, from: data), line: line)
+    XCTAssertThrowsError(try decoder.decode(DeletionRecord532.self, from: data).validatedStep(), line: line)
+    let object = try configurationObject(data)
+    XCTAssertEqual(object["pendingStep"] as? String, expected.rawValue, line: line)
+    XCTAssertNil(object["step"], line: line)
+    XCTAssertNil(object["guardedStep"], line: line)
+}
+
 final class PreDeleteBackupTests: XCTestCase {
     private func review(_ stack: LocalStack, _ id: String = "demo", output: URL? = nil) throws -> PreDeleteReview {
         try stack.reviewPreDelete(stack.siteDeletionPlan(id: id), output: output)
@@ -33,7 +62,6 @@ final class PreDeleteBackupTests: XCTestCase {
     }
 
     func testPendingOnlyJournalRejectsOldDecoderAndUpgradesBeforeReplay() throws {
-        struct Legacy: Decodable { let step: DeletionStep }
         try withStaticSite { _, stack, settings in
             let site = try XCTUnwrap(SiteRegistry(settings).sites.first)
             let pending = stack.layout.staging.appending(path: "\(UUID()).sql.gz")
@@ -42,20 +70,49 @@ final class PreDeleteBackupTests: XCTestCase {
                 settings: settings, layout: stack.layout, folderIdentity: site.folderIdentity, trash: false,
                 schema: nil, pending: pending)
             let data = try backupJSON(record)
-            XCTAssertThrowsError(try JSONDecoder().decode(Legacy.self, from: data))
+            try checkPendingStep(data, .backup)
             _ = try record.validatedSite(in: settings)
-            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-            object.removeValue(forKey: "guardedStep")
-            object["step"] = "backup"
-            let old = try JSONSerialization.data(withJSONObject: object)
-            try writePrivateFile(old, to: record.file(stack.layout))
-            var interrupted = stack
-            interrupted.deletionCheckpoint = { if $0 == "before-backup" { throw DeletionInterruption() } }
-            XCTAssertThrowsError(try interrupted.completeDeletion(JSONDecoder().decode(DeletionRecord.self, from: old),
-                                                                  initial: false, trash: { _ in nil }))
-            XCTAssertThrowsError(try decode(Legacy.self, from: record.file(stack.layout)))
-            XCTAssertEqual(try stack.deletionRecords().first?.pendingName, pending.lastPathComponent)
+            let file = record.file(stack.layout)
+            var object = try configurationObject(data)
+            for key in ["step", "guardedStep", "pendingStep"] { object[key] = nil }
+            for keys in [[], ["step", "guardedStep"], ["step", "pendingStep"], ["guardedStep", "pendingStep"]] {
+                var invalid = object
+                for key in keys { invalid[key] = "backup" }
+                try writePrivateFile(JSONSerialization.data(withJSONObject: invalid), to: file)
+                XCTAssertEqual(try stack.deletionFiles().problemMessages.count, 1)
+            }
+            var ambiguous = object
+            ambiguous["step"] = NSNull()
+            ambiguous["pendingStep"] = "backup"
+            try writePrivateFile(JSONSerialization.data(withJSONObject: ambiguous), to: file)
+            XCTAssertEqual(try stack.deletionFiles().problemMessages.count, 1)
+            for key in ["step", "guardedStep"] {
+                var legacy = object
+                legacy[key] = "backup"
+                let old = try JSONSerialization.data(withJSONObject: legacy)
+                if key == "step" {
+                    XCTAssertEqual(try JSONDecoder().decode(DeletionRecord120.self, from: old).step, .backup)
+                    XCTAssertEqual(try JSONDecoder().decode(DeletionRecord531.self, from: old).step, .backup)
+                }
+                try writePrivateFile(old, to: file)
+                let saved = try XCTUnwrap(stack.deletionRecords().first)
+                try checkPendingStep(backupJSON(saved), .backup)
+                var interrupted = stack
+                interrupted.deletionCheckpoint = { if $0 == "before-backup" { throw DeletionInterruption() } }
+                XCTAssertThrowsError(try interrupted.completeDeletion(saved, initial: false, trash: { _ in nil })) {
+                    XCTAssertTrue($0 is DeletionInterruption)
+                }
+                try checkPendingStep(Data(contentsOf: file), .backup)
+                XCTAssertEqual(try stack.deletionRecords().first?.pendingName, pending.lastPathComponent)
+            }
         }
+    }
+
+    func testPaddedHourCompletionComment() {
+        XCTAssertTrue(dumpCompletionComment("-- Dump completed on 2026-01-01  7:00:00"))
+        XCTAssertTrue(dumpCompletionComment("-- Dump completed on 2026-01-01 07:00:00"))
+        XCTAssertFalse(dumpCompletionComment("-- Dump completed on 2026-01-01   7:00:00"))
+        XCTAssertFalse(dumpCompletionComment("-- Dump completed on 2026-01-01  7:00:00 extra"))
     }
 
     func testReviewResumeRequiresPinnedIntactVaultAndOldDecoderStops() throws {

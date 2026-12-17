@@ -148,6 +148,8 @@ If the backup is blocked, check the reason, permissions and disk space. Deletion
 
 **Other Macs using the shared folder keep their local databases and state.** When they next open the folder after sync, the deleted site is gone from the list. If you recreated it with the same site ID, they may see [Check same-name site data](data-and-sync.md#check-same-name-site-data). Startup is blocked to protect the earlier database until you decide what to do with it.
 
+If Apache regenerates its configuration when you start or stop another site, it skips sites recreated with the same ID. Start the recreated site yourself. This also applies to static and PHP sites without a database.
+
 - The app removes the dedicated **local database** and account on this Mac, along with the site’s connection settings and state. Databases and accounts used by other sites stay in place. If the database is already gone, the app removes the dedicated account only if it can verify it using saved credentials. Otherwise it keeps the account and displays its name.
 - The app removes the **shared registration** from the data folder’s site list.
 - **Shared files** stay in the site folder under `htdocs/` by default. Moving it to the Trash also syncs that change to other Macs.

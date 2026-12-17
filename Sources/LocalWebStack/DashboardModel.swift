@@ -1350,6 +1350,21 @@ final class DashboardModel: ObservableObject {
 
     var backupRunning: Bool { backup.operationID != nil }
 
+    // Polling is paused while the backup panel is open. Refresh both the
+    // published IDs and Apache status even if the subsequent vault list fails.
+    func refreshBackupPublication() async -> Bool {
+        guard await refreshConfiguration(immediate: true) else { return false }
+        do {
+            status = try await stack.status(checkPages: false, detectedPHP: installations, dashboard: configuration)
+            sitesAwaitingStatus.removeAll()
+            statusError = nil
+            return true
+        } catch {
+            statusError = appText("dashboardModel.cannot-check-service-status")
+            return false
+        }
+    }
+
     func refreshAfterResolution(_ outcome: ResolutionOutcome) async {
         if outcome.restored { failedSaves.remove(outcome.site) }
         if outcome.started && !outcome.closed { requestedMode = .site }

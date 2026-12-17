@@ -778,6 +778,82 @@ final class SiteLifecycleTests: XCTestCase {
         }
     }
 
+    #if DEBUG
+    func testSingleFilePendingDeletionGuardsBothInterruptions() throws {
+        for point in ["after-pending", "before-cleanup"] {
+            try withFixture { stack, settings in
+                let source = settings.htdocs.appending(path: "demo.php")
+                try save("<?php echo 1;", to: source)
+                try stack.addSite(id: "demo", path: "demo.php", kind: .php, php: "8.3", database: true)
+                let site = try XCTUnwrap(stack.readSites(settings).first)
+                let store = GenerationStore(site: site, settings: settings, layout: stack.layout)
+                let id = UUID().uuidString.lowercased()
+                let sql = stack.layout.root.appending(path: "held.sql")
+                try save("SELECT 1;\n-- Dump completed\n", to: sql)
+                let dump = store.staged(id)
+                XCTAssertTrue(command(URL(fileURLWithPath: "/usr/bin/gzip"), ["-c", sql.path], outputFile: dump).ok)
+                let hash = try fileDigest(dump)
+                try store.write(GenerationState(pending: Generation(site: site.id, database: "lw_demo", id: id,
+                    parent: nil, sha256: hash.sha256, size: hash.size, createdAt: Date(), host: "", product: "",
+                    version: "", appVersion: "", complete: true, creationId: site.creationId)))
+                var stopping = stack
+                stopping.deletionCheckpoint = { if $0 == point { throw DeletionInterruption() } }
+                XCTAssertThrowsError(try stopping.deleteSite(id: site.id)) { XCTAssertTrue($0 is DeletionInterruption) }
+                let record = try XCTUnwrap(stack.deletionRecords().first)
+                XCTAssertNotNil(record.retainedFile)
+                XCTAssertNil(record.fullBackup)
+                let file = record.file(stack.layout)
+                let data = try Data(contentsOf: file)
+                try checkPendingStep(data, point == "after-pending" ? .pending : .cleanup)
+                var previous = try configurationObject(data)
+                previous["pendingStep"] = nil
+                previous["guardedStep"] = record.step.rawValue
+                let old = try JSONSerialization.data(withJSONObject: previous)
+                XCTAssertEqual(try JSONDecoder().decode(DeletionRecord532.self, from: old).validatedStep(), record.step)
+                XCTAssertEqual(try fileDigest(record.work(stack.layout).appending(path: dump.lastPathComponent)).sha256, hash.sha256)
+                try stack.resumeDeletion(id: site.id)
+                XCTAssertEqual(try fileDigest(record.backup(stack.layout).appendingPathExtension("gz")).sha256, hash.sha256)
+                XCTAssertFalse(entryIsMissing(source))
+            }
+        }
+    }
+
+    func testPendingReviewMigratesBackupStepBeforeSQLRotation() throws {
+        for key in ["step", "guardedStep"] {
+            try withFixture { stack, settings in
+                try stack.createSite(id: "demo", kind: .php, database: true)
+                let site = try XCTUnwrap(stack.readSites(settings).first)
+                let store = GenerationStore(site: site, settings: settings, layout: stack.layout)
+                let id = UUID().uuidString.lowercased()
+                let dump = store.staged(id)
+                try save("pending", to: dump)
+                let hash = try fileDigest(dump)
+                try store.write(GenerationState(pending: Generation(site: site.id, database: "lw_demo", id: id,
+                    parent: nil, sha256: hash.sha256, size: hash.size, createdAt: Date(), host: "", product: "",
+                    version: "", appVersion: "", complete: true, creationId: site.creationId)))
+                XCTAssertThrowsError(try stack.deleteSite(id: site.id, deleteFolder: true) { _ in throw POSIXError(.EIO) })
+                let record = try XCTUnwrap(stack.deletionRecords().first)
+                XCTAssertTrue(record.mayReviewAgain)
+                XCTAssertEqual(record.step, .backup)
+                let file = record.file(stack.layout)
+                var old = try configurationObject(Data(contentsOf: file))
+                old["pendingStep"] = nil
+                old["guardedStep"] = nil
+                old[key] = "backup"
+                try writePrivateFile(JSONSerialization.data(withJSONObject: old), to: file)
+                var stopping = stack
+                stopping.deletionCheckpoint = { if $0 == "after-retry-rotation" { throw DeletionInterruption() } }
+                XCTAssertThrowsError(try stopping.deleteSite(id: site.id, confirmedPlan: stack.siteDeletionPlan(id: site.id))) {
+                    XCTAssertTrue($0 is DeletionInterruption)
+                }
+                try checkPendingStep(Data(contentsOf: file), .backup)
+                XCTAssertTrue(entryIsMissing(record.backup(stack.layout)))
+                XCTAssertEqual(try fileDigest(dump).sha256, hash.sha256)
+            }
+        }
+    }
+    #endif
+
     func testPendingDeletionKeepsOnlyUnmatchedContentAcrossResume() throws {
         for copy in ["generation", "sql", "different"] {
             try withFixture { stack, settings in

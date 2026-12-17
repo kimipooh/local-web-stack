@@ -65,6 +65,8 @@ For a site with a database, close phpMyAdmin and resolve any pending database sa
 3. Restrict access to the vault and exported files because full backups are unencrypted. For a portable copy, select **Also save a file when creating the backup (keep the vault generation)** and choose an unused filename. Click **Create Full Backup**.
 4. Select the generation by site and date and expand **Show Details**. Check the full generation and creation IDs, then click **Verify Generation**. **Pin Generation** protects one entry against deletion. **Freeze All Generations** protects the group with the same site ID and creation ID. If the generation representing the freeze changes, review the updated list before unfreezing. **All Generations** also shows backups of sites no longer registered.
 
+If the generation representing a freeze is missing, the whole group stays protected. Reconnect the original vault and wait for sync. If you deleted that generation, verify the remaining ones and export them elsewhere. Do not manually delete freeze files or recovery records.
+
 ### Put the original site back
 
 1. Stop the site on every Mac, wait for sync and resolve any conflicts. On the original Mac, open **Site Backups…** in site details and select the generation in the original vault. The site and creation IDs must match. The app also checks the registration and folder identity.
@@ -92,7 +94,11 @@ Planning an import or duplication may temporarily start the database. A plan doe
 
 ### If an operation does not finish
 
+- **Site stays stopped.** During backup or full restore, sync can replace a site’s folder or file or change its registration. If the app detects such a change, it keeps the site offline, retains any saved backup and continues serving other verified sites. Check the folder and sync status, then start the affected site when recovery is complete.
+- **Apache stops.** If applying the configuration after excluding a site fails, the app retries with verified sites only. If that fails too, it stops Apache to avoid serving the old configuration. Check the settings and start the sites again.
+- **Full restore fails before the database switch.** Rolling back the files keeps the current database, including changes made since the files were set aside.
 - **Interrupted full restore.** Open **Full Restore Recovery** from the warning on the original Mac and select the original vault. Choose an available action. Once a restore or rollback has been verified, only **Finish Recovery** is available. It leaves files, the database and any later edits intact. Finishing requires only the restored generation, or the pre-restore generation after a rollback. If the pre-restore generation is still available, you can restore it from the vault as usual after finishing. The app saves the current state first. If no action is available, keep the records and generations and check the reason shown and the sync status.
+- **Generation cannot be verified.** Before finishing, the app and CLI fully verify the restored generation (the pre-restore generation after rollback). If it is missing or damaged, recovery stays open and the record is kept. Keep the site, reconnect the original vault and wait for sync. Resume once an intact copy of that same generation is available. Problems detected in an unneeded generation are reported with its ID and do not block completion.
 - **Only export failed.** Note the saved generation ID, check space and permissions and use **Export to Another Location…**. No new capture is needed.
 - **Temporary files remain.** Note the location and reason shown and restrict access to the unencrypted files. Keep any files you cannot identify.
 - **Another operation is running.** Wait for the app or CLI operation to finish, reload the list and retry.
@@ -264,7 +270,7 @@ Stop the site on every Mac, let sync finish and resolve conflicts. Double-check 
 
 Restore first captures a full generation with `purpose` set to `pre-restore` and reports its ID in `beforeGeneration`. `restore --from FILE` is unsupported. Recovery records depend on the vault and its generations.
 
-After an interruption, use the original Mac and vault. After verification, `--resume` only restores service and cleans up the recovery files. Omit `--generation`. To continue the restore, run the following.
+After an interruption, use the original Mac and vault. Once the site has been verified, `--resume` checks the required generation again before restoring service and cleaning up recovery files. Omit `--generation`. To continue the restore, run the following.
 
 ```sh
 "$localweb" site-backup restore --site demo --resume --confirm-shared-files
@@ -275,6 +281,8 @@ Use this command instead only to roll back before verification is complete.
 ```sh
 "$localweb" site-backup restore --site demo --rollback --confirm-shared-files
 ```
+
+If the generation needed to finish `--resume` or `--rollback` is missing or damaged, `localweb` exits with status 1 and keeps the recovery record.
 
 ## Retention and failures
 

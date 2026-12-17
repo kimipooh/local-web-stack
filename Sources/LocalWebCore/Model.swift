@@ -255,12 +255,21 @@ func validDatabase(_ value: String) -> Bool {
              "lw_admin", "lw_monitor", NSUserName().lowercased(), "root"].contains(value)
 }
 
-func checkedSites(_ sites: [Site], in settings: Settings, allowSharedDatabase: Bool = false) throws -> [Site] {
+func checkedSites(_ sites: [Site], in settings: Settings, allowSharedDatabase: Bool = false,
+                  omittingUnsafeRoots: Bool = false) throws -> [Site] {
     var ids = Set<String>()
     var paths: [(path: String, id: String)] = []
     var databases = Set<String>()
+    var valid = [Site]()
     for site in sites {
-        try site.validate(in: settings)
+        do {
+            try site.validate(in: settings)
+            valid.append(site)
+        } catch let error as LocalWebError {
+            // Even an omitted root must reserve its ID, path and database below.
+            guard omittingUnsafeRoots, case .localized("model.site-root-cannot-be-symbolic-link", _) = error.message
+            else { throw error }
+        }
         let path = site.path.lowercased()
         guard ids.insert(site.id).inserted else {
             throw LocalWebError(StoredMessage("model.site-id-or-path-duplicated-or-one", String(describing: site.id)))
@@ -273,7 +282,7 @@ func checkedSites(_ sites: [Site], in settings: Settings, allowSharedDatabase: B
             throw LocalWebError(StoredMessage("model.duplicate-database-name", String(describing: site.id)))
         }
     }
-    return sites
+    return valid
 }
 
 struct Accounts: Codable, Sendable {
